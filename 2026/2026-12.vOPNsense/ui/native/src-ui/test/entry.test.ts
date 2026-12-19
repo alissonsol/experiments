@@ -121,6 +121,18 @@ describe('native entry', () => {
     expect(el.querySelector('[role="alert"]')?.textContent).toContain('not authorized');
   });
 
+  it('stays open when the controller refuses one approval', async () => {
+    const fake = new FakeTransport({ 'POST /vm/stop': new ApiError(403, { code: 'approval_invalid', message: 'approval expired', request_id: null, issues: [], conflict: null, operation_id: null }) });
+    const el = root();
+    const app = await startNative({ document, location: { hash: '' } }, { invoke: invokeFrom(fake), listen, emit, audio: audio() });
+    await flush(40);
+    await expect(app?.api.vmAction('stop', { confirmation: null })).rejects.toThrow('approval expired');
+    expect(el.textContent).not.toContain('not authorized');
+    expect(sessionFailureMessage(new ApiError(403, { code: 'approval_invalid', message: 'approval expired', request_id: null, issues: [], conflict: null, operation_id: null }))).toContain('approval expired');
+    expect(sessionFailureMessage(new ApiError(403, null))).toContain('not authorized');
+    app?.dispose();
+  });
+
   it('shows the unreachable page with a working retry', async () => {
     const el = root();
     let up = false;

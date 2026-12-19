@@ -39,6 +39,8 @@
 #              VOP_FREEBSD_SYSROOT (default: build.sh's verified extraction of the pinned
 #              release, ~/.cache/vopnsense/freebsd-<FREEBSD_RELEASE>-amd64/sysroot),
 #              VOP_QA_VCPUS (QA guest vCPUs, 1-16, default 4),
+#              VOP_QA_CACHE_DISK (GiB, 1-256: attach a dedicated cache disk, as
+#              resources.cache_disk does; default none),
 #              VOP_QA_CONSOLE_PORT (default 47555), VOP_QA_TIMEOUT (seconds, default 900),
 #              VOP_QA_RULES (initial firewall rules: product = the controller's
 #              provision::initial_document, the default; base or empty are
@@ -83,6 +85,8 @@ image="${VOP_QA_IMAGE:-$dev_cache/OPNsense-26.7-nano-amd64.img}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$dev_cache/targets/vmprep}"
 export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 console_port="${VOP_QA_CONSOLE_PORT:-47555}"
+cache_disk="${VOP_QA_CACHE_DISK:-}"
+[[ -z "$cache_disk" || "$cache_disk" =~ ^[1-9][0-9]{0,2}$ ]] || { echo "VOP_QA_CACHE_DISK: whole GiB" >&2; exit 64; }
 timeout_s="${VOP_QA_TIMEOUT:-900}"
 rules="${VOP_QA_RULES:-product}"
 mode="${VOP_QA_MODE:-activate}"
@@ -174,6 +178,9 @@ create_pool_and_disk() {
   "${VIRSH[@]}" pool-start "$QA_POOL" >/dev/null
   "${VIRSH[@]}" vol-create-as "$QA_POOL" "$QA_VOLUME" "$size" --format qcow2 >/dev/null
   "${VIRSH[@]}" vol-upload "$QA_VOLUME" "$qcow" --pool "$QA_POOL"
+  if [[ -n "$cache_disk" ]]; then
+    "${VIRSH[@]}" vol-create-as "$QA_POOL" "$QA_CACHE_VOLUME" "${cache_disk}G" --format raw --allocation 0 >/dev/null
+  fi
   rm -f -- "$qcow"
 }
 
@@ -196,7 +203,8 @@ host_ipv6_isolated() { # bridge network
 define_networks_and_domain() {
   local net file xml
   "$driver" render --state "$QA_STATE_DIR" --console-port "$console_port" \
-    --volume "$QA_POOL_DIR/$QA_VOLUME" --nvram "$QA_NVRAM"
+    --volume "$QA_POOL_DIR/$QA_VOLUME" --nvram "$QA_NVRAM" \
+    --cache-volume "$QA_POOL_DIR/$QA_CACHE_VOLUME"
   if [[ "$controller" == vm ]]; then
     # The QA client VM owns the controller's management address: no host
     # address (and so no host firewall) on the management bridge.
@@ -273,7 +281,7 @@ stage_controller_vm() {
 
 # Runs one driver subcommand in the QA client VM (console forwarded).
 vm_driver() {
-  "$here/client.sh" controller "$VM_HOME/bin/vop-live-vm" "$@"
+  "$here/client.sh" controller env "VOP_QA_CACHE_DISK=$cache_disk" "$VM_HOME/bin/vop-live-vm" "$@"
 }
 
 activate_and_verify_vm() {

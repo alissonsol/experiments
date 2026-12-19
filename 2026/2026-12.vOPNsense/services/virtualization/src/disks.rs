@@ -206,17 +206,66 @@ pub fn plan_system_disk(
     Ok(DiskPlan { steps })
 }
 
-/// Plans creation of the preallocated raw cache disk (`fallocate -l`).
+/// Plans creation of the preallocated raw cache disk. `fallocate` leaves a
+/// short file behind when the filesystem is full, so it works on
+/// `<path>.partial`, which is published only once it has its full size.
 pub fn plan_cache_disk_create(path: &Path, size: Bytes) -> VirtResult<DiskPlan> {
     let p = path_arg("cache_disk", path)?;
     check_size("cache_disk", size)?;
+    let tmp = format!("{p}{PARTIAL_SUFFIX}");
+    validate_abs_path("cache_disk", &tmp)?;
     Ok(DiskPlan {
-        steps: vec![DiskStep::Command {
-            purpose: format!("preallocate the {} cache disk", size.human()),
-            spec: CommandSpec::new(FALLOCATE, ["-l", &size.get().to_string(), p.as_str()])
-                .with_timeout(DISK_TIMEOUT),
-        }],
+        steps: vec![
+            DiskStep::Command {
+                purpose: "remove an incomplete cache disk".into(),
+                spec: CommandSpec::new(RM, ["-f", tmp.as_str()]),
+            },
+            DiskStep::Command {
+                purpose: format!("preallocate the {} cache disk", size.human()),
+                spec: CommandSpec::new(FALLOCATE, ["-l", &size.get().to_string(), tmp.as_str()])
+                    .with_timeout(DISK_TIMEOUT),
+            },
+            DiskStep::Command {
+                purpose: "publish the cache disk without replacing an existing file".into(),
+                spec: CommandSpec::new(LN, ["-T", tmp.as_str(), p.as_str()]),
+            },
+            DiskStep::Command {
+                purpose: "remove the temporary name".into(),
+                spec: CommandSpec::new(RM, ["-f", tmp.as_str()]),
+            },
+        ],
     })
+}
+
+/// Plans growth of the installed system disk of a stopped VM to `target`
+/// (OPNsense grows its root filesystem when it boots). `None` when the disk
+/// already has that size or more: disks are never shrunk.
+pub fn plan_system_disk_growth(
+    path: &Path,
+    current: Bytes,
+    target: Bytes,
+) -> VirtResult<Option<DiskPlan>> {
+    let p = path_arg("system_disk", path)?;
+    check_size("system_disk", target)?;
+    if target <= current {
+        return Ok(None);
+    }
+    Ok(Some(DiskPlan {
+        steps: vec![DiskStep::Command {
+            purpose: format!("grow the system disk to {}", target.human()),
+            spec: CommandSpec::new(
+                QEMU_IMG,
+                [
+                    "resize",
+                    "-f",
+                    "qcow2",
+                    p.as_str(),
+                    &target.get().to_string(),
+                ],
+            )
+            .with_timeout(DISK_TIMEOUT),
+        }],
+    }))
 }
 
 /// Plans an approved cache disk growth from `current` to `target`. With a
@@ -492,10 +541,20 @@ mod tests {
     fn cache_disk_plans() {
         let c =
             plan_cache_disk_create(&p("/r/cache/cache.raw"), Bytes::from_gib(100)).expect("plan");
-        let argv: Vec<&str> = c.commands().next().expect("cmd").argv();
+        let argv: Vec<Vec<&str>> = c.commands().map(CommandSpec::argv).collect();
         assert_eq!(
             argv,
-            vec![FALLOCATE, "-l", "107374182400", "/r/cache/cache.raw"]
+            vec![
+                vec![RM, "-f", "/r/cache/cache.raw.partial"],
+                vec![
+                    FALLOCATE,
+                    "-l",
+                    "107374182400",
+                    "/r/cache/cache.raw.partial"
+                ],
+                vec![LN, "-T", "/r/cache/cache.raw.partial", "/r/cache/cache.raw"],
+                vec![RM, "-f", "/r/cache/cache.raw.partial"],
+            ]
         );
         assert!(plan_cache_disk_create(&p("/r/c"), Bytes::ZERO).is_err());
         assert!(plan_cache_disk_create(&p("/r/../c"), Bytes::from_gib(1)).is_err());
@@ -544,6 +603,33 @@ mod tests {
             plan_cache_disk_growth(&p("/r/c.raw"), Bytes::from_gib(3), Bytes::from_gib(2), None)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn system_disk_growth() {
+        let disk = p("/r/vm/system.qcow2");
+        let (small, big) = (Bytes::from_gib(40), Bytes::from_gib(80));
+        let plan = plan_system_disk_growth(&disk, small, big)
+            .expect("plan")
+            .expect("grows");
+        assert_eq!(
+            plan.commands().next().expect("cmd").argv(),
+            vec![
+                QEMU_IMG,
+                "resize",
+                "-f",
+                "qcow2",
+                "/r/vm/system.qcow2",
+                "85899345920"
+            ]
+        );
+        for (current, target) in [(big, big), (big, small)] {
+            assert_eq!(
+                plan_system_disk_growth(&disk, current, target).expect("plan"),
+                None
+            );
+        }
+        assert!(plan_system_disk_growth(&disk, small, Bytes::new(7)).is_err());
     }
 
     #[test]

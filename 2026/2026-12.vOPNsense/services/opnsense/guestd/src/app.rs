@@ -123,10 +123,10 @@ impl Guestd {
             )
             .with_host(deps.host.clone()),
         );
-        let ids_rules = Arc::new(crate::ids_rules::IdsRules::new(
-            &cfg.ids,
-            &cfg.paths.config_xml,
-        ));
+        let ids_rules = Arc::new(
+            crate::ids_rules::IdsRules::new(&cfg.ids, &cfg.paths.config_xml)
+                .with_state_dir(&cfg.paths.state_dir),
+        );
         let cicap_overlay = Arc::new(crate::cicap_overlay::CicapOverlay::new(
             deps.runner.clone(),
             Arc::new(crate::sys::icap_client::TcpIcapExchange),

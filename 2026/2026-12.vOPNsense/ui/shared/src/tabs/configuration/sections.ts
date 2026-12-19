@@ -21,14 +21,15 @@ import type {
   BackupInfo,
   LimitProvenance,
   ConfigFormat,
+  DesiredConfig,
   FailOpenDisclosure,
   FailurePolicy,
   ImportConfig,
   WanMode,
 } from '../../generated/index';
-import { resource } from '../../store/resource';
+import { resource, sameData } from '../../store/resource';
 import { signal } from '../../store/signal';
-import { grid, kv, loaded, panel, toolbar, type ViewContext } from '../../view';
+import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
 import { CONFIRMATION_PHRASES, MIN_PASSPHRASE_LEN } from '../../generated/constants';
 import { lanForm, mgmtForm, wanForm } from './net-forms';
 import { managedBy, nicRolePanel } from './nic-roles';
@@ -157,25 +158,86 @@ function networkForms(ctx: ViewContext): HTMLElement {
   return h('div', null, nicRolePanel(ctx, inv), panel('WAN', wanForm(ctx)), panel('LAN and VLANs', lanForm(ctx)), panel('Management network', mgmtForm(ctx)));
 }
 
-function inspectionExtras(ctx: ViewContext): HTMLElement {
+/** The account that approves: the signed-in one. */
+async function operator(ctx: ViewContext): Promise<string> {
+  return (ctx.store.session.peek() ?? (await ctx.api.session())).user;
+}
+
+/** A domain the controller accepts in an approved policy (`*.` allowed). */
+function domainOk(name: string): boolean {
+  const n = name.replace(/^\*\./, '').replace(/\.$/, '');
+  return n.length <= 253 && n.includes('.') && n.split('.').every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(l));
+}
+
+/**
+ * The exclusion policy and its approval (PRX-005). The approval is part of
+ * the draft: `effective` says which action makes it take effect. A draft
+ * without a policy of its own shows the shipped catalogue.
+ */
+export function exclusionsApproval(ctx: ViewContext, effective: string): HTMLElement {
   const ex = resource(ctx.scope, ctx.store, () => ctx.api.exclusions());
   return panel(
     'Exclusions approval',
-    loaded(ctx, ex, (v) => [
-      kv([
-        ['Policy version', v.policy.version],
-        ['Approved', val(fmtTs(v.policy.approved_at), 'not approved')],
-        ['Approved by', val(v.policy.approved_by, 'not approved')],
-      ]),
-      grid(
-        ['Category', 'Target', 'Reason'],
-        v.policy.entries.map((e) => [humanize(e.category), e.target.kind === 'domain' ? e.target.name : e.target.net, e.reason]),
-        'Exclusions',
-      ),
-      actionButton({ label: 'Approve exclusions', kind: 'primary', notify: ctx.notify, run: () => ctx.api.setExclusions(v) }),
-    ]),
+    loaded(ctx, ex, (v) => {
+      const own = ctx.config.proposed()?.exclusions;
+      const policy = own && (own.entries.length || own.approved_at !== null) ? own : v.policy;
+      const applied = ctx.config.applied.get().value?.config.exclusions;
+      const approved = own?.approved_at ?? null;
+      const pending = approved !== null && !sameData(own, applied);
+      return [
+        kv([
+          ['Policy version', policy.version],
+          ['Approved', fmtTs(approved) ?? 'not approved'],
+          ['Approved by', val(own?.approved_by ?? null, 'not approved')],
+        ]),
+        grid(
+          ['Category', 'Target', 'Reason'],
+          policy.entries.map((e) => [humanize(e.category), e.target.kind === 'domain' ? e.target.name : e.target.net, e.reason]),
+          'Exclusions',
+        ),
+        h('p', { class: pending ? 'warnings' : 'note', role: 'status' }, pending ? `Approved in the draft only. ${effective}` : approved !== null ? 'This policy is approved and applied.' : `Approving saves the approval in the draft. ${effective}`),
+        actionButton({
+          label: 'Approve exclusions',
+          kind: 'primary',
+          notify: ctx.notify,
+          run: async () => {
+            const bad = policy.entries.flatMap((e) => (e.target.kind === 'domain' && !domainOk(e.target.name) ? [e.target.name] : []));
+            if (bad.length) throw new Error(`Correct these domains before approving: ${bad.join(', ')}`);
+            return ctx.config.edit('exclusions', { ...policy, version: policy.version || v.policy.version, approved_at: ctx.store.now(), approved_by: await operator(ctx) });
+          },
+          onDone: () => ctx.notify.success(`Exclusions approved in the draft. ${effective}`),
+        }),
+      ];
+    }),
+  );
+}
+
+/** Makes a change of the draft effective on a configuration page. */
+const PLAN_APPLY = 'Use Plan and Apply on this page to make it effective.';
+
+function inspectionExtras(ctx: ViewContext): HTMLElement {
+  return h(
+    'div',
+    null,
+    exclusionsApproval(ctx, PLAN_APPLY),
     h('p', null, h('a', { href: '#/filtering/rules' }, 'IDS rule review and mode → Filtering › Rules')),
   );
+}
+
+/** Names of the protected networks of a configuration. */
+const networkNames = (cfg: DesiredConfig | undefined): string[] => (cfg ? [...(cfg.lan.untagged ? [cfg.lan.untagged.name] : []), ...cfg.vlans.map((v) => v.net.name)] : []);
+
+/** Asks on which networks the download page is served; `null` when cancelled. */
+async function chooseNetworks(ctx: ViewContext): Promise<string[] | null> {
+  const names = networkNames(ctx.config.proposed());
+  if (names.length === 0) throw new Error('The draft has no LAN or VLAN. Add a network before enabling the download page.');
+  const r = await formDialog({
+    title: 'Enable download page',
+    message: 'Serve the enrollment package on these networks:',
+    fields: names.map((name, i) => ({ name: `net${i}`, label: name, type: 'checkbox' as const, value: String(names.length === 1) })),
+    check: (v) => (names.some((_, i) => v[`net${i}`] === 'true') ? null : 'Select at least one network.'),
+  });
+  return r && names.filter((_, i) => r[`net${i}`] === 'true');
 }
 
 function clientsExtras(ctx: ViewContext): HTMLElement {
@@ -190,19 +252,31 @@ function clientsExtras(ctx: ViewContext): HTMLElement {
         ['Disables at', val(fmtTs(p.disable_at), 'no automatic disable')],
         ['Downloads', val(fmtCount(p.downloads))],
       ]),
-      actionButton({
-        label: p.enabled ? 'Disable download page' : 'Enable download page',
-        notify: ctx.notify,
-        run: () => {
-          const cfg = ctx.config.applied.peek().value?.config.enroll_page;
-          return ctx.api.setDownloadPage({
-            enabled: !p.enabled,
-            networks: cfg?.enabled_networks ?? p.networks,
-            auto_disable_hours: cfg?.auto_disable_after_hours ?? null,
-          });
-        },
-      }),
     ]),
+    // The page is configuration: it is served on the networks of the draft
+    // once that draft is applied.
+    reactive(ctx.scope, () => {
+      const wanted = ctx.config.proposed()?.enroll_page.enabled_networks;
+      if (!wanted) return val(null, 'configuration not loaded');
+      const applied = ctx.config.applied.get().value?.config.enroll_page.enabled_networks;
+      const on = wanted.length > 0;
+      return [
+        kv([['Networks in the settings', wanted.join(', ') || '(none: disabled)']]),
+        on && sameData(wanted, applied) && page.data.get()?.enabled === false ? h('p', { class: 'note' }, 'The page is off although it is in the applied settings, for example after the automatic disable. To serve it again, disable it, apply, then enable it and apply.') : null,
+        sameData(wanted, applied) ? null : h('p', { class: 'warnings', role: 'status' }, `Changed in the draft only. ${PLAN_APPLY}`),
+        actionButton({
+          label: on ? 'Disable download page' : 'Enable download page',
+          notify: ctx.notify,
+          run: async () => {
+            const networks = on ? [] : await chooseNetworks(ctx);
+            return networks && ctx.config.edit('enroll_page.enabled_networks', networks);
+          },
+          onDone: (d) => {
+            if (d) ctx.notify.success(`Download page ${on ? 'disabled' : 'enabled'} in the draft. ${PLAN_APPLY}`);
+          },
+        }),
+      ];
+    }),
     h('p', null, h('a', { href: '#/proxy/clients' }, 'Client list and enrollment actions → Proxy › Clients')),
   );
 }
@@ -705,30 +779,55 @@ export const DISCLOSURE_TEXT: Record<FailOpenDisclosure, string> = {
   explicit_proxy_unavailable: 'Clients configured for the explicit proxy lose connectivity through it during fail-open.',
 };
 
+/** Fail-open acknowledgement (FAIL-001): every disclosure and the typed phrase; `null` when cancelled. */
+async function acknowledgeFailOpen(): Promise<FailOpenDisclosure[] | null> {
+  const keys = Object.keys(DISCLOSURE_TEXT) as FailOpenDisclosure[];
+  const r = await formDialog({
+    title: 'Select fail-open',
+    message: 'Acknowledge each disclosure:',
+    fields: keys.map((k) => ({ name: k, label: DISCLOSURE_TEXT[k], type: 'checkbox' as const })),
+    phrase: PHRASES.failOpen,
+    danger: true,
+  });
+  if (r && !keys.every((k) => r[k] === 'true')) throw new Error('every disclosure must be acknowledged for fail-open');
+  return r && keys;
+}
+
+const policyButtons = (ctx: ViewContext, select: (policy: FailurePolicy, acknowledged: FailOpenDisclosure[]) => Promise<unknown>): HTMLElement =>
+  toolbar(
+    actionButton({ label: 'Select fail-closed', notify: ctx.notify, run: () => select('fail_closed', []) }),
+    actionButton({
+      label: 'Select fail-open',
+      kind: 'danger',
+      notify: ctx.notify,
+      run: async () => {
+        const acknowledged = await acknowledgeFailOpen();
+        return acknowledged && select('fail_open', acknowledged);
+      },
+    }),
+  );
+
+/** The failure policy of the setup draft, with the acknowledgement fail-open needs. */
+export function failurePolicyChoice(ctx: ViewContext): HTMLElement {
+  return h(
+    'div',
+    null,
+    h('p', { class: 'note' }, Object.values(DISCLOSURE_TEXT).join(' ')),
+    policyButtons(ctx, async (policy, acknowledged) => {
+      const open = policy === 'fail_open';
+      return ctx.config.edit('failure', {
+        policy,
+        disclosures_acknowledged: acknowledged,
+        acknowledged_at: open ? ctx.store.now() : null,
+        acknowledged_by: open ? await operator(ctx) : null,
+      });
+    }),
+  );
+}
+
 function failureExtras(ctx: ViewContext): HTMLElement {
   const st = resource(ctx.scope, ctx.store, () => ctx.api.failure(), { topics: ['state'] });
   const ev = resource(ctx.scope, ctx.store, () => ctx.api.failureEvents(), { topics: ['state'] });
-  const choose = (policy: FailurePolicy): HTMLButtonElement =>
-    actionButton({
-      label: policy === 'fail_open' ? 'Select fail-open' : 'Select fail-closed',
-      kind: policy === 'fail_open' ? 'danger' : 'normal',
-      notify: ctx.notify,
-      run: async () => {
-        if (policy === 'fail_closed') return ctx.api.setFailurePolicy({ policy, acknowledged: [] });
-        const keys = Object.keys(DISCLOSURE_TEXT) as FailOpenDisclosure[];
-        const r = await formDialog({
-          title: 'Select fail-open',
-          message: 'Acknowledge each disclosure:',
-          fields: keys.map((k) => ({ name: k, label: DISCLOSURE_TEXT[k], type: 'checkbox' as const })),
-          phrase: PHRASES.failOpen,
-          danger: true,
-        });
-        if (!r) return null;
-        const acknowledged = keys.filter((k) => r[k] === 'true');
-        if (acknowledged.length !== keys.length) throw new Error('every disclosure must be acknowledged for fail-open');
-        return ctx.api.setFailurePolicy({ policy, acknowledged });
-      },
-    });
   return h(
     'div',
     null,
@@ -741,7 +840,7 @@ function failureExtras(ctx: ViewContext): HTMLElement {
           ['Active failure', s.active ? `${humanize(s.active.class)}: ${s.active.reason} since ${fmtTs(s.active.started_at) ?? ''}` : 'none'],
         ]),
       ]),
-      toolbar(choose('fail_closed'), choose('fail_open')),
+      policyButtons(ctx, (policy, acknowledged) => ctx.api.setFailurePolicy({ policy, acknowledged })),
     ),
     panel(
       'Failure events',

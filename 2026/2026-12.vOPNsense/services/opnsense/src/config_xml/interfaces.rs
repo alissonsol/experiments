@@ -11,7 +11,8 @@
 //! `64 - prefix length`) or static IPv6; optional WAN VLAN; MAC override
 //! (`spoofmac`). Protected networks track the delegated prefix (`track6`)
 //! or use a static prefix. ISP options without an OPNsense equivalent are
-//! reported as [`RenderError::Unsupported`], never dropped silently.
+//! reported as [`RenderError::Unsupported`], never dropped silently; the
+//! DHCP options of a static or PPPoE WAN are unused (validation warns).
 //!
 //! Removed VLANs: interface keys present in the previously applied
 //! [`super::InterfaceMap`] (`RenderContext::previous_map`) but absent now
@@ -22,6 +23,7 @@
 use super::xml::El;
 use super::{RenderContext, RenderError, invalid, stable_uuid};
 use base64::Engine;
+use ipnet::IpNet;
 use std::net::IpAddr;
 use vop_domain::config::{NetCfg, V6Addressing, Wan6, WanMode};
 
@@ -132,18 +134,19 @@ fn wan(
             *ppps = Some(El::new("ppps").child(ppp.text("descr", "vop:wan-pppoe")));
         }
     }
-    for o in &w.custom_dhcp_options {
+    // Options of another WAN mode stay in the configuration unused
+    // (validation warns about them).
+    let dhcp_options: &[_] = match w.mode4 {
+        WanMode::Dhcp4 { .. } => &w.custom_dhcp_options,
+        _ => &[],
+    };
+    for o in dhcp_options {
         let name = dhcp_option_name(o.code).ok_or_else(|| {
             RenderError::Unsupported(format!(
                 "WAN DHCP option {} has no OPNsense client setting",
                 o.code
             ))
         })?;
-        if !matches!(w.mode4, WanMode::Dhcp4 { .. }) {
-            return Err(RenderError::Unsupported(
-                "WAN DHCP options require DHCPv4 mode".into(),
-            ));
-        }
         safe_value("wan.custom_dhcp_options", &o.value)?;
         send.push(format!("{name} \"{}\"", o.value));
     }
@@ -296,16 +299,28 @@ pub fn render(ctx: &RenderContext<'_>) -> Result<InterfaceSections, RenderError>
         let Some(key) = ctx.map.key_for_network(ctx.cfg, &net.name) else {
             continue;
         };
+        // The route number keeps the descriptions unique (guestd merges the
+        // list by description); a destination listed twice gets its own UUID.
+        let mut dests: Vec<IpNet> = Vec::new();
         for (i, r) in net.static_routes.iter().enumerate() {
+            let seen = dests.iter().filter(|d| **d == r.dest).count();
+            dests.push(r.dest);
+            let mut uuid_key = format!("{key}:{}", r.dest);
+            if seen > 0 {
+                uuid_key.push_str(&format!("#{}", seen + 1));
+            }
             let gw_name = format!("VOP_{}_GW{}", key.to_ascii_uppercase(), i + 1);
             let proto = if r.via.is_ipv4() { "inet" } else { "inet6" };
             gateways.push(gateway(&gw_name, &key, &r.via, proto, false));
             routes.push(
                 El::new("route")
-                    .attr("uuid", stable_uuid("route", &format!("{key}:{}", r.dest)))
+                    .attr("uuid", stable_uuid("route", &uuid_key))
                     .text("network", r.dest.to_string())
                     .text("gateway", gw_name)
-                    .text("descr", format!("vop:route:{}:{}", net.name, r.descr))
+                    .text(
+                        "descr",
+                        format!("vop:route:{}:{}:{}", net.name, i + 1, r.descr),
+                    )
                     .text("disabled", "0"),
             );
         }
@@ -566,6 +581,43 @@ mod tests {
         assert!(removed_keys(&ctx).is_empty());
     }
 
+    /// guestd merges `staticroutes` by description and OPNsense by UUID.
+    #[test]
+    fn static_routes_have_unique_descriptions_and_uuids() {
+        let mut f = Fixture::new();
+        let lan = f.cfg.lan.untagged.as_mut().expect("lan");
+        let first = lan.static_routes[0].clone();
+        let mut second = first.clone();
+        second.dest = "10.60.0.0/16".parse().expect("n");
+        // The same description, then the same destination again.
+        lan.static_routes.extend([second, first]);
+        let s = render_all(&f).expect("render");
+        let (_, el) = s
+            .routing
+            .iter()
+            .find(|(p, _)| p == "staticroutes")
+            .expect("routes");
+        let routes = parse(&el.render(), false).expect("xml");
+        let descrs: Vec<_> = routes
+            .all("route")
+            .filter_map(|r| r.text_at("descr").map(str::to_owned))
+            .collect();
+        assert_eq!(
+            descrs,
+            [
+                "vop:route:LAN:1:lab",
+                "vop:route:LAN:2:lab",
+                "vop:route:LAN:3:lab"
+            ]
+        );
+        let uuids: std::collections::BTreeSet<_> = routes
+            .all("route")
+            .filter_map(|r| r.attr_value("uuid"))
+            .collect();
+        assert_eq!(uuids.len(), 3);
+        assert!(uuids.contains(stable_uuid("route", "lan:10.50.0.0/16").as_str()));
+    }
+
     #[test]
     fn validation_errors() {
         let mk = |edit: &dyn Fn(&mut Fixture)| {
@@ -594,13 +646,22 @@ mod tests {
             })
             .is_err()
         );
-        assert!(matches!(
-            mk(&|f| f.cfg.wan.mode4 = WanMode::Static4 {
+        // DHCP options kept from a DHCP WAN do not fail a static or PPPoE
+        // WAN (validation only warns); they are not rendered.
+        for mode4 in [
+            WanMode::Static4 {
                 addr: "203.0.113.10/24".parse().expect("n"),
-                gw: "203.0.113.1".parse().expect("a")
-            }),
-            Err(RenderError::Unsupported(_))
-        ));
+                gw: "203.0.113.1".parse().expect("a"),
+            },
+            WanMode::Pppoe {
+                user: "u".into(),
+                secret: SecretRef::new("x"),
+                service: None,
+            },
+        ] {
+            let s = mk(&|f| f.cfg.wan.mode4 = mode4.clone()).expect("unused options");
+            assert!(!joined(&s).contains("adv_dhcp"));
+        }
         assert!(
             mk(&|f| f.cfg.wan.v6 = Wan6::Dhcp6Pd {
                 prefix_len: 40,

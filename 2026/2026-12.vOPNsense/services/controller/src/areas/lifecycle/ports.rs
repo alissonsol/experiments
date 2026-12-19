@@ -170,6 +170,16 @@ pub trait Provisioner: Send + Sync + std::fmt::Debug {
         resources: &VmResources,
         report: Reporter,
     ) -> Result<(), String>;
+    /// Brings the disks of an installed VM to the approved `resources`:
+    /// creates a missing cache disk and, unless the VM is `running`, grows
+    /// disks smaller than approved. Disks are never shrunk.
+    async fn ensure_disks(
+        &self,
+        root: &Path,
+        resources: &VmResources,
+        running: bool,
+        report: Reporter,
+    ) -> Result<(), String>;
     /// Runs the console automaton and first-boot bundle on the started VM,
     /// connects `guest` (guestd) and `opn` (OPNsense API) and installs the
     /// required plugins.

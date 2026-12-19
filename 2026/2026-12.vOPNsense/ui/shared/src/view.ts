@@ -61,78 +61,182 @@ export function reactive(scope: Scope, render: (s: Scope) => Child, attrs?: Reco
   return el;
 }
 
+/**
+ * Tracks a pressed pointer. The browser sends a click only when press and
+ * release hit the same control, so content that is replaced, or moves the
+ * controls below it, waits for `released` (called after the click).
+ */
+function pointerHold(scope: Scope, released: () => void): { pressed: boolean } {
+  const hold = { pressed: false };
+  const release = (): void => {
+    if (!hold.pressed) return;
+    // The click follows the release in the same task.
+    setTimeout(() => {
+      hold.pressed = false;
+      if (!scope.disposed) released();
+    }, 0);
+  };
+  scope.listen(document, 'pointerdown', () => {
+    hold.pressed = true;
+  });
+  for (const type of ['pointerup', 'pointercancel']) scope.listen(document, type, release);
+  scope.listen(window, 'blur', release);
+  return hold;
+}
+
+/** {@link reactive} for content above other controls: it keeps its height while the pointer is pressed. */
+export function steady(scope: Scope, render: (s: Scope) => Child): HTMLElement {
+  const el = h('div');
+  let next: { content: Child } | null = null;
+  const show = (): void => {
+    if (next === null || hold.pressed) return;
+    const { content } = next;
+    next = null;
+    replace(el, content);
+  };
+  const hold = pointerHold(scope, show);
+  let child: Scope | null = null;
+  scope.add(() => child?.dispose());
+  scope.effect(() => {
+    child?.dispose();
+    child = new Scope();
+    next = { content: render(child) };
+    show();
+  });
+  return el;
+}
+
 type TextField = HTMLInputElement | HTMLTextAreaElement;
 
 function textField(node: EventTarget | null | undefined): node is TextField {
   return node instanceof HTMLTextAreaElement || (node instanceof HTMLInputElement && (node.type === 'text' || node.type === 'number'));
 }
 
+type Control = TextField | HTMLSelectElement;
+const CONTROLS = 'input, select, textarea, button';
+
+function control(node: EventTarget | null): node is Control {
+  return node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement || node instanceof HTMLSelectElement;
+}
+
+/** True while the browser shows the options of `node`; replacing it would close them. */
+function optionsOpen(node: Element | null): boolean {
+  try {
+    return node instanceof HTMLSelectElement && node.matches(':open');
+  } catch {
+    return false; // An engine without `:open`.
+  }
+}
+
+const enabled = (n: HTMLElement | undefined): HTMLElement | undefined => (n && !(n as HTMLButtonElement).disabled ? n : undefined);
+
 /** Config form fields commit on change. A reply for the preceding field
  * can arrive while the operator is already typing in the next one. Keep
  * the live input (including the browser's edit buffer) until it commits.
- * Clean controls follow their data-path across ordinary refreshes. */
+ * Likewise keep the controls while the pointer is pressed or a list of
+ * options is open (see {@link pointerHold}). Clean controls follow their data-path
+ * (buttons without one, their label) across ordinary refreshes. */
 export function reactiveForm(ctx: ViewContext, render: () => Child): HTMLElement {
   const { scope } = ctx;
   const el = h('div');
   let initial = '';
+  let edited: EventTarget | null = null;
   let commit = (run: () => void): void => run();
   let pending: HTMLElement | null = null;
-  const matching = (next: HTMLElement, field: HTMLElement): HTMLElement | undefined =>
-    [...next.querySelectorAll<HTMLElement>('[data-path]')].find((n) => n.tagName === field.tagName && n.dataset.path === field.dataset.path);
+  const label = (n: HTMLElement): string => `${n.getAttribute('aria-label') ?? ''} ${n.textContent ?? ''}`;
+  const matching = (next: HTMLElement, field: HTMLElement): HTMLElement | undefined => {
+    const { path } = field.dataset;
+    return [...next.querySelectorAll<HTMLElement>(field.tagName)].find((n) =>
+      path !== undefined || n.dataset.path !== undefined ? n.dataset.path === path : field.tagName === 'BUTTON' && label(n) === label(field));
+  };
   scope.listen(el, 'focusin', (e) => {
     if (textField(e.target)) {
+      edited = e.target;
       initial = e.target.value;
       commit = ctx.config.fieldCommit();
     }
   });
+  /** Where the focus goes: the same control, else the nearest one that is left. */
+  const successor = (next: HTMLElement, field: HTMLElement): HTMLElement | undefined => {
+    const all = [...el.querySelectorAll<HTMLElement>(CONTROLS)];
+    const at = all.indexOf(field);
+    for (const n of [field, ...all.slice(at + 1), ...all.slice(0, Math.max(at, 0)).reverse()]) {
+      const found = enabled(matching(next, n));
+      if (found) return found;
+    }
+    return undefined;
+  };
   const show = (next: HTMLElement): void => {
     const active = document.activeElement;
-    const field = active instanceof HTMLElement && el.contains(active) && active.dataset.path ? active : null;
-    if (textField(field) && (field.value !== initial || field.validity.badInput)) {
+    const field = active instanceof HTMLElement && active !== el && el.contains(active) ? active : null;
+    if (hold.pressed || optionsOpen(field) || (textField(field) && (field.value !== initial || field.validity.badInput))) {
       pending = next;
       return;
     }
     pending = null;
-    const replacement = field && matching(next, field);
+    const replacement = field && successor(next, field);
+    const same = field && replacement && replacement.dataset.path === field.dataset.path;
     const selection = textField(field) ? field.selectionStart : null;
     const end = textField(field) ? field.selectionEnd : null;
     el.replaceChildren(...next.childNodes);
     replacement?.focus({ preventScroll: true });
-    if (textField(replacement) && selection !== null && end !== null && replacement.selectionStart !== null) {
+    if (same && textField(replacement) && selection !== null && end !== null && replacement.selectionStart !== null) {
       replacement.setSelectionRange(selection, end);
     }
   };
+  const showPending = (): void => {
+    if (pending && !scope.disposed) show(pending);
+  };
+  const hold = pointerHold(scope, showPending);
   const flush = (): void => {
     // Let the browser finish moving focus before replacing any controls.
-    queueMicrotask(() => { if (pending && !scope.disposed) show(pending); });
+    queueMicrotask(showPending);
   };
   const change = (e: Event): void => {
     const field = e.target;
-    if (!textField(field)) return;
-    initial = field.value;
+    if (!control(field)) return;
+    const text = textField(field);
+    if (field === edited) initial = field.value;
     if (!pending) return;
     // The latest form's handlers include edits already saved to the same
     // array (VLANs, reservations, etc.). Run that handler exactly once.
     const updated = matching(pending, field);
+    const run = text ? commit : (go: () => void): void => go();
     e.stopPropagation();
-    if (textField(updated)) {
+    if (updated && control(updated)) {
       updated.value = field.value;
-      commit(() => updated.dispatchEvent(new Event('change', { bubbles: true })));
+      if (field instanceof HTMLInputElement) (updated as HTMLInputElement).checked = field.checked;
+      run(() => updated.dispatchEvent(new Event('change', { bubbles: true })));
     } else {
       // The field disappeared (for example, another editor switched WAN
       // modes). Let the original handler submit it for conflict review.
       const next = pending;
       pending = null;
-      commit(() => field.dispatchEvent(new Event('change', { bubbles: true })));
+      run(() => field.dispatchEvent(new Event('change', { bubbles: true })));
       pending = next;
     }
     flush();
   };
+  /** A button pressed before the refresh acts on the refreshed form. */
+  const click = (e: Event): void => {
+    const button = e.target instanceof Element ? e.target.closest('button') : null;
+    if (!pending || !button) return;
+    e.stopPropagation();
+    e.preventDefault();
+    hold.pressed = false;
+    const updated = matching(pending, button);
+    show(pending);
+    updated?.click();
+  };
   el.addEventListener('change', change, true);
-  scope.add(() => el.removeEventListener('change', change, true));
+  el.addEventListener('click', click, true);
+  scope.add(() => {
+    el.removeEventListener('change', change, true);
+    el.removeEventListener('click', click, true);
+  });
   scope.listen(el, 'focusout', (e) => {
-    if (!pending || !textField(e.target)) return;
-    if (e.target.value !== initial) e.target.dispatchEvent(new Event('change', { bubbles: true }));
+    if (!pending) return;
+    if (textField(e.target) && e.target.value !== initial) e.target.dispatchEvent(new Event('change', { bubbles: true }));
     else flush();
   });
   scope.effect(() => show(h('div', null, render())));

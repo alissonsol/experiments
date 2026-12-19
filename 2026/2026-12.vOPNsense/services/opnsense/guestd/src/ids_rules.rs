@@ -40,12 +40,36 @@
 //!
 //! Nothing else in the product downloads rules (the IDS model is rendered
 //! without an update schedule and the controller applies it with `ids
-//! restart`), so when the model enables rule files and the installed set
+//! restart`), so guestd does, in two places.
+//!
+//! When the model enables rule files and the installed set
 //! still has no active rule, `ensure` runs `configctl ids update` once:
 //! `rule-updater.py` downloads the enabled files (keeping an enabled file
 //! whose download fails, so offline content survives) and `installRules.py`
 //! installs them. A set that is still empty afterwards is an error (no
 //! offline content and no download).
+//!
+//! The background task additionally keeps a non-empty set current
+//! (the refresh part of [`IdsRules::reconcile`]): it runs `configctl ids
+//! update` when the last update is [`UPDATE_INTERVAL`] old, or when an
+//! enabled rule file is not installed and no update has tried to get it.
+//! The time of the last update and the files it could not get are kept in
+//! the state directory, so a guestd restart does not repeat it and a file
+//! the feed does not have is asked for once per interval. The update never
+//! runs in the apply path, and its failure is a warning: the installed set
+//! stays (the updater keeps a file whose download fails) and the next
+//! attempt follows the retry delays up to [`UPDATE_RETRY_MAX`].
+//! `rule-updater.py` reports success even when every download failed, so an
+//! update counts only when it wrote a rule file.
+//!
+//! Downloaded rules are not reviewed yet. The controller reads the new set,
+//! queues new and changed rules for review and pushes the policy; until
+//! then an unknown rule must only alert. The IDS model has an `alert`
+//! override for every *known* unapproved rule that ships a blocking action,
+//! but none for a new one. With the inline mode (IPS) guestd therefore
+//! rewrites the blocking action of downloaded source rules without an
+//! approved `drop` override to `alert` ([`demote_unapproved`]) and installs
+//! them again. An override approved later still turns the rule into `drop`.
 //!
 //! `ensure` runs after every successful `ids start|restart|reload|update`
 //! that guestd executes (immediately) and from a background task once a
@@ -96,6 +120,16 @@ pub const LOAD_LOG_TAIL: u64 = 256 * 1024;
 pub const BACKOFF_BASE: Duration = Duration::from_secs(120);
 /// Longest background retry delay.
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// Age of the last rule update at which the background task runs the next.
+pub const UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+/// Longest delay before a rule update is tried again (every update makes
+/// Suricata reload its rules, so a guest without Internet must not repeat
+/// it every [`BACKOFF_MAX`]).
+pub const UPDATE_RETRY_MAX: Duration = Duration::from_secs(6 * 3600);
+/// File name of the persisted [`UpdateRecord`] in the state directory.
+pub const UPDATE_RECORD_FILE: &str = "ids-update.json";
+/// Suricata rule actions that block traffic in inline mode.
+const BLOCKING_ACTIONS: [&str; 5] = ["drop", "reject", "rejectsrc", "rejectdst", "rejectboth"];
 /// How long a rule reload that guestd requested (`configctl ids
 /// reload|update`) may take before the Suricata log must show its outcome.
 /// Until then the last load line, which predates the request, does not
@@ -131,6 +165,12 @@ pub struct IdsModel {
     /// Enabled rule files (`OPNsense/IDS/files/file` with
     /// `<enabled>1</enabled>` and a valid name).
     pub files: BTreeSet<String>,
+    /// `OPNsense/IDS/general/mode` is not a capture-only mode: rule actions
+    /// can block traffic (IPS).
+    pub inline: bool,
+    /// SIDs with an enabled `drop` override (`OPNsense/IDS/rules/rule`):
+    /// the rules the operator approved for blocking.
+    pub approved_drops: BTreeSet<u32>,
 }
 
 /// The IDS model of `config_xml`.
@@ -151,7 +191,29 @@ pub fn ids_model(config_xml: &str) -> Result<IdsModel, GuestdError> {
                 .collect()
         })
         .unwrap_or_default();
-    Ok(IdsModel { enabled, files })
+    let inline = root
+        .find_path(&["OPNsense", "IDS", "general"])
+        .and_then(|g| g.child_text("mode"))
+        .is_some_and(|m| !matches!(m.trim(), "" | "pcap"));
+    let approved_drops = root
+        .find_path(&["OPNsense", "IDS", "rules"])
+        .map(|rules| {
+            let is = |r: &xml_dom::Element, k: &str, v: &str| {
+                r.child_text(k).as_deref().map(str::trim) == Some(v)
+            };
+            rules
+                .children_named("rule")
+                .filter(|r| is(r, "enabled", "1") && is(r, "action", "drop"))
+                .filter_map(|r| r.child_text("sid")?.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(IdsModel {
+        enabled,
+        files,
+        inline,
+        approved_drops,
+    })
 }
 
 /// The rule files the IDS model of `config_xml` enables
@@ -175,6 +237,52 @@ pub fn is_active_rule(line: &str) -> bool {
     line.split_whitespace()
         .next()
         .is_some_and(|w| RULE_ACTIONS.contains(&w))
+}
+
+/// The `sid` option of a rule line.
+fn rule_sid(line: &str) -> Option<u32> {
+    line.match_indices("sid:").find_map(|(i, _)| {
+        // The option name itself, not the end of another word.
+        let before = line[..i].trim_end();
+        if !(before.ends_with(';') || before.ends_with('(')) {
+            return None;
+        }
+        line[i + 4..].split(';').next()?.trim().parse().ok()
+    })
+}
+
+/// `text` with the blocking action of every active rule that has no
+/// approved drop replaced by `alert`, and the number of rules changed
+/// (`None`: nothing to change). A rule whose `sid` cannot be read counts as
+/// not approved. Everything else keeps its bytes.
+pub fn demote_unapproved(text: &[u8], approved: &BTreeSet<u32>) -> Option<(Vec<u8>, usize)> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut changed = 0;
+    for line in text.split_inclusive(|b| *b == b'\n') {
+        let start = line
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(line.len());
+        let body = &line[start..];
+        let end = body
+            .iter()
+            .position(u8::is_ascii_whitespace)
+            .unwrap_or(body.len());
+        let blocking = BLOCKING_ACTIONS
+            .iter()
+            .any(|a| a.as_bytes() == &body[..end]);
+        if blocking
+            && !rule_sid(&String::from_utf8_lossy(body)).is_some_and(|s| approved.contains(&s))
+        {
+            out.extend_from_slice(&line[..start]);
+            out.extend_from_slice(b"alert");
+            out.extend_from_slice(&body[end..]);
+            changed += 1;
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    (changed > 0).then_some((out, changed))
 }
 
 /// Number of active rules `r` yields (lines; invalid UTF-8 is replaced).
@@ -373,12 +481,42 @@ pub struct SeedReport {
     pub reloaded: bool,
     /// `configctl ids update` ran (the installed set had no active rule).
     pub updated: bool,
+    /// The background update of a non-empty set (`None`: not due).
+    pub refresh: Option<RefreshOutcome>,
+}
+
+/// Result of a background `configctl ids update` ([`IdsRules::reconcile`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// The update wrote rule files.
+    Updated {
+        /// Source files written.
+        files: usize,
+        /// Unapproved blocking rules turned into alerts (inline mode).
+        demoted: usize,
+    },
+    /// The update wrote nothing (the feeds are unchanged or unreachable)
+    /// and no enabled file is newly missing.
+    Unchanged,
+    /// The update failed; the installed set is still in use.
+    Failed(String),
+}
+
+/// The last rule update, persisted as [`UPDATE_RECORD_FILE`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UpdateRecord {
+    /// When an update last wrote rule files (Unix seconds).
+    pub at: u64,
+    /// Enabled rule files it did not get: not a reason for another update
+    /// before the next one is due.
+    pub missing: BTreeSet<String>,
 }
 
 impl SeedReport {
     /// True when nothing had to be done.
     pub fn is_noop(&self) -> bool {
-        self.written.is_empty() && !self.reloaded && !self.updated
+        self.written.is_empty() && !self.reloaded && !self.updated && self.refresh.is_none()
     }
 }
 
@@ -397,10 +535,25 @@ struct Backoff {
     next: Option<Instant>,
 }
 
+fn delay_up_to(failures: u32, max: Duration) -> Duration {
+    let factor = 1u32 << failures.saturating_sub(1).min(16);
+    BACKOFF_BASE.saturating_mul(factor).min(max)
+}
+
 /// Retry delay after `failures` consecutive failures (>= 1).
 pub fn backoff_delay(failures: u32) -> Duration {
-    let factor = 1u32 << failures.saturating_sub(1).min(16);
-    BACKOFF_BASE.saturating_mul(factor).min(BACKOFF_MAX)
+    delay_up_to(failures, BACKOFF_MAX)
+}
+
+/// Retry delay of the background update after `failures` consecutive
+/// failures (>= 1): [`backoff_delay`], growing on to [`UPDATE_RETRY_MAX`].
+pub fn update_retry_delay(failures: u32) -> Duration {
+    delay_up_to(failures, UPDATE_RETRY_MAX)
+}
+
+fn unix_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Stat identity of a file.
@@ -423,6 +576,11 @@ pub struct IdsRules {
     config_xml: PathBuf,
     cache: Mutex<Cache>,
     backoff: Mutex<Backoff>,
+    /// Retry state of the background update.
+    refresh: Mutex<Backoff>,
+    /// Where [`UpdateRecord`] is kept (`None`: in memory only).
+    record_path: Option<PathBuf>,
+    record: Mutex<Option<UpdateRecord>>,
     pending: Mutex<Option<PendingReload>>,
     reload_grace: Duration,
 }
@@ -555,9 +713,129 @@ impl IdsRules {
             config_xml: config_xml.to_path_buf(),
             cache: Mutex::new(Cache::default()),
             backoff: Mutex::new(Backoff::default()),
+            refresh: Mutex::new(Backoff::default()),
+            record_path: None,
+            record: Mutex::new(None),
             pending: Mutex::new(None),
             reload_grace: RELOAD_GRACE,
         }
+    }
+
+    /// Keeps the [`UpdateRecord`] in `state_dir` over restarts.
+    pub fn with_state_dir(mut self, state_dir: &Path) -> IdsRules {
+        self.record_path = Some(state_dir.join(UPDATE_RECORD_FILE));
+        self
+    }
+
+    fn record_state(&self) -> std::sync::MutexGuard<'_, Option<UpdateRecord>> {
+        self.record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The last update (blocking). An unreadable record counts as none.
+    fn update_record(&self) -> Option<UpdateRecord> {
+        let mut state = self.record_state();
+        if state.is_none()
+            && let Some(p) = &self.record_path
+        {
+            *state = std::fs::read(p)
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok());
+        }
+        state.clone()
+    }
+
+    /// Records an update that wrote rule files at `wall` (blocking). It
+    /// stays in memory when it cannot be written.
+    fn record_update(&self, wall: SystemTime, model: &IdsModel) {
+        let files: Vec<String> = model.files.iter().cloned().collect();
+        let record = UpdateRecord {
+            at: unix_secs(wall),
+            missing: self.missing_installed(&files).into_iter().collect(),
+        };
+        if let Some(p) = &self.record_path {
+            let written = serde_json::to_vec(&record)
+                .map_err(|e| e.to_string())
+                .and_then(|b| crate::apply::atomic_write(p, &b, 0o600).map_err(|e| e.to_string()));
+            if let Err(e) = written {
+                tracing::warn!(path = %p.display(), error = %e, "IDS rule update time not saved");
+            }
+        }
+        *self.record_state() = Some(record);
+    }
+
+    /// Why the rules of `model` should be updated at `wall`, if they should
+    /// (blocking).
+    fn update_due(&self, model: &IdsModel, wall: SystemTime) -> Option<String> {
+        if !model.enabled || model.files.is_empty() {
+            return None;
+        }
+        let Some(last) = self.update_record() else {
+            return Some("no rule update recorded".into());
+        };
+        // A time in the future comes from a wrong clock: not trusted.
+        let fresh = unix_secs(wall)
+            .checked_sub(last.at)
+            .is_some_and(|age| age < UPDATE_INTERVAL.as_secs());
+        if !fresh {
+            return Some("the last rule update is a day old".into());
+        }
+        let files: Vec<String> = model.files.iter().cloned().collect();
+        let new: Vec<String> = self
+            .missing_installed(&files)
+            .into_iter()
+            .filter(|f| !last.missing.contains(f))
+            .collect();
+        (!new.is_empty()).then(|| format!("rule files not installed: {}", new.join(", ")))
+    }
+
+    /// Stat identity of the enabled source files (blocking).
+    fn source_stamps(&self, model: &IdsModel) -> BTreeSet<Stamp> {
+        model
+            .files
+            .iter()
+            .filter_map(|n| {
+                let m = std::fs::symlink_metadata(self.cfg.source_dir.join(n)).ok()?;
+                m.is_file().then(|| (n.clone(), m.len(), m.modified().ok()))
+            })
+            .collect()
+    }
+
+    /// Applies [`demote_unapproved`] to the downloaded enabled source files
+    /// (blocking) and returns the number of rules changed. Files equal to
+    /// their offline copy are not downloads and stay as they are. A changed
+    /// file keeps its modification time, so it still counts as the download
+    /// it is.
+    fn demote_downloads(&self, model: &IdsModel) -> Result<usize, GuestdError> {
+        let mut demoted = 0;
+        for name in &model.files {
+            let path = self.cfg.source_dir.join(name);
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let offline = self.cfg.offline_dir.join(name);
+            let is_offline = std::fs::symlink_metadata(&offline)
+                .is_ok_and(|m| m.is_file() && matches_copy(&offline, &m, &path));
+            if !meta.is_file() || is_offline {
+                continue;
+            }
+            let io = |e| GuestdError::io(&path, e);
+            let text = std::fs::read(&path).map_err(io)?;
+            let Some((text, n)) = demote_unapproved(&text, &model.approved_drops) else {
+                continue;
+            };
+            crate::apply::atomic_write(&path, &text, 0o644)?;
+            if let Ok(m) = meta.modified() {
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|f| f.set_modified(m))
+                    .map_err(io)?;
+            }
+            demoted += n;
+        }
+        Ok(demoted)
     }
 
     /// Records that guestd is about to make the running network Suricata
@@ -798,8 +1076,140 @@ impl IdsRules {
                 self.cfg.offline_dir.display()
             ));
         }
+        self.demote_and_reinstall(configctl).await?;
+        self.blocking(|ids| {
+            if let Ok(model) = read_ids_model(&ids.config_xml) {
+                ids.record_update(SystemTime::now(), &model);
+            }
+        })
+        .await?;
         tracing::info!(active, "IDS rules installed through configctl ids update");
         Ok(())
+    }
+
+    /// Inline mode: keeps unreviewed downloaded rules from blocking
+    /// (module documentation) and installs the changed files. Returns the
+    /// number of rules changed.
+    async fn demote_and_reinstall(
+        self: &Arc<Self>,
+        configctl: &Configctl,
+    ) -> Result<usize, String> {
+        let demoted = self
+            .blocking(|ids| {
+                let model = read_ids_model(&ids.config_xml)?;
+                if model.inline {
+                    ids.demote_downloads(&model)
+                } else {
+                    Ok(0)
+                }
+            })
+            .await?
+            .map_err(|e| format!("setting unreviewed blocking rules to alert: {e}"))?;
+        if demoted > 0 {
+            self.reload_requested();
+            configctl
+                .run(&ConfigctlAction::new("ids", "reload", &[]))
+                .await
+                .map_err(|e| {
+                    self.reload_not_started(format!(
+                        "installing the unreviewed rules as alerts: {e}"
+                    ))
+                })?;
+            tracing::info!(
+                demoted,
+                "downloaded rules with a blocking action alert until they are reviewed"
+            );
+        }
+        Ok(demoted)
+    }
+
+    /// The background update of a non-empty rule set (module
+    /// documentation): `None` while it is not due or a retry delay runs.
+    async fn refresh(
+        self: &Arc<Self>,
+        configctl: &Configctl,
+        now: Instant,
+        wall: SystemTime,
+    ) -> Option<RefreshOutcome> {
+        if self.refresh_state().next.is_some_and(|next| now < next) {
+            return None;
+        }
+        let due = self
+            .blocking(move |ids| {
+                let model = read_ids_model(&ids.config_xml).ok()?;
+                let reason = ids.update_due(&model, wall)?;
+                let stamps = ids.source_stamps(&model);
+                Some((model, reason, stamps))
+            })
+            .await;
+        let (model, reason, before) = match due {
+            Ok(d) => d?,
+            Err(e) => return Some(RefreshOutcome::Failed(e)),
+        };
+        tracing::info!(reason, "updating the IDS rules (configctl ids update)");
+        let outcome = self
+            .update(configctl, model, before, wall)
+            .await
+            .unwrap_or_else(RefreshOutcome::Failed);
+        let mut r = self.refresh_state();
+        match &outcome {
+            RefreshOutcome::Updated { .. } => *r = Backoff::default(),
+            RefreshOutcome::Unchanged => {
+                *r = Backoff {
+                    failures: 0,
+                    next: Some(now + UPDATE_RETRY_MAX),
+                }
+            }
+            RefreshOutcome::Failed(e) => {
+                tracing::warn!(error = %e, "IDS rule update failed; the installed rules stay in use");
+                r.failures = r.failures.saturating_add(1);
+                r.next = Some(now + update_retry_delay(r.failures));
+            }
+        }
+        Some(outcome)
+    }
+
+    async fn update(
+        self: &Arc<Self>,
+        configctl: &Configctl,
+        model: IdsModel,
+        before: BTreeSet<Stamp>,
+        wall: SystemTime,
+    ) -> Result<RefreshOutcome, String> {
+        self.reload_requested();
+        configctl
+            .run(&ConfigctlAction::new("ids", "update", &[]))
+            .await
+            .map_err(|e| self.reload_not_started(format!("configctl ids update: {e}")))?;
+        let demoted = self.demote_and_reinstall(configctl).await?;
+        if self.installed_rules().await? == 0 {
+            // Never leave Suricata without rules: the offline content, or
+            // another download, at once instead of at the next tick.
+            self.ensure(configctl).await?;
+        }
+        self.blocking(move |ids| {
+            let files = ids.source_stamps(&model).difference(&before).count();
+            if files > 0 {
+                ids.record_update(wall, &model);
+                return Ok(RefreshOutcome::Updated { files, demoted });
+            }
+            // Nothing written. Files an earlier update did not get either are
+            // not in the feed; any other missing file is a failed download.
+            let known = ids.update_record().unwrap_or_default().missing;
+            let names: Vec<String> = model.files.iter().cloned().collect();
+            let mut missing = ids.missing_installed(&names);
+            missing.retain(|f| !known.contains(f));
+            if missing.is_empty() {
+                Ok(RefreshOutcome::Unchanged)
+            } else {
+                Err(format!(
+                    "configctl ids update downloaded no rule file; {} enabled rule file(s) are \
+                     not installed",
+                    missing.len()
+                ))
+            }
+        })
+        .await?
     }
 
     /// Active rules of the installed set.
@@ -810,12 +1220,16 @@ impl IdsRules {
             .map_err(|e| format!("network IDS rule set: {e}"))
     }
 
-    /// [`Self::ensure`] from the background task at `now`: skipped (`None`)
-    /// while a retry delay after failures runs ([`backoff_delay`]).
+    /// [`Self::ensure`] from the background task at `now` (`wall`: the same
+    /// instant on the wall clock): skipped (`None`) while a retry delay
+    /// after failures runs ([`backoff_delay`]). A rule set that is in place
+    /// is then kept current ([`SeedReport::refresh`]); a failed update is
+    /// reported there and does not fail the result.
     pub async fn reconcile(
         self: &Arc<Self>,
         configctl: &Configctl,
         now: Instant,
+        wall: SystemTime,
     ) -> Option<Result<SeedReport, String>> {
         {
             let b = self.backoff_state();
@@ -823,7 +1237,12 @@ impl IdsRules {
                 return None;
             }
         }
-        let r = self.ensure(configctl).await;
+        let mut r = self.ensure(configctl).await;
+        if let Ok(report) = &mut r
+            && !report.updated
+        {
+            report.refresh = self.refresh(configctl, now, wall).await;
+        }
         let mut b = self.backoff_state();
         match &r {
             Ok(_) => *b = Backoff::default(),
@@ -833,6 +1252,12 @@ impl IdsRules {
             }
         }
         Some(r)
+    }
+
+    fn refresh_state(&self) -> std::sync::MutexGuard<'_, Backoff> {
+        self.refresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn backoff_state(&self) -> std::sync::MutexGuard<'_, Backoff> {
@@ -1170,6 +1595,12 @@ mod tests {
         online: AtomicBool,
         fail: AtomicBool,
         calls: Mutex<Vec<String>>,
+        /// Content of the downloaded `emerging-dns.rules`.
+        feed: Mutex<String>,
+    }
+
+    fn wall() -> SystemTime {
+        SystemTime::now()
     }
 
     impl FakeOpnsense {
@@ -1179,6 +1610,7 @@ mod tests {
                 online: AtomicBool::new(false),
                 fail: AtomicBool::new(false),
                 calls: Mutex::new(Vec::new()),
+                feed: Mutex::new("alert udp any any -> any 53 (sid:7;)\n".into()),
             })
         }
 
@@ -1200,7 +1632,7 @@ mod tests {
                 // A download without a version URL carries no marker.
                 std::fs::write(
                     self.cfg.source_dir.join("emerging-dns.rules"),
-                    "alert udp any any -> any 53 (sid:7;)\n",
+                    self.feed.lock().expect("feed").as_bytes(),
                 )
                 .expect("w");
             }
@@ -1471,26 +1903,232 @@ mod tests {
         let opn = FakeOpnsense::new(&e.cfg);
         let cc = configctl(opn.clone(), &e.cfg);
         let t0 = Instant::now();
-        assert!(matches!(ids.reconcile(&cc, t0).await, Some(Err(_))));
+        assert!(matches!(ids.reconcile(&cc, t0, wall()).await, Some(Err(_))));
         assert_eq!(opn.calls().len(), 1);
         // Within the delay: skipped.
         assert!(
-            ids.reconcile(&cc, t0 + Duration::from_secs(60))
+            ids.reconcile(&cc, t0 + Duration::from_secs(60), wall())
                 .await
                 .is_none()
         );
         assert_eq!(opn.calls().len(), 1);
         // After it: retried, fails again, the delay doubles.
         let t1 = t0 + BACKOFF_BASE;
-        assert!(matches!(ids.reconcile(&cc, t1).await, Some(Err(_))));
-        assert!(ids.reconcile(&cc, t1 + BACKOFF_BASE).await.is_none());
+        assert!(matches!(ids.reconcile(&cc, t1, wall()).await, Some(Err(_))));
+        assert!(
+            ids.reconcile(&cc, t1 + BACKOFF_BASE, wall())
+                .await
+                .is_none()
+        );
         assert_eq!(opn.calls().len(), 2);
         // Online again: the next attempt succeeds and resets the delay.
         opn.online.store(true, Ordering::SeqCst);
         let t2 = t1 + BACKOFF_BASE * 2;
-        assert!(matches!(ids.reconcile(&cc, t2).await, Some(Ok(_))));
-        assert!(matches!(ids.reconcile(&cc, t2).await, Some(Ok(r)) if r.is_noop()));
+        assert!(matches!(ids.reconcile(&cc, t2, wall()).await, Some(Ok(_))));
+        assert!(matches!(ids.reconcile(&cc, t2, wall()).await, Some(Ok(r)) if r.is_noop()));
         assert_eq!(opn.calls().len(), 3);
+    }
+
+    /// An installed, non-empty set is updated once a day, when a file is
+    /// newly missing, and not again after a guestd restart.
+    #[tokio::test]
+    async fn background_reconcile_keeps_the_rules_current() {
+        let e = env();
+        let state = e.xml.parent().expect("dir").to_path_buf();
+        let new = || Arc::new(IdsRules::new(&e.cfg, &e.xml).with_state_dir(&state));
+        let ids = new();
+        let opn = FakeOpnsense::new(&e.cfg);
+        opn.online.store(true, Ordering::SeqCst);
+        let cc = configctl(opn.clone(), &e.cfg);
+        std::fs::create_dir_all(&e.cfg.offline_dir).expect("mk");
+        std::fs::write(e.cfg.offline_dir.join("emerging-scan.rules"), SCAN).expect("w");
+        let (t, w) = (Instant::now(), wall());
+        let rep = ids.reconcile(&cc, t, w).await.expect("run").expect("ok");
+        assert!(rep.reloaded && !rep.updated, "{rep:?}");
+        let updated = Some(RefreshOutcome::Updated {
+            files: 1,
+            demoted: 0,
+        });
+        assert_eq!(rep.refresh, updated);
+        assert_eq!(opn.calls(), ["ids reload", "ids update"]);
+        assert_eq!(ids.state().expect("state").files, 2);
+        // Current: nothing more, also after a restart.
+        for i in [&ids, &new()] {
+            let rep = i.reconcile(&cc, t, w).await.expect("run").expect("ok");
+            assert!(rep.is_noop(), "{rep:?}");
+        }
+        // A day later it is due again; so is a record from the future.
+        let day = w + UPDATE_INTERVAL;
+        let rep = ids.reconcile(&cc, t, day).await.expect("run").expect("ok");
+        assert_eq!(rep.refresh, updated);
+        let rep = new().reconcile(&cc, t, w).await.expect("run").expect("ok");
+        assert_eq!(rep.refresh, updated);
+        // A newly enabled file the feed does not have: one update, then
+        // not before the next interval.
+        let calls = opn.calls().len();
+        std::fs::write(
+            &e.xml,
+            XML.replace(
+                "<filename>emerging-tor.rules</filename><enabled>0",
+                "<filename>emerging-tor.rules</filename><enabled>1",
+            ),
+        )
+        .expect("w");
+        let rep = ids.reconcile(&cc, t, day).await.expect("run").expect("ok");
+        assert_eq!(rep.refresh, updated);
+        let rep = ids.reconcile(&cc, t, day).await.expect("run").expect("ok");
+        assert!(rep.is_noop(), "{rep:?}");
+        assert_eq!(opn.calls().len(), calls + 1);
+        // The next interval with nothing new: not a failure, retried later.
+        opn.online.store(false, Ordering::SeqCst);
+        let next = day + UPDATE_INTERVAL;
+        let rep = ids.reconcile(&cc, t, next).await.expect("run").expect("ok");
+        assert_eq!(rep.refresh, Some(RefreshOutcome::Unchanged));
+        let rep = ids.reconcile(&cc, t, next).await.expect("run").expect("ok");
+        assert_eq!(rep.refresh, None);
+        let rep = ids
+            .reconcile(&cc, t + UPDATE_RETRY_MAX, next)
+            .await
+            .expect("run")
+            .expect("ok");
+        assert_eq!(rep.refresh, Some(RefreshOutcome::Unchanged));
+        // An unwritable record is kept in memory.
+        let lost = Arc::new(IdsRules::new(&e.cfg, &e.xml).with_state_dir(&state.join("none")));
+        opn.online.store(true, Ordering::SeqCst);
+        let rep = lost.reconcile(&cc, t, w).await.expect("run").expect("ok");
+        assert_eq!(rep.refresh, updated);
+        assert!(lost.update_record().is_some());
+        // The IDS switched off: no update.
+        std::fs::write(
+            &e.xml,
+            XML.replace(
+                "<enabled>1</enabled></general>",
+                "<enabled>0</enabled></general>",
+            ),
+        )
+        .expect("w");
+        let rep = ids
+            .reconcile(&cc, t, next + UPDATE_INTERVAL)
+            .await
+            .expect("run")
+            .expect("ok");
+        assert!(rep.is_noop(), "{rep:?}");
+    }
+
+    /// A failed update is reported, retried with growing delays and leaves
+    /// the installed rules alone; the apply path never runs it.
+    #[tokio::test]
+    async fn a_failed_background_update_keeps_the_rules() {
+        let e = env();
+        let ids = Arc::new(IdsRules::new(&e.cfg, &e.xml));
+        let opn = FakeOpnsense::new(&e.cfg);
+        let cc = configctl(opn.clone(), &e.cfg);
+        std::fs::create_dir_all(&e.cfg.offline_dir).expect("mk");
+        std::fs::write(e.cfg.offline_dir.join("emerging-scan.rules"), SCAN).expect("w");
+        let ok = vop_contracts::guest::ReloadResult {
+            action: "ids restart".into(),
+            ok: true,
+            detail: "OK".into(),
+        };
+        let restart = ConfigctlAction::new("ids", "restart", &[]);
+        assert!(ids.after_action(&cc, &restart, ok).await.ok);
+        assert_eq!(opn.calls(), ["ids reload"]);
+        let failed = |r: Option<Result<SeedReport, String>>| match r {
+            Some(Ok(SeedReport {
+                refresh: Some(RefreshOutcome::Failed(e)),
+                ..
+            })) => e,
+            other => panic!("{other:?}"),
+        };
+        // Offline: the update "succeeds" without a download.
+        let t0 = Instant::now();
+        let err = failed(ids.reconcile(&cc, t0, wall()).await);
+        assert!(err.contains("downloaded no rule file"), "{err}");
+        assert_eq!(ids.state().expect("state").active_rules, 2);
+        assert_eq!(ids.fault(), None);
+        let rep = ids.reconcile(&cc, t0, wall()).await.expect("run");
+        assert!(rep.expect("ok").is_noop(), "waits");
+        // configctl fails: the delay doubles.
+        opn.fail.store(true, Ordering::SeqCst);
+        let t1 = t0 + BACKOFF_BASE;
+        let err = failed(ids.reconcile(&cc, t1, wall()).await);
+        assert!(err.contains("configctl ids update"), "{err}");
+        assert!(ids.pending_state().is_none());
+        let calls = opn.calls().len();
+        let rep = ids.reconcile(&cc, t1 + BACKOFF_BASE, wall()).await;
+        assert!(rep.expect("run").expect("ok").is_noop());
+        assert_eq!(opn.calls().len(), calls);
+        // Online: the next attempt succeeds.
+        opn.fail.store(false, Ordering::SeqCst);
+        opn.online.store(true, Ordering::SeqCst);
+        let rep = ids.reconcile(&cc, t1 + BACKOFF_BASE * 2, wall()).await;
+        assert!(matches!(
+            rep.expect("run").expect("ok").refresh,
+            Some(RefreshOutcome::Updated { files: 1, .. })
+        ));
+        assert_eq!(update_retry_delay(1), BACKOFF_BASE);
+        assert_eq!(update_retry_delay(u32::MAX), UPDATE_RETRY_MAX);
+    }
+
+    /// Unreviewed downloaded rules only alert, also inline.
+    #[tokio::test]
+    async fn downloaded_blocking_rules_alert_until_approved() {
+        const FEED: &str = "#@opnsense_download_hash:abc\n\
+             drop udp any any -> any 53 (msg:\"approved\"; sid:7;)\n\
+             reject udp any any -> any 53 (msg:\"x sid:7\"; sid: 8;)\n\
+             #drop udp any any -> any 53 (sid:9;)\n";
+        for inline in [true, false] {
+            let e = env();
+            let mode = if inline { "netmap" } else { "pcap" };
+            std::fs::write(
+                &e.xml,
+                XML.replace(
+                    "<general><enabled>1</enabled>",
+                    &format!(
+                        "<rules>\
+                         <rule uuid=\"r\"><sid>7</sid><enabled>1</enabled><action>drop</action></rule>\
+                         <rule uuid=\"s\"><sid>8</sid><enabled>1</enabled><action>alert</action></rule>\
+                         <rule uuid=\"t\"><sid>9</sid><enabled>0</enabled><action>drop</action></rule>\
+                         </rules><general><enabled>1</enabled><mode>{mode}</mode>"
+                    ),
+                ),
+            )
+            .expect("w");
+            let model = read_ids_model(&e.xml).expect("model");
+            assert_eq!(model.inline, inline);
+            assert_eq!(model.approved_drops, [7].into());
+            let ids = Arc::new(IdsRules::new(&e.cfg, &e.xml));
+            let opn = FakeOpnsense::new(&e.cfg);
+            opn.online.store(true, Ordering::SeqCst);
+            *opn.feed.lock().expect("feed") = FEED.into();
+            let cc = configctl(opn.clone(), &e.cfg);
+            // Offline content is the operator's and stays as it is.
+            std::fs::create_dir_all(&e.cfg.offline_dir).expect("mk");
+            std::fs::write(e.cfg.offline_dir.join("emerging-scan.rules"), SCAN).expect("w");
+            let rep = ids.reconcile(&cc, Instant::now(), wall()).await;
+            let demoted = usize::from(inline);
+            assert_eq!(
+                rep.expect("run").expect("ok").refresh,
+                Some(RefreshOutcome::Updated { files: 1, demoted })
+            );
+            let read = |n: &str| std::fs::read_to_string(e.cfg.rules_dir.join(n)).expect("read");
+            let expected = if inline {
+                FEED.replace("reject udp", "alert udp")
+            } else {
+                FEED.to_owned()
+            };
+            assert_eq!(read("emerging-dns.rules"), expected);
+            assert_eq!(read("emerging-scan.rules"), SCAN);
+            assert_eq!(opn.calls().len(), 2 + demoted);
+            // Stable: the changed file still counts as the download.
+            let rep = ids.reconcile(&cc, Instant::now(), wall()).await;
+            assert!(rep.expect("run").expect("ok").is_noop());
+        }
+        assert_eq!(demote_unapproved(b"alert x\n", &BTreeSet::new()), None);
+        assert_eq!(
+            demote_unapproved(b"  drop ip a\nrejectboth", &BTreeSet::new()),
+            Some((b"  alert ip a\nalert".to_vec(), 2))
+        );
     }
 
     #[test]

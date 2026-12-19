@@ -19,8 +19,8 @@
 use serde::{Deserialize, Serialize};
 use vop_contracts::guest::{CacheAdmission, CacheAdmissionState};
 use vop_domain::cache::{
-    BindingConstraint, CapacityInputs, CapacityReport, QuarantineItem, QuarantineState,
-    admission_allowed, compute_capacity, resume_threshold,
+    BindingConstraint, CapacityInputs, CapacityReport, CapacityWarning, QuarantineItem,
+    QuarantineState, admission_allowed, compute_capacity, resume_threshold,
 };
 use vop_domain::config::{CacheCfg, TelemetryCfg};
 use vop_domain::ids::QuarantineId;
@@ -83,6 +83,39 @@ pub fn capacity_inputs(
 /// Computes the host-side capacity report (delegates to the domain).
 pub fn plan(cache: &CacheCfg, telemetry: &TelemetryCfg, host: &HostStorageFacts) -> CapacityReport {
     compute_capacity(&capacity_inputs(cache, telemetry, host))
+}
+
+/// Share of the system disk a store without a dedicated cache disk may use
+/// (percent). The rest holds OPNsense, its logs, the signatures, the IDS
+/// rules and the quarantine; a full root filesystem stops the firewall.
+pub const SYSTEM_DISK_STORE_PCT: u64 = 25;
+
+/// Largest store the guest disk holds: the dedicated `cache_disk` less its
+/// reserve and the quarantine quota, or a share of the `system_disk` when
+/// there is none (zero).
+pub fn guest_disk_limit(cache: &CacheCfg, cache_disk: Bytes, system_disk: Bytes) -> Bytes {
+    if cache_disk == Bytes::ZERO {
+        system_disk.percent(SYSTEM_DISK_STORE_PCT)
+    } else {
+        guest_store_sizing(cache_disk, None, cache.quarantine_quota_pct).cache_dir_bytes
+    }
+}
+
+/// Limits the store of `report`, which the host capacity allows, to the
+/// guest disk that really holds it ([`guest_disk_limit`]).
+pub fn limit_to_guest_disk(
+    mut report: CapacityReport,
+    cache: &CacheCfg,
+    cache_disk: Bytes,
+    system_disk: Bytes,
+) -> CapacityReport {
+    let limit = guest_disk_limit(cache, cache_disk, system_disk);
+    report.squid_cache_dir = report.squid_cache_dir.min(limit);
+    let w = CapacityWarning::MaxObjectExceedsStore;
+    if cache.max_object > report.squid_cache_dir && !report.warnings.contains(&w) {
+        report.warnings.push(w);
+    }
+    report
 }
 
 /// In-guest store sizing (design 18.1 "inside guest").
@@ -399,8 +432,36 @@ pub fn plan_quarantine_reclaim(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vop_domain::cache::{CapacityWarning, QuarantineReason};
+    use vop_domain::cache::QuarantineReason;
     use vop_domain::config::MIN_HOST_RESERVE;
+
+    #[test]
+    fn the_store_fits_the_guest_disk() {
+        let cache = CacheCfg::default();
+        let telemetry = TelemetryCfg::default();
+        let big = || plan(&cache, &telemetry, &host(4096, 4000));
+        let system = Bytes::from_gib(40);
+        assert!(big().squid_cache_dir > Bytes::from_gib(1000));
+        // No cache disk: a quarter of the system disk.
+        let r = limit_to_guest_disk(big(), &cache, Bytes::ZERO, system);
+        assert_eq!(r.squid_cache_dir, Bytes::from_gib(10));
+        assert_eq!(
+            r.warnings
+                .iter()
+                .filter(|w| **w == CapacityWarning::MaxObjectExceedsStore)
+                .count(),
+            1
+        );
+        // A cache disk: 90 % less the quarantine quota (10 %).
+        let r = limit_to_guest_disk(big(), &cache, Bytes::from_gib(100), system);
+        assert_eq!(r.squid_cache_dir, Bytes::from_gib(80));
+        assert!(!r.warnings.contains(&CapacityWarning::MaxObjectExceedsStore));
+        // The host capacity still limits it.
+        let small = plan(&cache, &telemetry, &host(200, 190));
+        let allowed = small.squid_cache_dir;
+        let r = limit_to_guest_disk(small, &cache, Bytes::from_gib(4000), system);
+        assert_eq!(r.squid_cache_dir, allowed);
+    }
 
     fn host(total_gib: u64, free_gib: u64) -> HostStorageFacts {
         HostStorageFacts {

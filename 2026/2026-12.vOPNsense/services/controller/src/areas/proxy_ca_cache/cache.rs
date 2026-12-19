@@ -428,11 +428,25 @@ pub fn capacity_now(ctx: &AppState) -> ApiResult<CapacityReport> {
         backups_budget: budgets.backups,
         fallback_evidence_budget: budgets.fallback_evidence,
     };
-    let report = vop_cache::capacity::plan(&cfg.cache, &cfg.telemetry, &facts);
+    let granted = vop_cache::capacity::plan(&cfg.cache, &cfg.telemetry, &facts);
+    let host_mb = cache_dir_mb(&granted);
+    let report = vop_cache::capacity::limit_to_guest_disk(
+        granted,
+        &cfg.cache,
+        cfg.resources.cache_disk,
+        cfg.resources.system_disk,
+    );
     ctx.areas.proxy_ca_cache.cache.lock().last_capacity = Some(report.clone());
-    ctx.areas
-        .config_security
-        .set_cache_dir_mb(cache_dir_mb(&report));
+    // The render also limits the store to the disks of the configuration it
+    // renders. The applied disks count as well, since a running guest gets
+    // new ones only at its next restart; before the first activation there
+    // are none, and the defaults would hide a configured cache disk.
+    let first = ctx.config_txn.applied()?.is_none();
+    ctx.areas.config_security.set_cache_dir_mb(if first {
+        host_mb
+    } else {
+        cache_dir_mb(&report)
+    });
     Ok(report)
 }
 

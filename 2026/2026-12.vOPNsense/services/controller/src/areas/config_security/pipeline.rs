@@ -118,10 +118,20 @@ pub fn stages(diff: &[ConfigDiff]) -> Stages {
                 s.guest_impact = max_impact(s.guest_impact, ImpactKind::BriefInterruption);
             }
             "wan" | "mgmt" => {
+                // The libvirt NIC carries the WAN MAC as well.
+                s.vm |= d.path == "wan.mac";
                 s.guest = true;
                 s.guest_impact = max_impact(s.guest_impact, ImpactKind::BriefInterruption);
             }
-            "resources" => s.vm = true,
+            "resources" => {
+                s.vm = true;
+                // Squid's store moves to another disk with the next VM
+                // start: its size must fit that disk by then.
+                if d.path == "resources.cache_disk" {
+                    s.guest = true;
+                    s.guest_impact = max_impact(s.guest_impact, ImpactKind::Reload);
+                }
+            }
             // Switching between IDS and IPS restarts Suricata inline on
             // the forwarding path (design 14.1).
             "ids" if d.path == "ids.mode" => {
@@ -327,6 +337,29 @@ impl VopPipeline {
     }
 }
 
+/// Largest Squid store (MiB) on the guest disks of `cfg`.
+fn store_limit_mb(cfg: &DesiredConfig) -> u64 {
+    let r = &cfg.resources;
+    vop_cache::capacity::guest_disk_limit(&cfg.cache, r.cache_disk, r.system_disk).get() >> 20
+}
+
+/// The controller reaches the guest over the management link, whose host
+/// side (the libvirt network) only activation sets up. Moving the guest side
+/// of a running appliance would cut it off, and the rollback with it.
+fn refuse_active_mgmt_change(activated: bool, diff: &[ConfigDiff]) -> Result<(), ApiError> {
+    if !activated || !diff.iter().any(|d| top(&d.path) == "mgmt") {
+        return Ok(());
+    }
+    Err(ApiError::validation(vec![ValidationIssue {
+        path: "mgmt".to_owned(),
+        severity: IssueSeverity::Error,
+        message: "the management network cannot change while vOPNsense is active: deactivate and \
+                  restore Ubuntu networking, then activate with the new management network"
+            .to_owned(),
+        req: "NET-009".to_owned(),
+    }]))
+}
+
 fn render_error(e: &render::RenderFailure) -> ApiError {
     ApiError::validation(vec![ValidationIssue {
         path: e.producer.to_owned(),
@@ -413,7 +446,12 @@ pub async fn gather_facts(
         ca_refid: ext.ca_refid,
         pppoe_password,
         host_nics: ports.host_nics(cfg).ok(),
-        cache_dir_mb: ext.cache_dir_mb,
+        // The granted size fits the applied disks, if there are any; the
+        // store must also fit those of the configuration being rendered.
+        cache_dir_mb: ext
+            .cache_dir_mb
+            .map(|mb| mb.min(store_limit_mb(cfg)))
+            .filter(|mb| *mb > 0),
         ids: area.ids_snapshot(&ctx.db)?,
         hyperscan: ext.hyperscan,
         delegated_v6: ext.delegated_v6,
@@ -426,6 +464,7 @@ impl ApplyPipeline for VopPipeline {
     async fn plan(&self, input: PlanInput<'_>) -> Result<Vec<PlanStep>, ApiError> {
         let ctx = self.ctx()?;
         let s = stages(input.diff);
+        refuse_active_mgmt_change(ctx.setup.read().activated, input.diff)?;
         let mut notes = Vec::new();
         let mut reloads = PlannedReloads::default();
         if s.guest {
@@ -467,6 +506,7 @@ impl ApplyPipeline for VopPipeline {
         let area = &ctx.areas.config_security;
         let ports = area.ports();
         let s = stages(&input.plan.diff);
+        refuse_active_mgmt_change(ctx.setup.read().activated, &input.plan.diff)?;
         let mut steps: Vec<Box<dyn OpStep>> = Vec::new();
         let applied_record = records::current(&ctx.db)?;
         let facts = gather_facts(&ctx, area, ports.as_ref(), &input.target, &input.secrets).await?;
@@ -1028,7 +1068,7 @@ impl OpStep for VmDefinition {
         cx.report("redefining the VM");
         self.run
             .ports
-            .define_vm(self.run.actor()?, &self.run.target_cfg.resources)
+            .define_vm(self.run.actor()?, &self.run.target_cfg)
             .await
             .map_err(port_err)
     }
@@ -1043,7 +1083,7 @@ impl OpStep for VmDefinition {
             .ok_or_else(|| StepError::new("no previous VM definition"))?;
         self.run
             .ports
-            .define_vm(self.run.actor()?, &prev.resources)
+            .define_vm(self.run.actor()?, prev)
             .await
             .map_err(port_err)
     }

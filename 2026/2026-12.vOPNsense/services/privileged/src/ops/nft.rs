@@ -13,6 +13,13 @@
 //! applied (the route guard needs it off; `sysctl -w` does not survive a
 //! reboot).
 //!
+//! The boot guard is for the time before enforcement exists. Once the
+//! controller has released it, a helper that merely restarts (an upgrade, a
+//! crash) must not load it again: that would cut all bridged traffic of the
+//! running VM. Releasing it therefore leaves a marker in the helper's
+//! private `/run` directory, which survives a restart of the helper and is
+//! gone after a reboot. Without a marker that checks out, the guard loads.
+//!
 //! Only scripts that leave the table *declared* ([`declares_table`]) are
 //! persisted. A script that only flushes or deletes a table is applied but
 //! never replaces the persisted definition of the boot guard (FAIL-003: a
@@ -26,6 +33,35 @@ use crate::error::OpError;
 pub use crate::fallback_profile::ROUTE_GUARD_TABLE;
 use crate::fsutil::read_text_no_follow;
 use vop_contracts::privileged::{PrivOutput, validate_ruleset};
+
+/// Content of the marker of a released boot guard.
+const RELEASED: &str = "released\n";
+
+/// What [`apply_boot_guard`] did with the boot guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardAtStart {
+    /// No persisted definition (never activated, or deactivated).
+    Absent,
+    /// Loaded.
+    Applied,
+    /// The controller released it since this boot: left as it is.
+    Released,
+}
+
+/// True only for an intact marker in an intact private directory. Anything
+/// else counts as "not released" (FAIL-003).
+fn guard_released(ctx: &OpContext) -> bool {
+    let paths = &ctx.cfg.paths;
+    crate::safedir::check_private_tree(&paths.run_dir).is_ok()
+        && read_text_no_follow(&paths.guard_released_file(), 64).is_ok_and(|t| t == RELEASED)
+}
+
+fn mark_released(ctx: &OpContext) -> Result<(), OpError> {
+    let paths = &ctx.cfg.paths;
+    crate::safedir::ensure_private_dir(&paths.run_dir, 0o700)
+        .map_err(|e| OpError::io(&paths.run_dir, e))?;
+    ctx.write_file(&paths.guard_released_file(), RELEASED.as_bytes(), 0o600)
+}
 
 /// Table applied at boot before the controller starts the guest.
 pub const BOOT_GUARD_TABLE: &str = vop_contracts::privileged::NFT_BOOT_GUARD_TABLE;
@@ -159,14 +195,32 @@ pub(super) async fn apply(
     ruleset: &str,
 ) -> Result<PrivOutput, OpError> {
     validate_ruleset(table, ruleset).map_err(|e| OpError::Invalid(e.to_string()))?;
+    let declares = declares_table(ruleset, table);
+    // The marker goes before the guard loads and comes after it is gone, so
+    // an interruption leaves the closed combination. A marker that cannot be
+    // removed fails the operation, but only once the guard is loaded.
+    let unmarked = if table == BOOT_GUARD_TABLE && declares {
+        ctx.remove_file(&ctx.cfg.paths.guard_released_file())
+            .map(|_| ())
+    } else {
+        Ok(())
+    };
     check_and_load(ctx, table, ruleset).await?;
     let persisted = ctx.cfg.paths.nft_dir.join(format!("{table}.nft"));
-    if declares_table(ruleset, table) {
+    if declares {
         ctx.write_file(&persisted, ruleset.as_bytes(), 0o600)?;
+        unmarked?;
         Ok(done(format!("nftables table {table} applied")))
     } else if table == BOOT_GUARD_TABLE {
+        let note = match mark_released(ctx) {
+            Ok(()) => String::new(),
+            Err(e) => {
+                tracing::warn!(error = %e, "release of the boot guard not recorded; the next helper start loads it again");
+                format!("; release not recorded: {e}")
+            }
+        };
         Ok(done(format!(
-            "nftables table {table} applied (persisted boot guard definition kept)"
+            "nftables table {table} applied (persisted boot guard definition kept{note})"
         )))
     } else {
         ctx.remove_file(&persisted)?;
@@ -200,11 +254,11 @@ pub(super) fn persisted_definition(
 }
 
 /// Re-applies the persisted boot guard (`<nft_dir>/vopnsense_boot_guard.nft`)
-/// if present, then the persisted route guard
+/// if present and not released since this boot, then the persisted route guard
 /// (`<nft_dir>/vopnsense_failclosed.nft`) if present, unless the helper's
 /// fail-open record says the fallback is active (it deleted the route
-/// guard on purpose; deactivation loads it again). Returns whether a boot
-/// guard was applied; a route guard that fails to load is an error like a
+/// guard on purpose; deactivation loads it again). Returns what happened to
+/// the boot guard; a route guard that fails to load is an error like a
 /// failing boot guard.
 ///
 /// While a host topology is applied (the helper's topology record
@@ -214,13 +268,14 @@ pub(super) fn persisted_definition(
 /// `bridge-nf-call-*=1`, and the route guard would then drop every bridged
 /// LAN/WAN frame (design 12.1). A failure there is logged, not an error:
 /// both guards are in place and the host stays closed.
-pub async fn apply_boot_guard(ctx: &OpContext) -> Result<bool, OpError> {
+pub async fn apply_boot_guard(ctx: &OpContext) -> Result<GuardAtStart, OpError> {
     let applied = match persisted_definition(ctx, BOOT_GUARD_TABLE)? {
+        Some(_) if guard_released(ctx) => GuardAtStart::Released,
         Some(text) => {
             check_and_load(ctx, BOOT_GUARD_TABLE, &text).await?;
-            true
+            GuardAtStart::Applied
         }
-        None => false,
+        None => GuardAtStart::Absent,
     };
     // A record that cannot be read counts as no fallback: closing is the
     // safe side.

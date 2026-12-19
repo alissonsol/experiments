@@ -66,7 +66,9 @@ Every command is `/usr/bin/virsh -c qemu:///system ...` with a fixed argv
    The system disk is never overwritten: the plan fails when
    `target_exists` is true, converts into `<target>.partial` and publishes
    it with `ln -T` (which fails if the target appeared meanwhile), then
-   removes the temporary name. Skip this step for an installed system.
+   removes the temporary name. Skip this step for an installed system. The
+   cache disk is created the same way: `fallocate` leaves a short file when
+   the filesystem is full, which must not be taken for the disk.
 5. **Management network**: `hypervisor::ensure_mgmt_network(&*hv,
    &MgmtNetworkSpec::from_mgmt_cfg(&cfg.mgmt)?)`. The network has no
    `<forward>`, no `<dhcp>` and `<dns enable='no'/>` (no libvirt dnsmasq or
@@ -158,6 +160,11 @@ Every command is `/usr/bin/virsh -c qemu:///system ...` with a fixed argv
 * Diagnostics: `hv.dominfo(uuid)`, `sys::console::read_console(CONSOLE_SOCKET,
   tail, duration)` into a `console::ConsoleTail` (`snapshot()` → API
   `ConsoleTail`, ANSI stripped, credentials redacted).
+* Disks of a stopped VM: before every start and on a redefinition the
+  controller (`Provisioner::ensure_disks`) creates a missing cache disk and
+  grows disks below their approved size (`plan_system_disk_growth`,
+  `plan_cache_disk_growth`). Disks are never shrunk. The guest grows its
+  filesystems when it boots (`rc.d/vop_guestd` for the cache disk).
 * Cache growth (operator-approved): `disks::plan_cache_disk_growth(path,
   current, target, Some(uuid) if running)`, `execute_plan`, then run the
   returned `GuestGrowFs` step through guestd.

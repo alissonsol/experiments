@@ -1000,7 +1000,7 @@
     },
     {
       "group": "inter_vlan_exception",
-      "descr": "vop:exc:lan-cast",
+      "descr": "vop:exc:lan-cast:2",
       "interfaces": [
         "lan"
       ],
@@ -1027,7 +1027,7 @@
     },
     {
       "group": "inter_vlan_exception",
-      "descr": "vop:exc:lan-cast",
+      "descr": "vop:exc:lan-cast:3",
       "interfaces": [
         "lan"
       ],
@@ -1055,7 +1055,7 @@
     },
     {
       "group": "inter_vlan_exception",
-      "descr": "vop:exc:lan-cast",
+      "descr": "vop:exc:lan-cast:4",
       "interfaces": [
         "lan"
       ],

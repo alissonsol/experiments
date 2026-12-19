@@ -18,7 +18,7 @@ use crate::app::{AppContext, AppState};
 use crate::areas::config_security::ports::LifecycleHooks;
 use async_trait::async_trait;
 use std::sync::{Arc, Weak};
-use vop_domain::config::{DesiredConfig, VmResources};
+use vop_domain::config::DesiredConfig;
 use vop_domain::ids::Actor;
 use vop_domain::network::MacAddr;
 use vop_network::HostNics;
@@ -63,12 +63,19 @@ impl LifecycleHooks for Hooks {
         Some((m.wan, m.lan))
     }
 
-    async fn define_vm(&self, _actor: &Actor, resources: &VmResources) -> Result<(), String> {
+    async fn define_vm(&self, _actor: &Actor, cfg: &DesiredConfig) -> Result<(), String> {
         let ctx = self.ctx.upgrade().ok_or("the controller is stopping")?;
         let id = vm::identity(&ctx).ok_or("the VM is not defined")?;
         let root = ctx.runtime_root().ok_or("no runtime root")?;
-        let wan = support::current_config(&ctx).and_then(|c| c.wan.mac);
-        vm::define_domain(&ctx, root.path(), id, resources, wan)
+        // The definition names the cache disk: without its file the next
+        // start of the VM fails. Growth waits for that start (bring_up).
+        ctx.areas
+            .lifecycle
+            .ports(&ctx)
+            .provisioner
+            .ensure_disks(root.path(), &cfg.resources, true, Arc::new(|_| {}))
+            .await?;
+        vm::define_domain(&ctx, root.path(), id, &cfg.resources, cfg.wan.mac)
             .await
             .map(|_| ())
     }
@@ -96,7 +103,7 @@ mod tests {
         assert!(h.host_nics(&cfg).is_none());
         assert!(h.guest_macs().is_none());
         assert!(
-            h.define_vm(&crate::testkit::operator(), &cfg.resources)
+            h.define_vm(&crate::testkit::operator(), &cfg)
                 .await
                 .is_err()
         );
@@ -120,7 +127,7 @@ mod tests {
         let (wan, lan) = h.guest_macs().expect("macs");
         assert_ne!(wan, lan);
         assert!(
-            h.define_vm(&crate::testkit::operator(), &cfg.resources)
+            h.define_vm(&crate::testkit::operator(), &cfg)
                 .await
                 .is_err(),
             "no runtime root"
@@ -134,10 +141,10 @@ mod tests {
             vop_storage::RuntimeRoot::initialize_new_with(dir.path().join("root"), probe, policy)
                 .expect("root");
         ctx.set_runtime_root(root);
-        h.define_vm(&crate::testkit::operator(), &cfg.resources)
+        h.define_vm(&crate::testkit::operator(), &cfg)
             .await
             .expect("define");
-        h.define_vm(&crate::testkit::operator(), &cfg.resources)
+        h.define_vm(&crate::testkit::operator(), &cfg)
             .await
             .expect("update in place");
         drop(ctx);
@@ -145,7 +152,7 @@ mod tests {
         assert!(h.guest_macs().is_none(), "controller gone");
         assert!(h.host_nics(&cfg).is_none());
         assert!(
-            h.define_vm(&crate::testkit::operator(), &cfg.resources)
+            h.define_vm(&crate::testkit::operator(), &cfg)
                 .await
                 .is_err()
         );

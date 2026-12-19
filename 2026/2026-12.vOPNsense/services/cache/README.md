@@ -37,7 +37,11 @@ still has to be shown by AT-17 to AT-22.
    counted once, and the temporary budget is 2 GiB.
 2. `capacity::guest_store_sizing(report.cache_disk, guest_fs_usable, cfg.cache.quarantine_quota_pct)`
    returns `cache_dir_mb` and the quarantine quota. Pass `None` until guestd
-   reports the usable size of the UFS filesystem.
+   reports the usable size of the UFS filesystem. The controller applies it
+   through `capacity::limit_to_guest_disk(report, &cfg.cache, cache_disk,
+   system_disk)`: the store never exceeds the dedicated cache disk or,
+   without one, 25 % of the system disk (`SYSTEM_DISK_STORE_PCT`), whatever
+   the host has free. A full root filesystem would stop the firewall.
 3. `capacity::explain(&report, cfg.cache.ceiling, &sizing)` returns the terms
    and the binding constraint for the GUI.
 4. Keep one `capacity::AdmissionMonitor` and call `observe(host_fs_free, report.reserve)`
@@ -66,8 +70,9 @@ still has to be shown by AT-17 to AT-22.
   `CACHE_MOUNT = /var/squid/cache` (vdb, UFS): the default is
   `/var/squid/cache/g0`, and purges create `/var/squid/cache/g<N>`.
   `validate_cache_dir_path` rejects anything else, including the mount point
-  itself. The store therefore never lands on the guest system disk, and its
-  path never equals the `/var/squid/cache` that OPNsense's own template uses
+  itself. `rc.d/vop_guestd` formats a blank cache disk and mounts it there
+  before Squid starts; without a cache disk the directory is on the system
+  disk. The path never equals the `/var/squid/cache` that OPNsense's own template uses
   for its local cache.
 * The admission helper line is
   `external_acl_type vop_admission concurrency=50 ... %SRC /usr/local/vopnsense/bin/vop-guestd aclhelper vop_admission`

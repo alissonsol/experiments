@@ -450,14 +450,20 @@ impl Configctl {
     }
 
     /// Installs the offline network IDS rules, or downloads the enabled
-    /// ones into an empty set, when needed (guestd background task, with
-    /// a retry delay after failures); `None` without rule handling or
-    /// while the retry delay runs.
+    /// ones into an empty set, when needed, and updates the set daily
+    /// (guestd background task, with a retry delay after failures); `None`
+    /// without rule handling or while the retry delay runs.
     pub async fn reconcile_ids_rules(
         &self,
     ) -> Option<Result<crate::ids_rules::SeedReport, String>> {
         let rules = self.ids_rules.clone()?;
-        let r = rules.reconcile(self, std::time::Instant::now()).await?;
+        let r = rules
+            .reconcile(
+                self,
+                std::time::Instant::now(),
+                std::time::SystemTime::now(),
+            )
+            .await?;
         if let Err(e) = &r {
             tracing::warn!(error = %e, "offline IDS rules not installed");
         }
@@ -1157,6 +1163,19 @@ mod tests {
         a.parse_file("proxy", PROXY);
         a.parse_file("interface", "[reconfigure]\nparameters:%s\ntype:script\n");
         a
+    }
+
+    /// The OPNsense 26.7 section the controller's VLAN reload needs.
+    #[test]
+    fn interface_vlan_configure_resolves() {
+        let mut a = Allowlist::default();
+        a.parse_file(
+            "interface",
+            "[vlan.configure]\ncommand:/usr/local/opnsense/scripts/interfaces/reconfigure_vlans.php\nparameters:\ntype:script\nmessage:Reconfiguring VLANs\n",
+        );
+        let vlan = ConfigctlAction::new("interface", "vlan", &["configure"]);
+        assert_eq!(a.resolve(&vlan).expect("vlan").words, ["vlan", "configure"]);
+        assert!(allowlist().resolve(&vlan).is_err());
     }
 
     #[test]

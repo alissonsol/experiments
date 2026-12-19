@@ -505,6 +505,29 @@ pub async fn ensure_route_guard(ctx: &AppState) -> Result<bool, String> {
     Ok(true)
 }
 
+/// True when the boot guard is loaded and no fail-open fallback is: a
+/// running VM that is adopted then forwards nothing until someone releases
+/// the guard. It was loaded by a helper that restarted without its release
+/// marker, or by an earlier controller run that ended before the release.
+/// An unreadable state counts as "no" (nothing is released blindly).
+pub async fn boot_guard_blocks(ctx: &AppState) -> bool {
+    match forwarding_status(ctx).await {
+        Ok(s) => {
+            let blocks = s.boot_guard_loaded && !s.fallback_loaded;
+            if blocks {
+                tracing::warn!(
+                    "the running VM was found behind the boot guard; it is released once the guest is verified healthy"
+                );
+            }
+            blocks
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "boot guard state unknown; left as it is");
+            false
+        }
+    }
+}
+
 /// Removes the route guard and its persisted file.
 pub async fn route_guard_off(ctx: &AppState) -> Result<(), String> {
     let off = vop_network::nft::route_guard_off().map_err(|e| e.to_string())?;
@@ -572,9 +595,9 @@ pub fn apply_status(ctx: &AppState, s: &RecoveryStatus) {
     }
 }
 
-/// Starts (or restarts) the recovery runtime for `cfg`. `boot`: the VM was
-/// just started with its links down and the boot guard is on; recovery
-/// raises the links and releases the guard once the guest is verified.
+/// Starts (or restarts) the recovery runtime for `cfg`. `boot`: the boot
+/// guard is on and the VM was just started with its links down (or was
+/// found running behind the guard); recovery raises the links and releases the guard once the guest is verified.
 pub async fn start(ctx: &AppState, cfg: &DesiredConfig, boot: bool) -> Result<(), String> {
     stop(ctx);
     let nics = support::host_nics(ctx, cfg).await?;

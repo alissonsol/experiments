@@ -15,7 +15,7 @@ import { h, replace } from '@vopnsense/shared/dom';
 import { ROUTES } from '@vopnsense/shared/routes';
 import { AppStore } from '@vopnsense/shared/store/store';
 import { TABS } from '@vopnsense/shared/tabs/index';
-import { ApiError } from '@vopnsense/shared/transport/Transport';
+import { ApiError, isUnauthorized } from '@vopnsense/shared/transport/Transport';
 import { TauriTransport, type TauriTransportOptions } from './transport_tauri';
 
 /** What this entry registers (checked by the parity test). */
@@ -53,7 +53,7 @@ export function messagePage(root: HTMLElement, message: string, retry?: () => vo
 
 /** Message for a failed session check. */
 export function sessionFailureMessage(e: unknown): string {
-  if (e instanceof ApiError && (e.status === 401 || e.status === 403)) return NOT_AUTHORIZED;
+  if (isUnauthorized(e)) return NOT_AUTHORIZED;
   if (e instanceof ApiError && e.status === 0) return UNREACHABLE;
   const detail = e instanceof Error ? e.message : String(e);
   return `The controller rejected the session check: ${detail}`;

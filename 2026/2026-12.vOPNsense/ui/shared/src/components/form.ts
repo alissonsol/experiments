@@ -143,8 +143,9 @@ export function parseFieldInput(def: FieldDef, raw: string | boolean): Parsed {
       if (s === '' && def.kind.startsWith('optional')) return { ok: true, value: null };
       const n = Number(s);
       if (s === '' || !Number.isFinite(n)) return { ok: false, error: 'a number is required' };
-      if ((def.kind === 'bytes' || def.kind === 'optional-bytes') && (!Number.isInteger(n) || n < 0)) {
-        return { ok: false, error: 'a whole number of bytes is required' };
+      // Every number of `DesiredConfig` is an unsigned integer.
+      if (!Number.isSafeInteger(n) || n < 0) {
+        return { ok: false, error: def.kind.endsWith('bytes') ? 'a whole number of bytes is required' : 'a whole number, 0 or more, is required' };
       }
       return { ok: true, value: n };
     }

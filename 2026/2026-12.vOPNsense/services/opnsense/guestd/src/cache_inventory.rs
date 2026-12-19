@@ -30,7 +30,7 @@
 //! * Paging: a full reconciliation is taken when no cursor is given;
 //!   following pages come from that snapshot (`<generation>.<offset>`).
 //! * `remove`: `PURGE <url>` per key, sent with `curl --request-target` (PURGE is allowed only
-//!   from localhost). `purge_all`: stop Squid, move `cache_dir` aside,
+//!   from localhost). `purge_all`: stop Squid, move its content aside,
 //!   create a fresh one, `squid -z -N`, start Squid, delete the old
 //!   directory in the background.
 
@@ -54,6 +54,9 @@ use vop_contracts::probe::{IcapdEvent, ObjectVerdict};
 use vop_domain::cache::{CacheEntryState, CacheObject, Freshness};
 use vop_domain::security::{InspectionOutcome, VerdictVersions};
 use vop_domain::units::{Bytes, UtcTimestamp};
+
+/// Prefix of the subdirectory that holds a purged store until it is deleted.
+const PURGE_PREFIX: &str = ".purge-";
 
 /// Objects per inventory page.
 pub const PAGE_SIZE: usize = 500;
@@ -867,17 +870,23 @@ impl CacheInventory {
         self.configctl.check(&stop)?;
         self.configctl.check(&start)?;
         let dir = self.cfg.paths.squid_cache_dir.clone();
-        let old: PathBuf = PathBuf::from(format!(
-            "{}.purge-{}",
-            dir.display(),
-            self.clock.now().as_millis()
-        ));
+        let old: PathBuf = dir.join(format!("{PURGE_PREFIX}{}", self.clock.now().as_millis()));
         self.configctl.run(&stop).await?;
         let prepared = (|| -> Result<(), GuestdError> {
-            if dir.exists() {
-                std::fs::rename(&dir, &old).map_err(|e| GuestdError::io(&dir, e))?;
+            // The directory is the mount point of the cache disk, which
+            // cannot be renamed: its content moves aside within it.
+            std::fs::create_dir_all(&old).map_err(|e| GuestdError::io(&old, e))?;
+            for e in std::fs::read_dir(&dir).map_err(|e| GuestdError::io(&dir, e))? {
+                let e = e.map_err(|e| GuestdError::io(&dir, e))?;
+                // Not the store's: earlier purges and the filesystem's own
+                // entries (`.snap`, `.sujournal`, `lost+found`).
+                let name = e.file_name();
+                let name = name.to_string_lossy();
+                if !name.starts_with('.') && name != "lost+found" {
+                    std::fs::rename(e.path(), old.join(e.file_name()))
+                        .map_err(|err| GuestdError::io(&e.path(), err))?;
+                }
             }
-            std::fs::create_dir_all(&dir).map_err(|e| GuestdError::io(&dir, e))?;
             self.host.chown(&dir, Some("squid"), Some("squid"))?;
             Ok(())
         })();
@@ -1346,7 +1355,9 @@ garbage\n";
         al.parse_file("proxy", "[stop]\n[start]\n");
         let (inv, host) = service(dir.path(), runner.clone(), al);
         let cache = dir.path().join("cache");
-        std::fs::create_dir_all(cache.join("00")).expect("mk");
+        for d in ["00", ".snap", "lost+found"] {
+            std::fs::create_dir_all(cache.join(d)).expect("mk");
+        }
         assert!(
             inv.purge_all(&CachePurgeAll { confirm: false })
                 .await
@@ -1358,6 +1369,15 @@ garbage\n";
             .expect("purge");
         assert!(r.stopped && r.initialized && r.started);
         assert!(cache.exists() && !cache.join("00").exists());
+        assert!(
+            Path::new(&r.old_dir).starts_with(&cache),
+            "a mount point cannot be renamed: {}",
+            r.old_dir
+        );
+        assert!(
+            cache.join(".snap").exists() && cache.join("lost+found").exists(),
+            "the filesystem's own entries stay"
+        );
         assert_eq!(
             runner.call_lines(),
             vec![

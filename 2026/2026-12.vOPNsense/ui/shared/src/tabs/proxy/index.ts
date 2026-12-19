@@ -130,26 +130,35 @@ function clients(ctx: ViewContext): HTMLElement {
       kind: 'primary',
       notify: ctx.notify,
       run: async () => {
+        const cfg = ctx.config.applied.peek().value?.config ?? (await ctx.api.config().catch(() => null))?.config;
         const r = await formDialog({
           title: 'Authorize client binding',
           fields: [
             { name: 'name', label: 'Display name', required: true },
             { name: 'mac', label: 'MAC address', required: true },
             { name: 'network', label: 'Network', required: true },
-            { name: 'ip', label: 'DHCPv4 reservation (optional)' },
+            { name: 'ip', label: 'DHCPv4 reservation (required unless the network is managed)' },
             { name: 'duid', label: 'DHCPv6 DUID (optional)' },
             { name: 'managed', label: 'Managed network member', type: 'checkbox' },
             { name: 'enroll', label: 'Enroll for interception', type: 'checkbox', value: 'true' },
           ],
+          check: (v) => {
+            const name = (v['network'] ?? '').trim();
+            const net = cfg && [...(cfg.lan.untagged ? [cfg.lan.untagged] : []), ...cfg.vlans.map((x) => x.net)].find((n) => n.name === name);
+            // The controller names an unknown network itself.
+            if (!net || net.managed_network) return null;
+            if (v['managed'] === 'true') return `${name} is not a managed network. Clear "Managed network member".`;
+            return net.v4 && !v['ip']?.trim() ? `Enter the DHCPv4 reservation: ${name} is not a managed network.` : null;
+          },
         });
         if (!r) return null;
         return ctx.api.authorizeClient({
           display_name: r['name'] ?? '',
           kind: r['managed'] === 'true' ? 'managed_network_member' : 'device',
-          mac: r['mac'] ?? '',
-          network: r['network'] ?? '',
-          dhcp4_reservation: r['ip'] || null,
-          duid: r['duid'] || null,
+          mac: (r['mac'] ?? '').trim(),
+          network: (r['network'] ?? '').trim(),
+          dhcp4_reservation: r['ip']?.trim() || null,
+          duid: r['duid']?.trim() || null,
           enroll: r['enroll'] === 'true',
         });
       },

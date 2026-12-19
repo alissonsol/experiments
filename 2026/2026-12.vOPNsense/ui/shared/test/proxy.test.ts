@@ -10,8 +10,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { ProxyTransaction } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { freshnessText, isEligible, proxyTab, resultCounts } from '../src/tabs/proxy/index';
-import { cacheObject, NOW, proxyTx } from './fixtures';
-import { answerDialog, click, mountView, settle, text, type Mounted } from './harness';
+import { newNet } from '../src/tabs/configuration/net-forms';
+import { cacheObject, DESIRED, NOW, proxyTx } from './fixtures';
+import { answerDialog, click, mountView, openDialog, settle, text, type Mounted } from './harness';
 
 let m: Mounted | null = null;
 afterEach(() => {
@@ -70,6 +71,26 @@ describe('proxy tab', () => {
     });
     await click(m.el, 'Authorize client');
     await answerDialog({}, false);
+  });
+
+  it('Authorize client asks for the reservation and the managed flag the network needs', async () => {
+    const net = (name: string, managed: boolean) => ({ ...newNet(name, '192.168.1.0/24', { kind: 'none' }, 0), managed_network: managed });
+    const config = { ...DESIRED, lan: { untagged: net('LAN', false), preserve_existing: false }, vlans: [{ id: 10, net: net('Guests', true) }] };
+    m = await mountView('proxy', 'clients', { 'GET /config': { revision: 3, config, applied_at: NOW } });
+    const sent = (): unknown[] => (m as Mounted).transport.calls.filter((c) => c.method === 'POST' && c.path === '/clients').map((c) => c.body);
+    await click(m.el, 'Authorize client');
+    expect(text(openDialog() as HTMLElement)).toContain('DHCPv4 reservation (required unless the network is managed)');
+    await answerDialog({ name: 'Phone', mac: '00:aa:bb:cc:dd:ee', network: 'LAN', managed: true });
+    expect(text(openDialog() as HTMLElement)).toContain('LAN is not a managed network. Clear');
+    await answerDialog({ managed: false });
+    expect(text(openDialog() as HTMLElement)).toContain('Enter the DHCPv4 reservation');
+    expect(sent()).toHaveLength(0);
+    await answerDialog({ ip: ' 192.168.1.7 ' });
+    expect(openDialog()).toBeNull();
+    expect(sent()).toEqual([expect.objectContaining({ kind: 'device', network: 'LAN', dhcp4_reservation: '192.168.1.7' })]);
+    await click(m.el, 'Authorize client');
+    await answerDialog({ name: 'Tablet', mac: '00:aa:bb:cc:dd:ef', network: 'Guests', managed: true });
+    expect(sent()).toHaveLength(2);
   });
 
   it('disabled clients offer Enable', async () => {

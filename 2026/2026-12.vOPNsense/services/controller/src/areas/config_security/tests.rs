@@ -10,7 +10,7 @@ use super::*;
 use crate::app::AppContext;
 use async_trait::async_trait;
 use ports::PortError;
-use vop_domain::config::{DesiredConfig, VmResources};
+use vop_domain::config::DesiredConfig;
 use vop_domain::ids::{Actor, RevisionId};
 use vop_domain::network::MacAddr;
 use vop_network::HostNics;
@@ -25,7 +25,7 @@ impl LifecycleHooks for Hooks {
     fn guest_macs(&self) -> Option<(MacAddr, MacAddr)> {
         None
     }
-    async fn define_vm(&self, _actor: &Actor, _resources: &VmResources) -> Result<(), String> {
+    async fn define_vm(&self, _actor: &Actor, _cfg: &DesiredConfig) -> Result<(), String> {
         Ok(())
     }
 }
@@ -108,7 +108,7 @@ async fn unavailable_ports_refuse_every_effect() {
     .expect("topology")
     .to_spec(cfg.wan.mac);
     assert!(p.apply_host_topology(&actor, &spec).await.is_err());
-    assert!(p.define_vm(&actor, &cfg.resources).await.is_err());
+    assert!(p.define_vm(&actor, &cfg).await.is_err());
     let body = vop_contracts::guest::ConfigApply {
         sections: Vec::new(),
         reloads: Vec::new(),

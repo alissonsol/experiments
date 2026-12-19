@@ -104,6 +104,10 @@ pub struct InterceptionParams {
     pub block_quic: bool,
     /// QUIC exception destinations.
     pub quic_exceptions: Vec<IpNet>,
+    /// Explicit proxy port to block on the protected interfaces: set while
+    /// the explicit proxy is switched off (OPNsense's Squid model always
+    /// listens on it).
+    pub block_explicit_port: Option<u16>,
     /// Capabilities.
     pub caps: InterceptionCapabilities,
 }
@@ -116,6 +120,7 @@ impl InterceptionParams {
             https_port: cfg.transparent_https_port,
             block_quic: cfg.block_quic,
             quic_exceptions: cfg.quic_exceptions.clone(),
+            block_explicit_port: (!cfg.explicit_enabled).then_some(cfg.explicit_port),
             caps,
         }
     }
@@ -414,6 +419,23 @@ pub fn interception_rules(
             }
         }
     }
+    // Explicit proxy off: its port on every firewall address is closed to
+    // the protected networks. Intercepted traffic is translated to the
+    // transparent ports and is not affected.
+    if let Some(port) = params.block_explicit_port {
+        for n in &topo.protected {
+            out.filter.push(block(
+                RuleGroup::AdminProtection,
+                format!("vop:prx:explicit-off:{}", n.network),
+                &n.key,
+                IpFamily::Inet46,
+                RuleProto::Tcp,
+                RuleEndpoint::Any,
+                RuleEndpoint::SelfAddr,
+                PortSpec::Port { port },
+            ));
+        }
+    }
     if params.caps.ipv6 == Ipv6InterceptForm::RouteToLoopback {
         // Traffic routed to lo0 is redirected to the Squid IPv6 listeners.
         out.rdr.push(rdr(
@@ -676,6 +698,62 @@ pub(crate) mod tests {
                 .iter()
                 .any(|x| x.interface != "lo0" && x.family == IpFamily::Inet6)
         );
+    }
+
+    #[test]
+    fn explicit_proxy_off_blocks_its_port_only() {
+        for form in [
+            Ipv6InterceptForm::RdrGateway,
+            Ipv6InterceptForm::RouteToLoopback,
+        ] {
+            let on = interception_rules(&topo(), &params(form), &artifacts()).expect("on");
+            assert!(!on.filter.iter().any(|f| f.descr.contains("explicit-off")));
+            let cfg = ProxyCfg {
+                explicit_enabled: false,
+                explicit_port: 8118,
+                ..ProxyCfg::default()
+            };
+            let mut p = params(form);
+            p.block_explicit_port =
+                InterceptionParams::from_config(&cfg, p.caps).block_explicit_port;
+            let mut off = interception_rules(&topo(), &p, &artifacts()).expect("off");
+            let blocks: Vec<FilterRule> = off
+                .filter
+                .iter()
+                .filter(|f| f.descr.starts_with("vop:prx:explicit-off:"))
+                .cloned()
+                .collect();
+            assert_eq!(blocks.len(), topo().protected.len());
+            for (b, n) in blocks.iter().zip(&topo().protected) {
+                assert_eq!(b.interfaces, std::slice::from_ref(&n.key));
+                assert_eq!(b.action, RuleAction::Block);
+                assert!(b.quick && b.group < RuleGroup::DefaultPass);
+                assert_eq!(b.destination, RuleEndpoint::SelfAddr);
+                assert_eq!(b.destination_port, PortSpec::Port { port: 8118 });
+            }
+            // Nothing else changes.
+            off.filter.retain(|f| !blocks.contains(f));
+            assert_eq!(off, on);
+        }
+    }
+
+    #[test]
+    fn descriptions_are_unique_per_list() {
+        for form in [
+            Ipv6InterceptForm::RdrGateway,
+            Ipv6InterceptForm::RouteToLoopback,
+        ] {
+            let mut p = params(form);
+            p.block_explicit_port = Some(3128);
+            let r = interception_rules(&topo(), &p, &artifacts()).expect("rules");
+            let ordered = r.ordered_filter();
+            let filter: std::collections::BTreeSet<&str> =
+                ordered.iter().map(|f| f.descr()).collect();
+            assert_eq!(filter.len(), ordered.len());
+            let rdr: std::collections::BTreeSet<&str> =
+                r.rdr.iter().map(|x| x.descr.as_str()).collect();
+            assert_eq!(rdr.len(), r.rdr.len());
+        }
     }
 
     #[test]

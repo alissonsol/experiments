@@ -24,11 +24,13 @@
 //!   `inet vopnsense_failclosed` and a host firewall's FORWARD policy would
 //!   drop them; the helper's start turns it off again while the topology
 //!   is applied, because `sysctl -w` does not survive a reboot). Then it
-//!   writes the `90-vopnsense-*` bridge files, the
+//!   writes the `90-vopnsense-*` bridge and VM tap files, the
 //!   `00-vopnsense-port-*` port files and the NetworkManager unmanaged
 //!   drop-in atomically, removes stale vOPNsense files, and asks
 //!   NetworkManager to release the ports before `networkctl reload` and
-//!   `reconfigure`. It verifies with `ip -j link show dev <nic>`
+//!   `reconfigure` (of the taps too, when the VM runs). A systemd-networkd
+//!   that is disabled or stopped is enabled and started first, and its
+//!   earlier state recorded ([`super::networkd`]). It verifies with `ip -j link show dev <nic>`
 //!   that each NIC's master is its bridge (retried for
 //!   `link_verify_attempts`); a NIC kept out of its bridge by another
 //!   configuration fails the operation. It then checks, as warnings in
@@ -38,7 +40,8 @@
 //!   link-local one is left on the NICs. Unchanged files with both NICs
 //!   already enslaved run nothing else (idempotent).
 //! * `RestoreHostNetwork` removes the vOPNsense files, restores the captured
-//!   files, deletes the bridges, reloads networkd, reloads NetworkManager's
+//!   files, deletes the bridges, puts the recorded systemd-networkd state
+//!   back, reloads networkd if it runs, reloads NetworkManager's
 //!   connection profiles from disk (`nmcli connection reload`) and its
 //!   configuration (`nmcli general reload`), restores the captured
 //!   sysctls (the bridge-netfilter values included) and, once all of that
@@ -48,7 +51,7 @@
 //!   configured source directories.
 
 use super::system::link_master;
-use super::{OpContext, Warnings, done};
+use super::{OpContext, Warnings, done, networkd};
 use crate::allowlist::check_sysctl;
 use crate::commands;
 use crate::error::OpError;
@@ -57,7 +60,7 @@ use crate::fsutil::{
     EntryKind, atomic_write, ensure_real_dir, list_dir, read_no_follow, read_text_no_follow,
 };
 use crate::render::{
-    BRIDGES, FALLBACK_DROPIN_NAME, NM_UNMANAGED_FILE, is_vopnsense_dropin_dir,
+    BRIDGES, FALLBACK_DROPIN_NAME, NM_UNMANAGED_FILE, VM_TAPS, is_vopnsense_dropin_dir,
     is_vopnsense_networkd_file, networkd_files, nm_unmanaged,
 };
 use crate::safedir::DirHandle;
@@ -169,6 +172,17 @@ pub struct CaptureManifest {
 struct TopologyRecord {
     wan_nic: String,
     lan_nic: String,
+    /// What systemd-networkd was before the first apply turned it on
+    /// (`None`: it was enabled and running, or the record is older).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    networkd_before: Option<networkd::Before>,
+}
+
+/// The record of the applied topology, if there is a readable one.
+fn topology_record(ctx: &OpContext) -> Option<TopologyRecord> {
+    read_no_follow(&ctx.cfg.paths.topology_file(), 64 * 1024)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
 }
 
 /// Independent of the live topology marker, which must be removed even
@@ -690,11 +704,32 @@ async fn check_released(ctx: &OpContext, spec: &HostTopologySpec, w: &mut Warnin
     }
 }
 
+/// Applies the tap files to the taps of a running VM, so a changed VLAN
+/// list reaches them without a restart. A stopped VM has no taps; networkd
+/// configures them when libvirt creates them. During fail-open the taps are
+/// detached on purpose and stay so.
+async fn reconfigure_taps(ctx: &OpContext, w: &mut Warnings) {
+    if !matches!(super::fallback::load_state(ctx), Ok(None)) {
+        return;
+    }
+    let net = ctx.cfg.paths.host_path(Path::new("/sys/class/net"));
+    let taps: Vec<String> = VM_TAPS
+        .iter()
+        .filter(|t| net.join(t).exists())
+        .map(|t| (*t).to_owned())
+        .collect();
+    if !taps.is_empty() {
+        ctx.run_tolerant(commands::networkctl_reconfigure(&taps), &[], w)
+            .await;
+    }
+}
+
 pub(super) async fn apply_topology(
     ctx: &OpContext,
     spec: &HostTopologySpec,
 ) -> Result<PrivOutput, OpError> {
     verify_identities(ctx, spec).await?;
+    let stopped = networkd::needs_start(ctx).await?;
     ctx.remove_file(&ctx.cfg.paths.reconnect_file())?;
     let nf_off = disable_bridge_netfilter(ctx).await?;
     let nf_note = if nf_off.is_empty() {
@@ -734,10 +769,14 @@ pub(super) async fn apply_topology(
     let record = TopologyRecord {
         wan_nic: spec.wan_nic.clone(),
         lan_nic: spec.lan_nic.clone(),
+        // the first apply saw the host's own state; later ones see ours
+        networkd_before: topology_record(ctx)
+            .and_then(|r| r.networkd_before)
+            .or_else(|| stopped.clone()),
     };
     let bytes = serde_json::to_vec_pretty(&record).map_err(|e| OpError::Failed(e.to_string()))?;
     ctx.write_file(&paths.topology_file(), &bytes, 0o600)?;
-    if !changed && unenslaved_ports(ctx, spec).await?.is_empty() {
+    if !changed && stopped.is_none() && unenslaved_ports(ctx, spec).await?.is_empty() {
         return Ok(done(format!("host topology unchanged{nf_note}")));
     }
     let mut w = Warnings::default();
@@ -746,12 +785,17 @@ pub(super) async fn apply_topology(
     // connection and try to reactivate the profile during the handoff.
     ctx.run_optional(commands::nmcli_reload_conf(), &[], &mut w)
         .await;
+    if let Some(now) = &stopped {
+        let before = record.networkd_before.as_ref().unwrap_or(now);
+        networkd::enable_and_start(ctx, before, &mut w).await?;
+    }
     ctx.run(commands::networkctl_reload(), &[]).await?;
     ctx.run(
         commands::networkctl_reconfigure(&[spec.wan_nic.clone(), spec.lan_nic.clone()]),
         &[],
     )
     .await?;
+    reconfigure_taps(ctx, &mut w).await;
     tokio::time::timeout(Duration::from_secs(10), verify_ports(ctx, spec))
         .await
         .map_err(|_| OpError::Failed("Timed out verifying Ubuntu bridge membership".into()))??;
@@ -975,22 +1019,6 @@ fn restore_source(
     Ok(restored)
 }
 
-/// Skip an inactive networkd on Ubuntu Desktop, but never mistake a
-/// failure to query systemd for evidence that the service is stopped.
-async fn networkd_inactive(ctx: &OpContext) -> bool {
-    ctx.network_read(
-        commands::systemctl_is_active("systemd-networkd.service"),
-        |out| {
-            matches!(
-                (out.status, out.stdout_text().trim()),
-                (0, "active" | "") | (3 | 4, "inactive" | "failed" | "unknown" | "")
-            )
-        },
-    )
-    .await
-    .is_ok_and(|out| matches!(out.status, 3 | 4))
-}
-
 async fn remove_bridges(ctx: &OpContext, networkd: bool, w: &mut Warnings) -> Result<(), OpError> {
     if networkd {
         ctx.run_tolerant(commands::networkctl_delete(&BRIDGES), &["delete"], w)
@@ -1081,13 +1109,11 @@ async fn reload_nm(
 async fn reload_managers(
     ctx: &OpContext,
     manifest: &CaptureManifest,
-    networkd: bool,
+    networkd_runs: bool,
     w: &mut Warnings,
 ) -> Result<(), OpError> {
     let paths = &ctx.cfg.paths;
-    let topo: Option<TopologyRecord> = read_no_follow(&paths.topology_file(), 64 * 1024)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok());
+    let topo = topology_record(ctx);
     let mut profiles = BTreeMap::new();
     let mut ports = Vec::new();
     if let Some(t) = &topo {
@@ -1112,7 +1138,7 @@ async fn reload_managers(
         profiles.retain(|nic, uuid| manifest.nm_connections.get(nic) == Some(uuid));
     }
     let mut result = Ok(());
-    if networkd {
+    if networkd_runs {
         result = ctx
             .run(commands::networkctl_reload(), &[])
             .await
@@ -1125,14 +1151,21 @@ async fn reload_managers(
     // Still give NetworkManager a chance to recover the uplink if the
     // networkd reload failed on a mixed-renderer host.
     let nm = reload_nm(ctx, &mut profiles, topo.is_none(), w).await?;
-    if !networkd && !nm {
+    let was_active = topo
+        .as_ref()
+        .and_then(|t| t.networkd_before.as_ref())
+        .is_none_or(networkd::Before::was_active);
+    if !networkd_runs && !nm && !was_active {
+        // As before the activation: another tool configured the network.
+        w.push("Neither systemd-networkd nor NetworkManager ran before the activation. Check the role interfaces in Ubuntu.");
+    } else if !networkd_runs && !nm {
         return Err(OpError::Failed("Ubuntu network files restored, but neither systemd-networkd nor NetworkManager is running. Start the original network service and retry.".into()));
     }
     if let Err(e) = result {
         if !nm
             || !ports.is_empty()
             || manifest.nm_connections.is_empty()
-            || !networkd_inactive(ctx).await
+            || !networkd::inactive(ctx).await
         {
             return Err(e);
         }
@@ -1224,9 +1257,13 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
         };
         restored += restore_source(ctx, src, stored.as_ref(), &mut w)?;
     }
-    let networkd = !networkd_inactive(ctx).await;
+    let mut networkd_runs = !networkd::inactive(ctx).await;
     if had_topology {
-        remove_bridges(ctx, networkd, &mut w).await?;
+        remove_bridges(ctx, networkd_runs, &mut w).await?;
+    }
+    if let Some(before) = topology_record(ctx).and_then(|r| r.networkd_before) {
+        networkd::restore(ctx, &before, &mut w).await;
+        networkd_runs = !networkd::inactive(ctx).await;
     }
     let netplan = paths.host_path(Path::new("/etc/netplan"));
     if paths.host_path(Path::new(commands::NETPLAN)).is_file()
@@ -1241,7 +1278,7 @@ pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOut
             "Netplan could not generate Ubuntu network settings. Check /etc/netplan, including files added since this backup, and retry.".into()
         ))?;
     }
-    reload_managers(ctx, &manifest, networkd, &mut w).await?;
+    reload_managers(ctx, &manifest, networkd_runs, &mut w).await?;
     for (key, value) in &manifest.sysctls {
         // default.forwarding is captured for diagnostics only.
         if check_sysctl(key, value).is_ok() {

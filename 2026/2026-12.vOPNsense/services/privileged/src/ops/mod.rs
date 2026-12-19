@@ -17,6 +17,7 @@ mod dhcp;
 mod fallback;
 mod foreign_vm;
 mod hostnet;
+mod networkd;
 mod nft;
 mod release;
 mod runtime_root;
@@ -40,7 +41,7 @@ use vop_domain::units::UtcTimestamp;
 
 pub use apt::parse_upgradable;
 pub use hostnet::{CaptureManifest, CapturedFile};
-pub use nft::{apply_boot_guard, declares_table};
+pub use nft::{GuardAtStart, apply_boot_guard, declares_table};
 
 /// Looks up local accounts (for per-user hypervisors).
 pub trait Accounts: Send + Sync {

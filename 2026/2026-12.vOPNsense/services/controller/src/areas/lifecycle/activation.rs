@@ -390,6 +390,38 @@ fn root_of(c: &AppState) -> Result<RuntimeRoot, StepError> {
         .ok_or_else(|| StepError::new("no runtime root"))
 }
 
+/// The management network of the approved configuration. One left by an
+/// earlier activation with other addresses is replaced while the VM is off:
+/// the operator approved the new addresses with `ACTIVATE`.
+async fn ensure_mgmt_network(
+    c: &AppState,
+    cx: &crate::ops::StepCx,
+    spec: &MgmtNetworkSpec,
+) -> Result<(), StepError> {
+    use vop_virt::hypervisor::{ensure_mgmt_network, update_mgmt_network};
+    let fail = |e: vop_virt::VirtError| StepError::new(e.to_string());
+    let hv = c.ports.hypervisor.as_ref();
+    let mismatch = match ensure_mgmt_network(hv, spec).await {
+        Ok(_) => return Ok(()),
+        Err(e @ vop_virt::VirtError::MgmtNetworkMismatch { .. }) => e,
+        Err(e) => return Err(fail(e)),
+    };
+    if let Some(uuid) = support::vm_uuid(c) {
+        match hv.domain_state(uuid).await {
+            Ok(s) if s.is_active() => return Err(fail(mismatch)),
+            Ok(_) | Err(vop_virt::VirtError::DomainNotFound(_)) => {}
+            Err(e) => return Err(fail(e)),
+        }
+    }
+    let action = ConfirmableAction::UpdateMgmtNetwork;
+    let actor = support::actor_of(cx)?;
+    let conf = OperatorConfirmation::verify(&actor.user, action, action.confirmation_phrase())
+        .map_err(fail)?;
+    update_mgmt_network(hv, spec, &conf).await.map_err(fail)?;
+    cx.note_step("the management network was replaced with the approved addresses");
+    Ok(())
+}
+
 /// The managed domain identity (generated once, VM-001).
 fn identity(c: &AppState, root: &RuntimeRoot) -> Result<DomainIdentity, StepError> {
     let store = c.areas.lifecycle.store(c);
@@ -599,12 +631,9 @@ fn plan(
                 .lock()
                 .clone()
                 .ok_or_else(|| StepError::new("no image"))?;
-            let hv = c.ports.hypervisor.clone();
             let mgmt = MgmtNetworkSpec::from_mgmt_cfg(&cf.mgmt)
                 .map_err(|e| StepError::new(e.to_string()))?;
-            vop_virt::hypervisor::ensure_mgmt_network(hv.as_ref(), &mgmt)
-                .await
-                .map_err(|e| StepError::new(e.to_string()))?;
+            ensure_mgmt_network(&c, &cx, &mgmt).await?;
             let ports = c.areas.lifecycle.ports(&c);
             ports
                 .provisioner

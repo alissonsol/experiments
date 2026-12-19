@@ -115,11 +115,22 @@ async fn vm_controls_and_policy() {
     );
     assert!(!h.vm_running());
     assert_eq!(h.ctx().state.snapshot().state, Shown::Stopped);
+    // VM-004: a start brings the disks to the approved sizes first; a
+    // failure there is an alarm, not a router that stays off.
+    let before = h.fakes.provisioner.disks().len();
+    h.fakes.provisioner.fail("ensure_disks");
     assert_eq!(
         run(&h, "POST", "/vm/start", empty.clone()).await,
         OperationState::Succeeded
     );
     assert!(h.until(20, |h| h.vm_running() && h.links_up()).await);
+    let disks = h.fakes.provisioner.disks();
+    assert_eq!(disks.len(), before + 1);
+    assert_eq!(
+        disks.last(),
+        Some(&(valid_config().resources.clone(), false))
+    );
+    assert!(h.ctx().state.alarms().iter().any(|a| a.code == "vm-disks"));
     assert!(
         h.until(10, |h| h.ctx().state.snapshot().state != Shown::Stopped)
             .await

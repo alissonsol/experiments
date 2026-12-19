@@ -171,10 +171,11 @@ impl vopnsensed::areas::config_security::ports::LifecycleHooks for QaHooks {
     async fn define_vm(
         &self,
         _actor: &vop_domain::ids::Actor,
-        resources: &vop_domain::config::VmResources,
+        cfg: &DesiredConfig,
     ) -> Result<(), String> {
         println!(
-            "[hooks] VM definition recorded (the QA domain is managed by run.sh): {resources:?}"
+            "[hooks] VM definition recorded (the QA domain is managed by run.sh): {:?}",
+            cfg.resources
         );
         Ok(())
     }

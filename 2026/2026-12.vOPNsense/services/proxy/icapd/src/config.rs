@@ -495,6 +495,11 @@ mod tests {
         assert_eq!(c.squid.purge_addr, SquidCfg::default().purge_addr);
         assert_eq!(c.replay.home_net, vec!["192.168.1.0/24", "fd00:20::/64"]);
         assert_eq!(c.replay.device, ReplayCfg::default().device);
+        assert_eq!(c.hold.window, 131_072, "proxy.hold_window");
+        assert_eq!(
+            c.hold.flow_close_deadline_ms,
+            HoldCfg::default().flow_close_deadline_ms
+        );
     }
 
     #[test]

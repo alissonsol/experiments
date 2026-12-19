@@ -706,6 +706,24 @@ fn material_renders_the_initial_document() {
     ));
 }
 
+/// The first boot already uses the addressing the later apply renders.
+#[test]
+fn initial_document_resolves_tracking_of_a_static_routed_prefix() {
+    let mut cfg = crate::testkit::valid_config();
+    cfg.wan.v6 = vop_domain::config::Wan6::Static6 {
+        addr: "2001:db8:ffff::2/64".parse().expect("n"),
+        gw: "2001:db8:ffff::1".parse().expect("a"),
+        prefix: Some("2001:db8:100::/48".parse().expect("n")),
+    };
+    let m =
+        GuestMaterial::generate(Uuid::new_v4(), &cfg, OffsetDateTime::now_utc()).expect("material");
+    let caps = vop_opnsense::compat::lookup(VERSION).expect("caps");
+    let doc = initial_document(&cfg, caps, &m, None, None).expect("doc");
+    let text = doc.expose();
+    assert!(text.contains("<ipaddrv6>2001:db8:100:14::1</ipaddrv6>"));
+    assert!(!text.contains("track6"));
+}
+
 #[test]
 fn initial_document_lets_the_controller_reach_the_guest_after_the_reboot() {
     use vop_contracts::pfrules::{PortSpec, RuleAction};

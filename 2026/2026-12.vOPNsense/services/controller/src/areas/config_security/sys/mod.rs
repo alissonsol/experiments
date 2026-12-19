@@ -30,7 +30,7 @@ use vop_contracts::guest::{Checkpoint, NdpObservation, StreamRecord};
 use vop_contracts::privileged::{HostTopologySpec, PrivOp, PrivOutput};
 use vop_contracts::probe::IcapdEvent;
 use vop_domain::approval::ApprovalKind;
-use vop_domain::config::{DesiredConfig, VmResources};
+use vop_domain::config::DesiredConfig;
 use vop_domain::events::DomainEvent;
 use vop_domain::ids::Actor;
 use vop_domain::network::MacAddr;
@@ -212,12 +212,9 @@ impl ApplyPorts for LivePorts {
         .map_err(|e| PortError::Failed(e.message))
     }
 
-    async fn define_vm(&self, actor: &Actor, resources: &VmResources) -> Result<(), PortError> {
+    async fn define_vm(&self, actor: &Actor, cfg: &DesiredConfig) -> Result<(), PortError> {
         match self.hooks() {
-            Some(h) => h
-                .define_vm(actor, resources)
-                .await
-                .map_err(PortError::Failed),
+            Some(h) => h.define_vm(actor, cfg).await.map_err(PortError::Failed),
             None => Err(PortError::unavailable(
                 "VM redefinition",
                 "the lifecycle area has not registered its VM hook",

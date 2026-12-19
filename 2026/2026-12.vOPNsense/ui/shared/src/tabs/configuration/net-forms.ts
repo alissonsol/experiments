@@ -8,14 +8,18 @@
 // keys, arrays replaced), so switching a mode (DHCP → static) leaves no keys
 // of the old mode behind. Validation issues are shown next to the field
 // whose path they name; the rest of the section's issues below the form.
+// The controller refuses a draft with an empty or malformed address, so a
+// mode or table row that still misses a required field stays in the session
+// (`ConfigSession.setIncomplete`) until it is complete.
 import { actionButton } from '../../components/action';
 import { formDialog } from '../../components/dialog';
 import { mergePatchFor, normalizePath } from '../../components/form';
 import { val } from '../../components/value';
 import { h } from '../../dom';
 import type { DesiredConfig, Dhcp4Cfg, DhcpOption, MgmtCfg, NetCfg, RaMode, Reservation, StaticRoute, ValidationIssue, VlanCfg, Wan6, WanCfg, WanMode } from '../../generated/index';
-import { resource } from '../../store/resource';
+import { resource, sameData } from '../../store/resource';
 import { kv, loaded, panel, reactiveForm, toolbar, type ViewContext } from '../../view';
+import { ip, ip4, ip6, mac, net4, net6, net as netCheck, type Check } from './addresses';
 
 /** The secret store key of the PPPoE password. */
 export const PPPOE_SECRET = 'pppoe-wan';
@@ -92,6 +96,8 @@ function fieldRow(sink: IssueSink, label: string, path: string, help: string | u
 
 interface TextOpts {
   readonly optional?: boolean;
+  /** Syntax of a non-empty value. */
+  readonly check?: Check;
   readonly placeholder?: string;
   readonly help?: string;
 }
@@ -104,6 +110,8 @@ function textField(sink: IssueSink, label: string, path: string, value: string |
       onchange: (e: Event) => {
         const s = (e.target as HTMLInputElement).value.trim();
         if (s === '' && !o.optional) return fail('a value is required');
+        const wrong = s === '' ? null : (o.check?.(s) ?? null);
+        if (wrong !== null) return fail(wrong);
         ok();
         commit(s === '' ? null : s);
       },
@@ -175,17 +183,22 @@ function selectField<T extends string>(sink: IssueSink, label: string, path: str
   );
 }
 
-function listField(sink: IssueSink, label: string, path: string, value: readonly string[], commit: (v: string[]) => void, help: string): HTMLElement {
-  return fieldRow(sink, label, path, help, () => {
+function listField(sink: IssueSink, label: string, path: string, value: readonly string[], commit: (v: string[]) => void, help: string, check: Check): HTMLElement {
+  return fieldRow(sink, label, path, help, (fail, ok) => {
     const ta = h('textarea', {
       rows: 3,
-      onchange: (e: Event) =>
-        commit(
-          (e.target as HTMLTextAreaElement).value
-            .split(/[\n,]/)
-            .map((x) => x.trim())
-            .filter((x) => x !== ''),
-        ),
+      onchange: (e: Event) => {
+        const list = (e.target as HTMLTextAreaElement).value
+          .split(/[\n,]/)
+          .map((x) => x.trim())
+          .filter((x) => x !== '');
+        for (const x of list) {
+          const wrong = check(x);
+          if (wrong !== null) return fail(`${x}: ${wrong}`);
+        }
+        ok();
+        commit(list);
+      },
     });
     ta.value = value.join('\n');
     return ta;
@@ -195,39 +208,128 @@ function listField(sink: IssueSink, label: string, path: string, value: readonly
 /** A group of fields with a legend. */
 const group = (legend: string, ...children: (HTMLElement | null)[]): HTMLElement => h('fieldset', { class: 'subform' }, h('legend', null, legend), ...children);
 
+/** Turns a section into its merge patch; `undefined` when nothing changed. */
+type PatchOf<T> = (next: T) => Record<string, unknown> | undefined;
+
+const report = (ctx: ViewContext, p: Promise<unknown>): void => {
+  p.catch((e: unknown) => ctx.notify.error(e));
+};
+
+/** Settings that are only valid together (the fields of a mode). */
+interface Held<T> {
+  /** The held settings, else the draft's. */
+  get(): T;
+  /** Saves `next`, or holds it while a required field is empty. `redraw`: the change shows or hides fields. */
+  set(next: T, redraw?: boolean): void;
+  /** Explains that the settings are held, with a way back; `null` when they
+   * are not. Shown before the fields: Tab then leads from the last field to
+   * the next setting, not to a button that goes away with the save. */
+  note(): HTMLElement | null;
+}
+
+function held<T>(ctx: ViewContext, key: string, label: (v: T) => string, saved: T, complete: (v: T) => boolean, patchOf: PatchOf<T>): Held<T> {
+  const cs = ctx.config;
+  const get = (): T => (cs.incompleteEdit(key)?.value ?? saved) as T;
+  return {
+    get,
+    set: (next, redraw = false) => {
+      if (!complete(next)) return cs.setIncomplete(key, label(next), next, redraw);
+      const patch = patchOf(next);
+      if (patch === undefined) return cs.dropIncomplete(key);
+      report(ctx, cs.saveCompleted(key, next, patch));
+    },
+    note: () =>
+      cs.incompleteEdit(key)
+        ? h(
+            'div',
+            { class: 'warnings held-note', role: 'status' },
+            h('p', null, `${label(get())}: not saved yet. Fill in every required field to add it to the draft.`),
+            h('button', { type: 'button', dataset: { path: `${key}.undo` }, onclick: () => cs.dropIncomplete(key) }, 'Undo'),
+          )
+        : null,
+  };
+}
+
 interface Column<R> {
   readonly label: string;
   readonly key: keyof R & string;
   readonly optional?: boolean;
-  readonly number?: boolean;
+  /** Stored for an empty optional cell (default `null`). */
+  readonly empty?: string;
+  /** Bounds of a whole-number column. */
+  readonly number?: { readonly min: number; readonly max: number };
+  readonly check?: Check;
   readonly placeholder?: string;
 }
 
-/** A table of rows (DHCP options, reservations, routes) with add and remove. */
-function rowEditor<R extends object>(sink: IssueSink, title: string, item: string, path: string, rows: readonly R[], columns: readonly Column<R>[], blank: () => R, commit: (rows: R[]) => void): HTMLElement {
-  const set = (i: number, key: keyof R & string, raw: string, fail: (m: string) => void): void => {
-    const c = columns.find((x) => x.key === key) as Column<R>;
-    let v: unknown = raw.trim();
-    if (v === '') {
-      if (!c.optional) return fail(`${c.label}: ${c.number ? 'a number' : 'a value'} is required`);
-      v = null;
-    } else if (c.number) {
-      const r = parseWhole(raw, { min: 0 });
-      if (!r.ok) return fail(`${c.label}: ${r.error}`);
-      v = r.value;
-    }
-    commit(rows.map((r, n) => (n === i ? ({ ...r, [key]: v } as R) : r)));
-  };
+interface RowTable<R> {
+  readonly title: string;
+  readonly item: string;
+  readonly path: string;
+  /** Names the network (or WAN) in messages. */
+  readonly owner: string;
+  readonly rows: readonly R[];
+  readonly columns: readonly Column<R>[];
+  readonly patchOf: PatchOf<R[]>;
+}
+
+/**
+ * A table of rows (DHCP options, reservations, routes) with add and remove.
+ * A new row is held, at the end of the table, until its required cells are
+ * filled in.
+ */
+function rowEditor<R extends object>(ctx: ViewContext, sink: IssueSink, t: RowTable<R>): HTMLElement {
+  const { path, rows, columns } = t;
+  const cs = ctx.config;
+  const label = `${t.owner}: new ${t.item}`;
+  const current = cs.incompleteEdit(path);
+  // While the new row is being saved the draft can already contain it.
+  const fresh = current && !(current.saving && rows.some((r) => sameData(r, current.value))) ? (current.value as R) : null;
+  const shown = fresh ? [...rows, fresh] : rows;
   const err = h('div', { class: 'field-error', role: 'alert' });
-  const fail = (m: string): void => {
-    err.textContent = m;
+  const save = (next: R[]): void => {
+    const patch = t.patchOf(next);
+    if (patch) report(ctx, cs.patch(patch));
   };
+  const filled = (r: R): boolean => columns.every((c) => c.optional || (r[c.key] !== null && r[c.key] !== ''));
+  const set = (i: number, c: Column<R>, raw: string): void => {
+    const s = raw.trim();
+    const fail = (m: string): void => {
+      err.textContent = `${c.label}: ${m}`;
+    };
+    let v: unknown = s;
+    if (s === '') {
+      if (!c.optional) return fail(`${c.number ? 'a number' : 'a value'} is required`);
+      v = c.empty ?? null;
+    } else if (c.number) {
+      const r = parseWhole(s, c.number);
+      if (!r.ok) return fail(r.error);
+      v = r.value;
+    } else {
+      const wrong = c.check?.(s) ?? null;
+      if (wrong !== null) return fail(wrong);
+    }
+    err.textContent = '';
+    if (i < rows.length) return save(rows.map((r, n) => (n === i ? ({ ...r, [c.key]: v } as R) : r)));
+    const next = { ...((cs.incompleteEdit(path)?.value as R | undefined) ?? fresh), [c.key]: v } as R;
+    const patch = filled(next) ? t.patchOf([...rows, next]) : undefined;
+    if (patch) report(ctx, cs.saveCompleted(path, next, patch));
+    else cs.setIncomplete(path, label, next);
+  };
+  const add = (e: Event): void => {
+    const form = (e.currentTarget as HTMLElement).closest('form')?.parentElement;
+    const blank = Object.fromEntries(columns.map((c) => [c.key, c.optional ? (c.empty ?? null) : c.number ? null : '']));
+    cs.setIncomplete(path, label, blank);
+    // After the form shows the new row.
+    setTimeout(() => form?.querySelector<HTMLElement>(`[data-path="${path}[${rows.length}].${columns[0]?.key}"]`)?.focus(), 0);
+  };
+  const remove = (i: number): void => (i < rows.length ? save(rows.filter((_, n) => n !== i)) : cs.dropIncomplete(path));
   const issuesOf = (i: number): ValidationIssue[] => columns.flatMap((c) => sink.at(`${path}[${i}].${c.key}`)).concat(sink.at(`${path}[${i}]`));
   return h(
     'div',
     { class: 'row-editor', dataset: { path } },
-    h('h4', null, title),
-    rows.length
+    h('h4', null, t.title),
+    shown.length
       ? h(
           'table',
           { class: 'data' },
@@ -235,7 +337,7 @@ function rowEditor<R extends object>(sink: IssueSink, title: string, item: strin
           h(
             'tbody',
             null,
-            rows.map((r, i) => {
+            shown.map((r, i) => {
               const issues = issuesOf(i);
               return [
                 h(
@@ -243,11 +345,19 @@ function rowEditor<R extends object>(sink: IssueSink, title: string, item: strin
                   null,
                   columns.map((c) => {
                     const v = (r as Record<string, unknown>)[c.key];
-                    const inp = h('input', { type: c.number ? 'number' : 'text', 'aria-label': `${c.label} ${i + 1}`, placeholder: c.placeholder, dataset: { path: `${path}[${i}].${c.key}` }, onchange: (e: Event) => set(i, c.key, (e.target as HTMLInputElement).value, fail) });
+                    const inp = h('input', {
+                      type: c.number ? 'number' : 'text',
+                      min: c.number?.min,
+                      max: c.number?.max,
+                      'aria-label': `${c.label} ${i + 1}`,
+                      placeholder: c.placeholder,
+                      dataset: { path: `${path}[${i}].${c.key}` },
+                      onchange: (e: Event) => set(i, c, (e.target as HTMLInputElement).value),
+                    });
                     inp.value = v === null || v === undefined ? '' : String(v);
                     return h('td', null, inp);
                   }),
-                  h('td', null, h('button', { type: 'button', 'aria-label': `Remove row ${i + 1}`, onclick: () => commit(rows.filter((_, n) => n !== i)) }, 'Remove')),
+                  h('td', null, h('button', { type: 'button', 'aria-label': `Remove row ${i + 1}`, dataset: { path: `${path}[${i}].remove` }, onclick: () => remove(i) }, 'Remove')),
                 ),
                 issues.length ? h('tr', null, h('td', { colspan: columns.length + 1, class: 'field-error' }, issueLines(issues))) : null,
               ];
@@ -256,7 +366,8 @@ function rowEditor<R extends object>(sink: IssueSink, title: string, item: strin
         )
       : h('p', { class: 'muted' }, 'None.'),
     err,
-    h('button', { type: 'button', onclick: () => commit([...rows, blank()]) }, `Add ${item}`),
+    fresh ? h('p', { class: 'warnings held-note', role: 'status' }, `The new ${t.item} is saved when ${columns.filter((c) => !c.optional).map((c) => c.label).join(' and ')} are filled in.`) : null,
+    h('button', { type: 'button', disabled: fresh !== null, dataset: { path: `${path}.add` }, onclick: add }, `Add ${t.item}`),
   );
 }
 
@@ -265,12 +376,19 @@ function proposedOf(ctx: ViewContext): DesiredConfig | undefined {
   return ctx.config.proposed();
 }
 
-/** Saves a section: the merge patch from `old` to `next`, nothing when equal. */
-function saver<T>(ctx: ViewContext, path: string, old: T): (next: T) => void {
+/** The merge patch of the section at `path` from `old` to the next value. */
+function patcher<T>(path: string, old: T): PatchOf<T> {
   return (next) => {
     const d = diffPatch(old, next);
-    if (d === undefined) return;
-    ctx.config.patch(mergePatchFor(path, d)).catch((e: unknown) => ctx.notify.error(e));
+    return d === undefined ? undefined : mergePatchFor(path, d);
+  };
+}
+
+/** Saves a section: nothing when equal; `saved` runs once the controller has it. */
+function saver<T>(ctx: ViewContext, patchOf: PatchOf<T>): (next: T, saved?: () => void) => void {
+  return (next, saved) => {
+    const patch = patchOf(next);
+    if (patch) report(ctx, ctx.config.patch(patch).then(saved));
   };
 }
 
@@ -279,6 +397,7 @@ function sectionForm(ctx: ViewContext, prefixes: readonly string[], render: (cfg
   return reactiveForm(ctx, () => {
     const cfg = proposedOf(ctx);
     if (!cfg) return val(null, 'configuration not loaded');
+    ctx.config.incompleteRevision.get();
     const sink = new IssueSink(ctx.config.issues.get(), prefixes);
     const body = render(cfg, sink);
     const rest = sink.rest();
@@ -333,19 +452,25 @@ export function wan6Of(kind: Wan6['kind'], cur: Wan6): Wan6 {
 
 function wanBody(ctx: ViewContext, cfg: DesiredConfig, sink: IssueSink): (HTMLElement | null)[] {
   const wan = cfg.wan;
-  const save = saver<WanCfg>(ctx, 'wan', wan);
+  const patchOf = patcher<WanCfg>('wan', wan);
+  const save = saver(ctx, patchOf);
   const set = (p: Partial<WanCfg>): void => save({ ...wan, ...p });
-  const m = wan.mode4;
-  const v6 = wan.v6;
-  const setM = (p: Partial<WanMode>): void => set({ mode4: { ...m, ...p } as WanMode });
-  const set6 = (p: Partial<Wan6>): void => set({ v6: { ...v6, ...p } as Wan6 });
+  const mode = held<WanMode>(ctx, 'wan.mode4', () => 'WAN static IPv4 address', wan.mode4, (v) => v.kind !== 'static4' || (v.addr !== '' && v.gw !== ''), (v) => patchOf({ ...wan, mode4: v }));
+  const mode6 = held<Wan6>(ctx, 'wan.v6', () => 'WAN static IPv6 address', wan.v6, (v) => v.kind !== 'static6' || (v.addr !== '' && v.gw !== ''), (v) => patchOf({ ...wan, v6: v }));
+  const m = mode.get();
+  const v6 = mode6.get();
+  const setM = (p: Partial<WanMode>): void => mode.set({ ...mode.get(), ...p } as WanMode);
+  const set6 = (p: Partial<Wan6>): void => mode6.set({ ...mode6.get(), ...p } as Wan6);
+  // Going back to the draft's own mode restores its values.
+  const setKind = (k: WanMode['kind']): void => mode.set(wanModeOf(k, wan.mode4));
+  const setKind6 = (k: Wan6['kind']): void => mode6.set(wan6Of(k, wan.v6));
   const mode4Fields: (HTMLElement | null)[] =
     m.kind === 'dhcp4'
       ? [textField(sink, 'DHCP client ID', 'wan.mode4.client_id', m.client_id, (v) => setM({ client_id: v }), { optional: true, help: 'Optional. Only if the provider requires one.' })]
       : m.kind === 'static4'
         ? [
-            textField(sink, 'Address with prefix length', 'wan.mode4.addr', m.addr, (v) => setM({ addr: v ?? '' }), { placeholder: '203.0.113.10/24' }),
-            textField(sink, 'Gateway', 'wan.mode4.gw', m.gw, (v) => setM({ gw: v ?? '' }), { placeholder: '203.0.113.1' }),
+            textField(sink, 'Address with prefix length', 'wan.mode4.addr', m.addr, (v) => setM({ addr: v ?? '' }), { check: net4, placeholder: '203.0.113.10/24' }),
+            textField(sink, 'Gateway', 'wan.mode4.gw', m.gw, (v) => setM({ gw: v ?? '' }), { check: ip4, placeholder: '203.0.113.1' }),
           ]
         : [
             textField(sink, 'User name', 'wan.mode4.user', m.user, (v) => setM({ user: v ?? '' })),
@@ -370,40 +495,41 @@ function wanBody(ctx: ViewContext, cfg: DesiredConfig, sink: IssueSink): (HTMLEl
         ]
       : v6.kind === 'static6'
         ? [
-            textField(sink, 'Address with prefix length', 'wan.v6.addr', v6.addr, (v) => set6({ addr: v ?? '' }), { placeholder: '2001:db8::2/64' }),
-            textField(sink, 'Gateway', 'wan.v6.gw', v6.gw, (v) => set6({ gw: v ?? '' }), { placeholder: '2001:db8::1' }),
-            textField(sink, 'Routed prefix for the LANs', 'wan.v6.prefix', v6.prefix, (v) => set6({ prefix: v }), { optional: true, placeholder: '2001:db8:100::/56', help: 'Optional. The prefix the provider routes to you; LANs and VLANs can track it.' }),
+            textField(sink, 'Address with prefix length', 'wan.v6.addr', v6.addr, (v) => set6({ addr: v ?? '' }), { check: net6, placeholder: '2001:db8::2/64' }),
+            textField(sink, 'Gateway', 'wan.v6.gw', v6.gw, (v) => set6({ gw: v ?? '' }), { check: ip6, placeholder: '2001:db8::1' }),
+            textField(sink, 'Routed prefix for the LANs', 'wan.v6.prefix', v6.prefix, (v) => set6({ prefix: v }), { check: net6, optional: true, placeholder: '2001:db8:100::/56', help: 'Optional. The prefix the provider routes to you; LANs and VLANs can track it.' }),
           ]
         : [];
   return [
     group(
       'IPv4',
-      selectField(sink, 'Connection', 'wan.mode4', WAN4_KINDS, m.kind, (k) => set({ mode4: wanModeOf(k, m) })),
+      mode.note(),
+      selectField(sink, 'Connection', 'wan.mode4', WAN4_KINDS, m.kind, setKind),
       ...mode4Fields,
     ),
     group(
       'IPv6',
-      selectField(sink, 'IPv6', 'wan.v6', WAN6_KINDS, v6.kind, (k) => set({ v6: wan6Of(k, v6) }), 'Choose "No IPv6" when the upstream delegates no prefix.'),
+      mode6.note(),
+      selectField(sink, 'IPv6', 'wan.v6', WAN6_KINDS, v6.kind, setKind6, 'Choose "No IPv6" when the upstream delegates no prefix.'),
       ...v6Fields,
     ),
     group(
       'Link',
       numField(sink, 'VLAN tag', 'wan.vlan', wan.vlan, (v) => set({ vlan: v }), { optional: true, min: 1, max: 4094, help: 'Optional. Only if the provider requires a tagged WAN.' }),
-      textField(sink, 'MAC address override', 'wan.mac', wan.mac, (v) => set({ mac: v }), { optional: true, placeholder: '02:00:00:00:00:01' }),
+      textField(sink, 'MAC address override', 'wan.mac', wan.mac, (v) => set({ mac: v }), { check: mac, optional: true, placeholder: '02:00:00:00:00:01' }),
       numField(sink, 'MTU', 'wan.mtu', wan.mtu, (v) => set({ mtu: v }), { optional: true, min: 576, max: 9216 }),
-      rowEditor<DhcpOption>(
-        sink,
-        'DHCP options',
-        'DHCP option',
-        'wan.custom_dhcp_options',
-        wan.custom_dhcp_options,
-        [
-          { label: 'Code', key: 'code', number: true },
+      rowEditor<DhcpOption>(ctx, sink, {
+        title: 'DHCP options',
+        item: 'DHCP option',
+        path: 'wan.custom_dhcp_options',
+        owner: 'WAN',
+        rows: wan.custom_dhcp_options,
+        columns: [
+          { label: 'Code', key: 'code', number: { min: 1, max: 254 } },
           { label: 'Value', key: 'value' },
         ],
-        () => ({ code: 0, value: '' }),
-        (rows) => set({ custom_dhcp_options: rows }),
-      ),
+        patchOf: (rows) => patchOf({ ...wan, custom_dhcp_options: rows }),
+      }),
     ),
   ];
 }
@@ -464,39 +590,63 @@ const RA_MODES: readonly (readonly [RaMode, string])[] = [
   ['assisted', 'SLAAC and DHCPv6'],
 ];
 
+/** A static prefix needs its gateway, a DHCPv6 range both ends. */
+function v6Complete(v: NetCfg['v6']): boolean {
+  if (!v) return true;
+  const a = v.addressing;
+  const r = v.dhcp6_range ?? null;
+  return (a.kind !== 'static' || (a.prefix !== '' && a.gateway !== '')) && (r === null || (r.start !== '' && r.end !== ''));
+}
+
 /** Fields of one network (untagged LAN or a VLAN) at `path`. */
-function netFields(sink: IssueSink, path: string, net: NetCfg, commit: (n: NetCfg) => void): (HTMLElement | null)[] {
-  const set = (p: Partial<NetCfg>): void => commit({ ...net, ...p });
+function netFields(ctx: ViewContext, sink: IssueSink, path: string, net: NetCfg, patchOf: PatchOf<NetCfg>): (HTMLElement | null)[] {
+  const save = saver(ctx, patchOf);
+  const set = (p: Partial<NetCfg>): void => save({ ...net, ...p });
   // `?? null`: a key the server left out is off, like an explicit null.
-  const d4 = net.dhcp4 ?? null;
-  const setD4 = (p: Partial<Dhcp4Cfg>): void => set({ dhcp4: { ...(d4 ?? defaultDhcp4(net.v4)), ...p } });
-  const v6 = net.v6 ?? null;
+  const saved4 = net.dhcp4 ?? null;
+  const dhcp = held<Dhcp4Cfg | null>(ctx, `${path}.dhcp4`, () => `${net.name}: DHCP server`, saved4, (v) => !v?.enabled || (v.pool_start !== '' && v.pool_end !== ''), (v) => patchOf({ ...net, dhcp4: v }));
+  const d4 = dhcp.get();
+  const setD4 = (p: Partial<Dhcp4Cfg>): void => dhcp.set({ ...(dhcp.get() ?? defaultDhcp4(net.v4)), ...p });
+  const saved6 = net.v6 ?? null;
+  const ipv6 = held<NetCfg['v6']>(ctx, `${path}.v6`, (v) => `${net.name}: ${v?.addressing.kind === 'static' ? 'static IPv6' : 'DHCPv6 range'}`, saved6, v6Complete, (v) => patchOf({ ...net, v6: v }));
+  const v6 = ipv6.get();
   const v6Kind = v6 === null ? 'off' : v6.addressing.kind;
   const setV6Kind = (k: (typeof V6_KINDS)[number][0]): void => {
     if (k === v6Kind) return;
-    if (k === 'off') return set({ v6: null });
+    if (k === 'off') return ipv6.set(null);
+    if (k === saved6?.addressing.kind) return ipv6.set(saved6);
     const addressing = k === 'track' ? ({ kind: 'track', pd_subnet_id: 0 } as const) : ({ kind: 'static', prefix: '', gateway: '' } as const);
-    set({ v6: { ra: v6?.ra ?? 'slaac', dhcp6_range: v6?.dhcp6_range ?? null, addressing } });
+    ipv6.set({ ra: v6?.ra ?? 'slaac', dhcp6_range: v6?.dhcp6_range ?? null, addressing }, true);
   };
   const v6Fields: (HTMLElement | null)[] = [];
   if (v6 !== null) {
-    const setV6 = (p: Partial<typeof v6>): void => set({ v6: { ...v6, ...p } });
+    const now = (): NonNullable<NetCfg['v6']> => ipv6.get() ?? v6;
+    const setV6 = (p: Partial<typeof v6>, redraw = false): void => ipv6.set({ ...now(), ...p }, redraw);
+    const setStatic = (p: { prefix?: string; gateway?: string }): void => setV6({ addressing: { ...a, ...now().addressing, ...p } as typeof a });
     const a = v6.addressing;
     if (a.kind === 'track') {
       v6Fields.push(numField(sink, 'Subnet ID', `${path}.v6.addressing.pd_subnet_id`, a.pd_subnet_id, (v) => setV6({ addressing: { kind: 'track', pd_subnet_id: v ?? 0 } }), { min: 0, max: 65535, help: 'Which /64 of the delegated prefix this network uses; unique per network.' }));
     } else {
       v6Fields.push(
-        textField(sink, 'Prefix', `${path}.v6.addressing.prefix`, a.prefix, (v) => setV6({ addressing: { ...a, prefix: v ?? '' } }), { placeholder: 'fd00:1::/64' }),
-        textField(sink, 'Gateway address', `${path}.v6.addressing.gateway`, a.gateway, (v) => setV6({ addressing: { ...a, gateway: v ?? '' } }), { placeholder: 'fd00:1::1' }),
+        textField(sink, 'Prefix', `${path}.v6.addressing.prefix`, a.prefix, (v) => setStatic({ prefix: v ?? '' }), { check: net6, placeholder: 'fd00:1::/64' }),
+        textField(sink, 'Gateway address', `${path}.v6.addressing.gateway`, a.gateway, (v) => setStatic({ gateway: v ?? '' }), { check: ip6, placeholder: 'fd00:1::1' }),
       );
     }
-    v6Fields.push(selectField(sink, 'Router advertisements', `${path}.v6.ra`, RA_MODES, v6.ra, (v) => setV6({ ra: v })));
+    v6Fields.push(selectField(sink, 'Router advertisements', `${path}.v6.ra`, RA_MODES, v6.ra, (ra) => {
+      // Without DHCPv6 the range is not shown: do not wait for its other end.
+      const r = now().dhcp6_range ?? null;
+      const half = r !== null && (r.start === '' || r.end === '');
+      setV6({ ra, ...(ra === 'slaac' && half ? { dhcp6_range: null } : {}) }, true);
+    }));
     if (v6.ra !== 'slaac') {
       const r = v6.dhcp6_range;
-      const setRange = (start: string | null, end: string | null): void => setV6({ dhcp6_range: !start && !end ? null : { start: start ?? '', end: end ?? '' } });
+      const setRange = (p: { start?: string; end?: string }): void => {
+        const next = { start: '', end: '', ...now().dhcp6_range, ...p };
+        setV6({ dhcp6_range: next.start === '' && next.end === '' ? null : next });
+      };
       v6Fields.push(
-        textField(sink, 'DHCPv6 range start', `${path}.v6.dhcp6_range.start`, r?.start ?? null, (v) => setRange(v, r?.end ?? null), { optional: true }),
-        textField(sink, 'DHCPv6 range end', `${path}.v6.dhcp6_range.end`, r?.end ?? null, (v) => setRange(r?.start ?? null, v), { optional: true }),
+        textField(sink, 'DHCPv6 range start', `${path}.v6.dhcp6_range.start`, r?.start ?? null, (v) => setRange({ start: v ?? '' }), { optional: true, check: ip6, help: 'Optional. Set both ends or neither.' }),
+        textField(sink, 'DHCPv6 range end', `${path}.v6.dhcp6_range.end`, r?.end ?? null, (v) => setRange({ end: v ?? '' }), { optional: true, check: ip6 }),
       );
     }
   }
@@ -504,52 +654,51 @@ function netFields(sink: IssueSink, path: string, net: NetCfg, commit: (n: NetCf
     textField(sink, 'Name', `${path}.name`, net.name, (v) => set({ name: v ?? '' })),
     group(
       'IPv4',
-      textField(sink, 'Network', `${path}.v4`, net.v4, (v) => set({ v4: v }), { optional: true, placeholder: '192.168.1.0/24', help: 'Address and prefix length. Empty: no IPv4 on this network.' }),
-      textField(sink, 'Appliance address (gateway)', `${path}.gw4`, net.gw4, (v) => set({ gw4: v }), { optional: true, placeholder: '192.168.1.1' }),
-      boolField(sink, 'DHCP server', `${path}.dhcp4.enabled`, d4?.enabled === true, (on) => (on ? setD4({ enabled: true }) : set({ dhcp4: d4 ? { ...d4, enabled: false } : null })), 'Hands out IPv4 addresses on this network.'),
+      textField(sink, 'Network', `${path}.v4`, net.v4, (v) => set({ v4: v }), { optional: true, check: net4, placeholder: '192.168.1.0/24', help: 'Address and prefix length. Empty: no IPv4 on this network.' }),
+      textField(sink, 'Appliance address (gateway)', `${path}.gw4`, net.gw4, (v) => set({ gw4: v }), { optional: true, check: ip4, placeholder: '192.168.1.1' }),
+      dhcp.note(),
+      boolField(sink, 'DHCP server', `${path}.dhcp4.enabled`, d4?.enabled === true, (on) => (on ? setD4({ enabled: true }) : dhcp.set(saved4 ? { ...saved4, enabled: false } : null)), 'Hands out IPv4 addresses on this network.'),
       ...(d4?.enabled
         ? [
-            textField(sink, 'Pool start', `${path}.dhcp4.pool_start`, d4.pool_start, (v) => setD4({ pool_start: v ?? '' })),
-            textField(sink, 'Pool end', `${path}.dhcp4.pool_end`, d4.pool_end, (v) => setD4({ pool_end: v ?? '' })),
-            numField(sink, 'Lease time (seconds)', `${path}.dhcp4.lease_secs`, d4.lease_secs, (v) => setD4({ lease_secs: v ?? 86_400 }), { min: 60 }),
+            textField(sink, 'Pool start', `${path}.dhcp4.pool_start`, d4.pool_start, (v) => setD4({ pool_start: v ?? '' }), { check: ip4 }),
+            textField(sink, 'Pool end', `${path}.dhcp4.pool_end`, d4.pool_end, (v) => setD4({ pool_end: v ?? '' }), { check: ip4 }),
+            numField(sink, 'Lease time (seconds)', `${path}.dhcp4.lease_secs`, d4.lease_secs, (v) => setD4({ lease_secs: v ?? 86_400 }), { min: 60, max: 4_294_967_295 }),
             textField(sink, 'Domain', `${path}.dhcp4.domain`, d4.domain, (v) => setD4({ domain: v }), { optional: true, help: 'Optional. Default: the local domain of the DNS settings.' }),
           ]
         : []),
     ),
-    group('IPv6', selectField(sink, 'IPv6', `${path}.v6`, V6_KINDS, v6Kind, setV6Kind, undefined, [`${path}.v6.addressing`]), ...v6Fields),
+    group('IPv6', ipv6.note(), selectField(sink, 'IPv6', `${path}.v6`, V6_KINDS, v6Kind, setV6Kind, undefined, [`${path}.v6.addressing`]), ...v6Fields),
     group(
       'Clients',
-      listField(sink, 'DNS servers for clients', `${path}.dns_servers`, net.dns_servers, (v) => set({ dns_servers: v }), 'One per line. Empty: the appliance itself.'),
-      rowEditor<Reservation>(
-        sink,
-        'Reservations',
-        'reservation',
-        `${path}.reservations`,
-        net.reservations,
-        [
-          { label: 'MAC', key: 'mac', placeholder: '00:11:22:33:44:55' },
-          { label: 'IPv4', key: 'ip' },
+      listField(sink, 'DNS servers for clients', `${path}.dns_servers`, net.dns_servers, (v) => set({ dns_servers: v }), 'One per line. Empty: the appliance itself.', ip),
+      rowEditor<Reservation>(ctx, sink, {
+        title: 'Reservations',
+        item: 'reservation',
+        path: `${path}.reservations`,
+        owner: net.name,
+        rows: net.reservations,
+        columns: [
+          { label: 'MAC', key: 'mac', check: mac, placeholder: '00:11:22:33:44:55' },
+          { label: 'IPv4', key: 'ip', check: ip4 },
           { label: 'Host name', key: 'hostname', optional: true },
-          { label: 'IPv6', key: 'ipv6', optional: true },
+          { label: 'IPv6', key: 'ipv6', optional: true, check: ip6 },
           { label: 'DUID', key: 'duid', optional: true },
         ],
-        () => ({ mac: '', ip: '', hostname: null, duid: null, ipv6: null }),
-        (rows) => set({ reservations: rows }),
-      ),
-      rowEditor<StaticRoute>(
-        sink,
-        'Static routes',
-        'static route',
-        `${path}.static_routes`,
-        net.static_routes,
-        [
-          { label: 'Destination', key: 'dest', placeholder: '10.20.0.0/16' },
-          { label: 'Via', key: 'via' },
-          { label: 'Description', key: 'descr' },
+        patchOf: (rows) => patchOf({ ...net, reservations: rows }),
+      }),
+      rowEditor<StaticRoute>(ctx, sink, {
+        title: 'Static routes',
+        item: 'static route',
+        path: `${path}.static_routes`,
+        owner: net.name,
+        rows: net.static_routes,
+        columns: [
+          { label: 'Destination', key: 'dest', check: netCheck, placeholder: '10.20.0.0/16' },
+          { label: 'Via', key: 'via', check: ip },
+          { label: 'Description', key: 'descr', optional: true, empty: '' },
         ],
-        () => ({ dest: '', via: '', descr: '' }),
-        (rows) => set({ static_routes: rows }),
-      ),
+        patchOf: (rows) => patchOf({ ...net, static_routes: rows }),
+      }),
       boolField(sink, 'Managed network (admission control)', `${path}.managed_network`, net.managed_network, (v) => set({ managed_network: v }), 'Only admitted clients reach other networks (design 15.3).'),
     ),
   ];
@@ -557,15 +706,17 @@ function netFields(sink: IssueSink, path: string, net: NetCfg, commit: (n: NetCf
 
 function lanBody(ctx: ViewContext, cfg: DesiredConfig, sink: IssueSink): (HTMLElement | null)[] {
   const lan = cfg.lan;
-  const saveLan = saver(ctx, 'lan', lan);
-  const saveVlans = saver(ctx, 'vlans', cfg.vlans);
+  const lanPatch = patcher('lan', lan);
+  const saveLan = saver(ctx, lanPatch);
+  const vlansPatch = patcher('vlans', cfg.vlans);
+  const saveVlans = saver(ctx, vlansPatch);
   const u = lan.untagged ?? null;
   const vlans = cfg.vlans;
   return [
     group(
       'Untagged LAN',
-      boolField(sink, 'Untagged network on the LAN port', 'lan.untagged', u !== null, (on) => saveLan({ ...lan, untagged: on ? newNet('LAN', '192.168.1.0/24', cfg.wan.v6, 0) : null }), 'Off: the LAN port carries only the VLANs below.'),
-      ...(u ? netFields(sink, 'lan.untagged', u, (n) => saveLan({ ...lan, untagged: n })) : []),
+      boolField(sink, 'Untagged network on the LAN port', 'lan.untagged', u !== null, (on) => saveLan({ ...lan, untagged: on ? newNet('LAN', '192.168.1.0/24', cfg.wan.v6, 0) : null }, () => ctx.config.dropIncomplete('lan.untagged.')), 'Off: the LAN port carries only the VLANs below.'),
+      ...(u ? netFields(ctx, sink, 'lan.untagged', u, (n) => lanPatch({ ...lan, untagged: n })) : []),
       boolField(sink, 'Preserve existing LAN settings', 'lan.preserve_existing', lan.preserve_existing, (v) => saveLan({ ...lan, preserve_existing: v }), 'The values above were taken over from the router this appliance replaces.'),
     ),
     ...vlans.map((v, i) =>
@@ -574,8 +725,8 @@ function lanBody(ctx: ViewContext, cfg: DesiredConfig, sink: IssueSink): (HTMLEl
         { class: 'subform vlan', dataset: { vlan: String(v.id) } },
         h('legend', null, `VLAN ${v.id}: ${v.net.name}`),
         numField(sink, 'VLAN ID', `vlans[${i}].id`, v.id, (id) => saveVlans(vlans.map((x, n) => (n === i ? { ...x, id: id ?? x.id } : x))), { min: 1, max: 4094 }),
-        ...netFields(sink, `vlans[${i}].net`, v.net, (net) => saveVlans(vlans.map((x, n) => (n === i ? { ...x, net } : x)))),
-        h('button', { type: 'button', class: 'danger', onclick: () => saveVlans(vlans.filter((_, n) => n !== i)) }, `Remove VLAN ${v.id}`),
+        ...netFields(ctx, sink, `vlans[${i}].net`, v.net, (net) => vlansPatch(vlans.map((x, n) => (n === i ? { ...x, net } : x)))),
+        h('button', { type: 'button', class: 'danger', onclick: () => saveVlans(vlans.filter((_, n) => n !== i), () => ctx.config.removeIncompleteIndex('vlans', i)) }, `Remove VLAN ${v.id}`),
       ),
     ),
     toolbar(h('button', { type: 'button', onclick: () => saveVlans([...vlans, nextVlan(vlans, cfg.wan.v6)]) }, 'Add VLAN')),
@@ -591,14 +742,14 @@ export function lanForm(ctx: ViewContext): HTMLElement {
 
 function mgmtBody(ctx: ViewContext, cfg: DesiredConfig, sink: IssueSink): (HTMLElement | null)[] {
   const m = cfg.mgmt;
-  const save = saver<MgmtCfg>(ctx, 'mgmt', m);
+  const save = saver(ctx, patcher<MgmtCfg>('mgmt', m));
   const set = (p: Partial<MgmtCfg>): void => save({ ...m, ...p });
   return [
     h('p', null, 'A private link between Ubuntu and the OPNsense VM, used only by vOPNsense. Its addresses must not overlap any WAN, LAN or VLAN network.'),
-    textField(sink, 'Network', 'mgmt.v4', m.v4, (v) => set({ v4: v ?? '' }), { placeholder: '10.255.253.0/30', help: 'A /30 with exactly two addresses.' }),
-    textField(sink, 'Host address', 'mgmt.host4', m.host4, (v) => set({ host4: v ?? '' })),
-    textField(sink, 'VM address', 'mgmt.guest4', m.guest4, (v) => set({ guest4: v ?? '' })),
-    textField(sink, 'IPv6 network', 'mgmt.v6', m.v6, (v) => set({ v6: v }), { optional: true }),
+    textField(sink, 'Network', 'mgmt.v4', m.v4, (v) => set({ v4: v ?? '' }), { check: net4, placeholder: '10.255.253.0/30', help: 'A /30 with exactly two addresses.' }),
+    textField(sink, 'Host address', 'mgmt.host4', m.host4, (v) => set({ host4: v ?? '' }), { check: ip4 }),
+    textField(sink, 'VM address', 'mgmt.guest4', m.guest4, (v) => set({ guest4: v ?? '' }), { check: ip4 }),
+    textField(sink, 'IPv6 network', 'mgmt.v6', m.v6, (v) => set({ v6: v }), { optional: true, check: net6 }),
     numField(sink, 'OPNsense API port', 'mgmt.opnsense_api_port', m.opnsense_api_port, (v) => set({ opnsense_api_port: v ?? 443 }), { min: 1, max: 65535 }),
     numField(sink, 'vop-guestd port', 'mgmt.guestd_port', m.guestd_port, (v) => set({ guestd_port: v ?? 8443 }), { min: 1, max: 65535 }),
   ];

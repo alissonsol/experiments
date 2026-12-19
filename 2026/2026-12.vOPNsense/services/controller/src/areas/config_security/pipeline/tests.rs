@@ -32,11 +32,19 @@ fn diffs_map_to_stages() {
     assert!(!s.host && s.guest);
     let s = stages(&[d("resources.memory", Some("1"), Some("2"))]);
     assert_eq!((s.host, s.vm, s.guest), (false, true, false));
+    let s = stages(&[d("resources.cache_disk", Some("1"), Some("0"))]);
+    assert_eq!(
+        (s.host, s.vm, s.guest, s.guest_impact),
+        (false, true, true, Some(ImpactKind::Reload))
+    );
     let s = stages(&[
         d("vlans", None, Some("[]")),
         d("interfaces.wan", None, None),
     ]);
     assert_eq!(s.guest_impact, Some(ImpactKind::ForwardingInterruption));
+    let s = stages(&[d("wan.mac", None, Some("52:54:00:00:00:01"))]);
+    assert_eq!((s.host, s.vm, s.guest), (false, true, true));
+    assert!(!stages(&[d("wan.mtu", None, None)]).vm);
     let s = stages(&[d("wan.mode4", None, None)]);
     assert_eq!(s.guest_impact, Some(ImpactKind::BriefInterruption));
     assert_eq!(
@@ -50,6 +58,32 @@ fn diffs_map_to_stages() {
     assert_eq!(
         stages(&[d("telemetry.retention_days", None, None)]),
         Stages::default()
+    );
+}
+
+/// Removing the cache disk puts the store on the system disk: the size of
+/// the old disk would fill it.
+#[test]
+fn the_store_fits_the_disks_of_the_rendered_configuration() {
+    use vop_domain::Bytes;
+    let mut cfg = DesiredConfig::default();
+    cfg.resources.system_disk = Bytes::from_gib(40);
+    cfg.resources.cache_disk = Bytes::from_gib(100);
+    assert_eq!(store_limit_mb(&cfg), 80 * 1024);
+    cfg.resources.cache_disk = Bytes::ZERO;
+    assert_eq!(store_limit_mb(&cfg), 10 * 1024);
+}
+
+#[test]
+fn the_management_network_is_fixed_while_active() {
+    let mgmt = [d("mgmt.v4", Some("a"), Some("b"))];
+    let other = [d("dns.dot", None, None)];
+    assert!(refuse_active_mgmt_change(false, &mgmt).is_ok());
+    assert!(refuse_active_mgmt_change(true, &other).is_ok());
+    let e = refuse_active_mgmt_change(true, &mgmt).expect_err("refused");
+    assert_eq!(
+        e.code,
+        vop_contracts::errors::ApiErrorCode::ValidationFailed
     );
 }
 

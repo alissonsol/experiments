@@ -817,6 +817,9 @@ pub fn initial_document(
     pkg_mirror: Option<String>,
 ) -> Result<Secret<String>, ProvisionError> {
     let r = |e: &dyn std::fmt::Display| ProvisionError::Render(e.to_string());
+    // The same form as `config_security::render` uses.
+    let resolved = vop_network::lan::resolve_static_tracks(cfg);
+    let cfg = resolved.as_ref();
     let map = InterfaceMap::assign(cfg, None).map_err(|e| r(&e))?;
     // The controller's base policy (as `config_security::render` uses it):
     // without its management pass rules the guest blocks the API and guestd

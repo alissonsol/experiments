@@ -1143,11 +1143,15 @@ fn check_firewall(cfg: &DesiredConfig, v: &mut Issues) {
 }
 
 fn check_ids(cfg: &DesiredConfig, v: &mut Issues) {
-    if cfg.ids.sources.is_empty() {
-        v.warn(
+    // The IDS has no off state. The abuse.ch lists alone can be missing or
+    // empty, and the guest refuses to run Suricata without rules, so such a
+    // configuration fails while it is applied. Only new configurations are
+    // validated: one applied earlier still loads.
+    if !cfg.ids.sources.contains(&crate::config::RuleSource::EtOpen) {
+        v.err(
             "ids.sources",
             "SEC-001",
-            "no rule source is enabled; network IDS detects nothing",
+            "ET Open must be enabled: the network IDS does not run without its base rule set",
         );
     }
     let unique: BTreeSet<String> = cfg.ids.sources.iter().map(|s| format!("{s:?}")).collect();
@@ -1255,6 +1259,13 @@ fn check_exclusions(cfg: &DesiredConfig, v: &mut Issues) {
 }
 
 fn check_av(cfg: &DesiredConfig, v: &mut Issues) {
+    if !cfg.av.alert_exceeds_max {
+        v.err(
+            "av.alert_exceeds_max",
+            "AV-002",
+            "must stay on: otherwise content beyond the scan limits would pass as clean",
+        );
+    }
     let Some(l) = &cfg.av.approved_limits else {
         return;
     };
@@ -2260,8 +2271,19 @@ mod tests {
     #[test]
     fn sec_prx_ids_proxy_enrollment() {
         let mut c = valid_config();
+        assert!(!has_error(&c, "ids.sources", "SEC-001"));
         c.ids.sources = vec![];
-        assert!(has_warning(&c, "ids.sources"));
+        assert!(has_error(&c, "ids.sources", "SEC-001"));
+        c.ids.sources = vec![RuleSource::AbuseChSslbl, RuleSource::AbuseChUrlhaus];
+        assert!(has_error(&c, "ids.sources", "SEC-001"));
+        // Parsing (a stored configuration) does not validate.
+        let stored = serde_json::to_string(&c).expect("json");
+        assert_eq!(
+            serde_json::from_str::<DesiredConfig>(&stored).expect("loads"),
+            c
+        );
+        c.ids.sources = vec![RuleSource::EtOpen];
+        assert!(!has_error(&c, "ids.sources", "SEC-001"));
         c.ids.sources = vec![RuleSource::EtOpen, RuleSource::EtOpen];
         assert!(has_warning(&c, "ids.sources"));
         c.proxy.transparent_http_port = c.proxy.explicit_port;
@@ -2328,6 +2350,10 @@ mod tests {
     fn av_002_limits() {
         let mut c = valid_config();
         let mut l = AvLimits::proposal(Bytes::from_gib(1));
+        assert!(!has_error(&c, "av.alert_exceeds_max", "AV-002"));
+        c.av.alert_exceeds_max = false;
+        assert!(has_error(&c, "av.alert_exceeds_max", "AV-002"));
+        c.av.alert_exceeds_max = true;
         c.av.approved_limits = Some(l.clone());
         assert!(!has_errors(&c.validate()));
         l.stream_max_length = Bytes::from_gib(5);

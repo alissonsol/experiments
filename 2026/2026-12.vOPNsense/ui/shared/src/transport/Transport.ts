@@ -55,6 +55,14 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The controller does not accept this account. Other 403 answers (for
+ * example an approval that does not match the plan) refuse one action only.
+ */
+export function isUnauthorized(e: unknown): boolean {
+  return e instanceof ApiError && (e.status === 401 || (e.status === 403 && (e.body === null || e.body.code === 'forbidden')));
+}
+
 /** Every SSE event name in stream order of the contracts (`EventKind`). */
 export const EVENT_KINDS: readonly EventKind[] = Object.freeze([
   'state',

@@ -26,13 +26,13 @@ import { configEditor, editFields, editStatus, planView } from './page';
 import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
 import { lanForm, mgmtForm, wanForm } from './net-forms';
 import { nicRoles } from './nic-roles';
-import { DISCLOSURE_TEXT, FIELDS } from './sections';
+import { exclusionsApproval, failurePolicyChoice, FIELDS } from './sections';
 
 /** Typed confirmation of activation. */
 export const ACTIVATE_PHRASE = CONFIRM.activate;
 
 /** Kind of wizard step. */
-export type StepKind = 'runtime-root' | 'prerequisites' | 'os-check' | 'install-service' | 'interfaces' | 'form' | 'fields' | 'ids' | 'exclusions' | 'review';
+export type StepKind = 'runtime-root' | 'prerequisites' | 'os-check' | 'install-service' | 'interfaces' | 'form' | 'fields' | 'failure' | 'ids' | 'exclusions' | 'review';
 
 /** One wizard step. */
 export interface WizardStep {
@@ -42,7 +42,6 @@ export interface WizardStep {
   readonly fields?: readonly FieldDef[];
   /** The section form of a `form` step. */
   readonly form?: (ctx: ViewContext) => HTMLElement;
-  readonly note?: string;
 }
 
 const pick = (fields: readonly FieldDef[], prefix: string): FieldDef[] => fields.filter((x) => x.path.startsWith(prefix));
@@ -58,16 +57,7 @@ export const WIZARD_STEPS: readonly WizardStep[] = Object.freeze([
   { id: 'resources', label: 'Resources', kind: 'fields', fields: FIELDS.vm },
   { id: 'dns', label: 'DNS', kind: 'fields', fields: pick(FIELDS.network, 'dns.') },
   { id: 'firewall', label: 'Firewall/port-forwards', kind: 'fields', fields: FIELDS.firewall },
-  {
-    id: 'failure',
-    label: 'Failure policy',
-    kind: 'fields',
-    fields: [
-      { path: 'failure.policy', label: 'Failure policy', kind: 'select', options: ['fail_closed', 'fail_open'] },
-      { path: 'failure.disclosures_acknowledged', label: 'Acknowledged disclosures (fail-open)', kind: 'list', help: 'absent_protections, explicit_proxy_unavailable' },
-    ],
-    note: Object.values(DISCLOSURE_TEXT).join(' '),
-  },
+  { id: 'failure', label: 'Failure policy', kind: 'failure', fields: FIELDS.failure },
   { id: 'ids', label: 'IDS inventory approval', kind: 'ids', fields: pick(FIELDS.inspection, 'ids.') },
   { id: 'exclusions', label: 'Exclusions approval', kind: 'exclusions', fields: pick(FIELDS.inspection, 'exclusions') },
   { id: 'ca', label: 'CA creation', kind: 'fields', fields: FIELDS.ca },
@@ -192,31 +182,24 @@ function idsStep(ctx: ViewContext): HTMLElement {
     loaded(ctx, inv, (i) => [
       kv([
         ['Mode', i.mode.toUpperCase()],
-        ['Inventory version', i.version],
+        ['Inventory version', val(i.version || null, 'no rules yet')],
         ['Rules', String(i.rules.length)],
         ['Pending review', String(i.pending_review)],
       ]),
-      actionButton({
-        label: 'Approve inventory as listed',
-        kind: 'primary',
-        notify: ctx.notify,
-        run: () => {
-          const decisions: IdsRuleDecision[] = i.rules.filter((r) => r.pending_review).map((r) => ({ sid: r.sid, action: r.action }));
-          return ctx.api.reviewRules({ version: i.version, decisions });
-        },
-      }),
+      // Before the VM exists there is no inventory, and the controller
+      // refuses a review without its version.
+      i.version === ''
+        ? h('p', { class: 'note' }, 'There is nothing to approve yet. The rules are downloaded and installed during activation; review them afterwards in Filtering › Rules.')
+        : actionButton({
+            label: 'Approve inventory as listed',
+            kind: 'primary',
+            notify: ctx.notify,
+            run: () => {
+              const decisions: IdsRuleDecision[] = i.rules.filter((r) => r.pending_review).map((r) => ({ sid: r.sid, action: r.action }));
+              return ctx.api.reviewRules({ version: i.version, decisions });
+            },
+          }),
       h('p', null, h('a', { href: '#/filtering/rules' }, 'Review individual rules → Filtering › Rules')),
-    ]),
-  );
-}
-
-function exclusionsStep(ctx: ViewContext): HTMLElement {
-  const ex = resource(ctx.scope, ctx.store, () => ctx.api.exclusions());
-  return panel(
-    'Exclusions',
-    loaded(ctx, ex, (v) => [
-      grid(['Category', 'Target', 'Reason'], v.policy.entries.map((e) => [e.category, e.target.kind === 'domain' ? e.target.name : e.target.net, e.reason]), 'Exclusions'),
-      actionButton({ label: 'Approve exclusions', kind: 'primary', notify: ctx.notify, run: () => ctx.api.setExclusions(v) }),
     ]),
   );
 }
@@ -346,13 +329,16 @@ export function setupView(ctx: ViewContext): HTMLElement {
         content = h('div', null, configEditor(c, step.fields ?? [], true), idsStep(c));
         break;
       case 'exclusions':
-        content = h('div', null, configEditor(c, step.fields ?? [], true), exclusionsStep(c));
+        content = h('div', null, configEditor(c, step.fields ?? [], true), exclusionsApproval(c, 'Activate at the end of the setup makes it effective.'));
+        break;
+      case 'failure':
+        content = h('div', null, configEditor(c, step.fields ?? [], true), failurePolicyChoice(c));
         break;
       case 'review':
         content = reviewStep(c);
         break;
       case 'fields':
-        content = h('div', null, step.note ? h('p', { class: 'note' }, step.note) : null, configEditor(c, step.fields ?? [], true));
+        content = h('div', null, configEditor(c, step.fields ?? [], true));
         break;
     }
     return h(
@@ -374,7 +360,7 @@ export function setupView(ctx: ViewContext): HTMLElement {
             ? kv([['Mode', 'setup mode (before the service is installed)'], ['Setup step', st.value.step]])
             : kv([['Setup step', st.value.step], ['Prerequisites satisfied', st.value.prerequisites_ok ? 'yes' : 'no']])
           : val(null, st.error ?? 'loading'),
-        ['interfaces', 'form', 'fields', 'ids', 'exclusions', 'review'].includes(step.kind) ? editFields(c, content) : content,
+        ['interfaces', 'form', 'fields', 'failure', 'ids', 'exclusions', 'review'].includes(step.kind) ? editFields(c, content) : content,
         toolbar(
           h('button', { type: 'button', disabled: i === 0, onclick: () => index.set(Math.max(0, i - 1)) }, 'Back'),
           h('button', { type: 'button', class: 'primary', disabled: i === steps.length - 1, onclick: () => index.set(Math.min(steps.length - 1, i + 1)) }, 'Next'),

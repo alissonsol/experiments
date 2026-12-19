@@ -22,8 +22,9 @@ use crate::model::{BR_LAN, ProtectedNet, protected_nets, wan_ifaces};
 use crate::networkd::UnitFile;
 use crate::vlan::{add_bridge_vlans, vlan_ids, vlan_netdev};
 use ipnet::{IpNet, Ipv6Net};
+use std::borrow::Cow;
 use std::net::Ipv6Addr;
-use vop_domain::config::{DesiredConfig, V6Addressing, Wan6};
+use vop_domain::config::{DesiredConfig, NetCfg, V6Addressing, Wan6};
 use vop_domain::network::MacAddr;
 
 /// Interface ID of the gateway address in a tracked prefix.
@@ -73,6 +74,66 @@ pub fn gateway_cidrs(cfg: &DesiredConfig, n: &ProtectedNet<'_>) -> Vec<IpNet> {
         _ => {}
     }
     out
+}
+
+/// `cfg` with every network that tracks a *static* routed WAN prefix
+/// rewritten to the static addressing it stands for: the `/64` of its
+/// subnet ID with gateway `::1`. Borrowed unchanged when no network does.
+///
+/// OPNsense's `track6` interface type only follows a DHCPv6 delegation, so
+/// the guest needs these networks as plain static ones. Every guest
+/// renderer works on this form (interfaces, DHCP/RA, reverse zones,
+/// interception topology, `HOME_NET`); rewriting the configuration once
+/// keeps them consistent.
+///
+/// A tracked network's DHCPv6 range and reserved IPv6 addresses may be
+/// given as interface IDs only; they get the prefix here. Networks whose
+/// subnet ID does not fit the prefix stay as they are (validation refuses
+/// them).
+pub fn resolve_static_tracks(cfg: &DesiredConfig) -> Cow<'_, DesiredConfig> {
+    let Wan6::Static6 {
+        prefix: Some(routed),
+        ..
+    } = &cfg.wan.v6
+    else {
+        return Cow::Borrowed(cfg);
+    };
+    let tracked = |n: &NetCfg| match n.v6.as_ref().map(|v| &v.addressing) {
+        Some(V6Addressing::Track { pd_subnet_id }) => tracked_static_prefix(*routed, *pd_subnet_id),
+        _ => None,
+    };
+    if !cfg
+        .protected_networks()
+        .iter()
+        .any(|n| tracked(n).is_some())
+    {
+        return Cow::Borrowed(cfg);
+    }
+    let mut out = cfg.clone();
+    for n in out
+        .lan
+        .untagged
+        .iter_mut()
+        .chain(out.vlans.iter_mut().map(|v| &mut v.net))
+    {
+        let Some(prefix) = tracked(n) else { continue };
+        let base = u128::from(prefix.network());
+        let within = |a: Ipv6Addr| Ipv6Addr::from(base | (u128::from(a) & u128::from(u64::MAX)));
+        if let Some(v6) = n.v6.as_mut() {
+            v6.addressing = V6Addressing::Static {
+                prefix,
+                gateway: Ipv6Addr::from(base | TRACK_GATEWAY_IID),
+            };
+            if let Some(r) = v6.dhcp6_range.as_mut() {
+                r.start = within(r.start);
+                r.end = within(r.end);
+            }
+        }
+        for a in n.reservations.iter_mut().filter_map(|r| r.ipv6.as_mut()) {
+            *a = within(*a);
+        }
+    }
+    Cow::Owned(out)
 }
 
 fn add_address(u: &mut UnitFile, addr: String) {
@@ -249,6 +310,70 @@ mod tests {
             tracked_static_prefix("2001:db8::/80".parse().expect("n"), 0),
             None
         );
+    }
+
+    #[test]
+    fn static_routed_prefix_turns_tracking_into_static_addressing() {
+        use vop_domain::config::Dhcp6Range;
+        // A delegated prefix, or a static WAN whose networks are static
+        // already: unchanged.
+        assert!(matches!(
+            resolve_static_tracks(&dual_stack()),
+            Cow::Borrowed(_)
+        ));
+        let mut c = dual_stack();
+        c.wan.v6 = Wan6::None;
+        assert!(matches!(resolve_static_tracks(&c), Cow::Borrowed(_)));
+        // VLAN 20 tracks subnet 0x14 of the routed prefix, with a range and
+        // a reservation given as interface IDs.
+        let mut c = dual_stack();
+        c.wan.v6 = static_wan().wan.v6;
+        let iot = &mut c.vlans[0].net;
+        iot.v6.as_mut().expect("v6").dhcp6_range = Some(Dhcp6Range {
+            start: "::1000".parse().expect("a"),
+            end: "::1fff".parse().expect("a"),
+        });
+        let mut res = vop_domain::config::Reservation {
+            mac: guest_lan_mac(),
+            ip: "192.168.20.9".parse().expect("a"),
+            hostname: None,
+            duid: Some("00:01".into()),
+            ipv6: Some("::9".parse().expect("a")),
+        };
+        iot.reservations = vec![res.clone()];
+        let r = resolve_static_tracks(&c);
+        let iot = &r.vlans[0].net;
+        let v6 = iot.v6.as_ref().expect("v6");
+        assert_eq!(
+            v6.addressing,
+            V6Addressing::Static {
+                prefix: "2001:db8:100:14::/64".parse().expect("n"),
+                gateway: "2001:db8:100:14::1".parse().expect("a"),
+            }
+        );
+        assert_eq!(
+            v6.dhcp6_range,
+            Some(Dhcp6Range {
+                start: "2001:db8:100:14::1000".parse().expect("a"),
+                end: "2001:db8:100:14::1fff".parse().expect("a"),
+            })
+        );
+        res.ipv6 = Some("2001:db8:100:14::9".parse().expect("a"));
+        assert_eq!(iot.reservations, vec![res]);
+        // The host fallback computes the same gateway from the original.
+        let nets = protected_nets(&c);
+        let resolved = protected_nets(&r);
+        for (a, b) in nets.iter().zip(&resolved) {
+            assert_eq!(gateway_cidrs(&c, a), gateway_cidrs(&r, b));
+        }
+        // Idempotent.
+        assert!(matches!(resolve_static_tracks(&r), Cow::Borrowed(_)));
+        // A subnet ID outside the prefix stays tracked.
+        if let Wan6::Static6 { prefix, .. } = &mut c.wan.v6 {
+            *prefix = Some("2001:db8:100::/64".parse().expect("n"));
+        }
+        c.lan.untagged = None;
+        assert_eq!(*resolve_static_tracks(&c), c);
     }
 
     #[test]

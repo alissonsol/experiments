@@ -16,7 +16,13 @@
 //!   [`RaMode::Stateful`]. Unbound stays the clients' resolver; dnsmasq's
 //!   DNS listener only serves local names to Unbound on
 //!   `127.0.0.1:`[`DNSMASQ_DNS_PORT`] (see [`super::dns`]), with
-//!   `/etc/hosts` ignored;
+//!   `/etc/hosts` ignored. dnsmasq therefore runs whenever there is a
+//!   protected network, also with DHCP off everywhere: Unbound forwards the
+//!   local zones to it. It then has no `dhcp_ranges`, and dnsmasq offers no
+//!   lease (and sends no RA) on an interface without a range. Because that
+//!   listener is not on port 53, dnsmasq does not announce itself as the
+//!   resolver: a network without configured DNS servers gets its gateway
+//!   addresses (where Unbound listens) as DNS options;
 //! * [`DhcpBackend::Isc`] (compat): `dhcpd` and `dhcpdv6` (RA mode via
 //!   `ramode`);
 //! * [`DhcpBackend::Kea`] (compat): `OPNsense/Kea` DHCPv4 with `dhcpdv6`
@@ -151,16 +157,26 @@ fn dnsmasq(ctx: &RenderContext<'_>, nets: &[(String, &NetCfg)]) -> El {
         .map(|(k, _)| k.as_str())
         .collect();
     let any_v6 = nets.iter().any(|(_, n)| n.v6.is_some());
+    // Local DNS needs dnsmasq even when no network is served. An empty
+    // interface list would mean every interface, the WAN included.
+    let listen = if served.is_empty() {
+        nets.iter().map(|(k, _)| k.as_str()).collect()
+    } else {
+        served.clone()
+    };
     let mut el = El::new("dnsmasq")
         .attr("version", "1.0.8")
-        .text("enable", if served.is_empty() { "0" } else { "1" })
+        .text("enable", if listen.is_empty() { "0" } else { "1" })
         .text("port", DNSMASQ_DNS_PORT.to_string())
         .text("no_hosts", "1")
-        .text("interface", served.join(","))
+        .text("interface", listen.join(","))
         .child(
             El::new("dhcp")
                 .text("authoritative", "1")
-                .text("default_fw_rules", "1")
+                .text(
+                    "default_fw_rules",
+                    if served.is_empty() { "0" } else { "1" },
+                )
                 .text("domain", ctx.cfg.dns.local_domain.as_str())
                 .flag("enable_ra", any_v6),
         );
@@ -187,7 +203,14 @@ fn dnsmasq(ctx: &RenderContext<'_>, nets: &[(String, &NetCfg)]) -> El {
                     let (s, e) = v6_bounds(&v6.addressing, &r.start, &r.end);
                     (s, Some(e))
                 }
-                None => ("::".to_owned(), None),
+                // Without a range the start address names the prefix: `::`
+                // plus a constructor interface, or the static prefix (a
+                // plain `::` matches no interface address, so dnsmasq would
+                // advertise nothing).
+                None => match &v6.addressing {
+                    V6Addressing::Track { .. } => ("::".to_owned(), None),
+                    V6Addressing::Static { prefix, .. } => (prefix.network().to_string(), None),
+                },
             };
             let mode = dnsmasq_ra_mode(v6.ra, range.is_some());
             let mut r = El::new("dhcp_ranges")
@@ -233,18 +256,28 @@ fn dnsmasq(ctx: &RenderContext<'_>, nets: &[(String, &NetCfg)]) -> El {
                 );
             }
         }
-        let v4dns: Vec<String> = n
+        let mut v4dns: Vec<String> = n
             .dns_servers
             .iter()
             .filter(|a| a.is_ipv4())
             .map(IpAddr::to_string)
             .collect();
-        let v6dns: Vec<String> = n
+        if n.dns_servers.is_empty() && n.dhcp4.as_ref().is_some_and(|d| d.enabled) {
+            v4dns.extend(n.gw4.map(|g| g.to_string()));
+        }
+        let mut v6dns: Vec<String> = n
             .dns_servers
             .iter()
             .filter(|a| a.is_ipv6())
             .map(|a| format!("[{a}]"))
             .collect();
+        // The gateway of a delegated prefix is not known here; those
+        // clients learn the resolver through DHCPv4.
+        if n.dns_servers.is_empty()
+            && let Some(V6Addressing::Static { gateway, .. }) = n.v6.as_ref().map(|v| &v.addressing)
+        {
+            v6dns.push(format!("[{gateway}]"));
+        }
         if !v4dns.is_empty() {
             options.push(dns_option(key, "option", "6", &v4dns, &n.name));
         }
@@ -505,6 +538,107 @@ mod tests {
             d.all("dhcp_options")
                 .any(|o| o.text_at("option6") == Some("23"))
         );
+    }
+
+    fn dnsmasq_xml(f: &Fixture) -> El {
+        let v = render(&f.ctx()).expect("render");
+        parse(&v[0].1.render(), false).expect("xml")
+    }
+
+    /// Unbound forwards the local zones to dnsmasq, so dnsmasq runs with
+    /// DHCP off everywhere, without offering anything.
+    #[test]
+    fn dnsmasq_serves_local_dns_without_dhcp() {
+        let mut f = Fixture::new();
+        let off = |n: &mut NetCfg| {
+            n.v6 = None;
+            n.dhcp4 = None;
+            n.dns_servers.clear();
+        };
+        off(f.cfg.lan.untagged.as_mut().expect("lan"));
+        f.cfg.vlans.iter_mut().for_each(|v| off(&mut v.net));
+        let d = dnsmasq_xml(&f);
+        assert_eq!(d.text_at("enable"), Some("1"));
+        assert_eq!(d.text_at("interface"), Some("lan,opt2,opt3"));
+        assert_eq!(d.text_at("dhcp/default_fw_rules"), Some("0"));
+        assert_eq!(d.all("dhcp_ranges").count(), 0);
+        assert_eq!(d.all("dhcp_options").count(), 0);
+        assert!(d.path("dhcp/enable_ra").is_none());
+
+        // Mixed: a network without DHCP and IPv6 is not listed and has no
+        // range; a DHCPv4-only network sends no RA range.
+        let mut f = Fixture::new();
+        off(&mut f.cfg.vlans[0].net);
+        f.cfg.vlans[1].net.v6 = None;
+        let d = dnsmasq_xml(&f);
+        assert_eq!(d.text_at("interface"), Some("lan,opt3"));
+        let ranges: Vec<_> = d
+            .all("dhcp_ranges")
+            .filter_map(|r| r.text_at("description").map(str::to_owned))
+            .collect();
+        assert!(!ranges.iter().any(|r| r.contains("IoT")), "{ranges:?}");
+        assert!(ranges.contains(&"vop:Guest v4".to_owned()));
+        assert!(!ranges.contains(&"vop:Guest v6".to_owned()));
+        // DHCPv4 switched off but configured, IPv6 on: no v4 range.
+        let mut f = Fixture::new();
+        f.cfg.vlans[1].net.dhcp4.as_mut().expect("d").enabled = false;
+        let d = dnsmasq_xml(&f);
+        assert!(
+            !d.all("dhcp_ranges")
+                .any(|r| r.text_at("description") == Some("vop:Guest v4"))
+        );
+    }
+
+    #[test]
+    fn static_prefix_without_a_range_is_advertised() {
+        for (ra, mode) in [(RaMode::Slaac, "ra-stateless"), (RaMode::Assisted, "slaac")] {
+            let mut f = Fixture::new();
+            let v6 = f.cfg.vlans[1].net.v6.as_mut().expect("v6");
+            v6.ra = ra;
+            v6.dhcp6_range = None;
+            let d = dnsmasq_xml(&f);
+            let r = d
+                .all("dhcp_ranges")
+                .find(|r| r.text_at("description") == Some("vop:Guest v6"))
+                .expect("range");
+            assert_eq!(r.text_at("start_addr"), Some("2001:db8:30::"));
+            assert!(r.path("end_addr").is_none() && r.path("constructor").is_none());
+            assert_eq!(r.text_at("ra_mode"), Some(mode));
+        }
+    }
+
+    #[test]
+    fn networks_without_dns_servers_get_their_gateway() {
+        let option = |d: &El, iface: &str, kind: &str| {
+            d.all("dhcp_options")
+                .find(|o| o.text_at("interface") == Some(iface) && o.path(kind).is_some())
+                .map(|o| {
+                    (
+                        o.text_at(kind).unwrap_or_default().to_owned(),
+                        o.text_at("value").unwrap_or_default().to_owned(),
+                    )
+                })
+        };
+        let mut f = Fixture::new();
+        let d = dnsmasq_xml(&f);
+        let pair = |a: &str, b: &str| Some((a.to_owned(), b.to_owned()));
+        assert_eq!(option(&d, "opt3", "option"), pair("6", "192.168.30.1"));
+        assert_eq!(
+            option(&d, "opt3", "option6"),
+            pair("23", "[2001:db8:30::1]")
+        );
+        assert_eq!(option(&d, "lan", "option"), pair("6", "192.168.1.1"));
+        // A delegated prefix has no address yet.
+        assert_eq!(option(&d, "lan", "option6"), None);
+        // Configured servers are used alone.
+        f.cfg.vlans[1].net.dns_servers = vec!["9.9.9.9".parse().expect("a")];
+        let d = dnsmasq_xml(&f);
+        assert_eq!(option(&d, "opt3", "option"), pair("6", "9.9.9.9"));
+        assert_eq!(option(&d, "opt3", "option6"), None);
+        // Nothing for a network without DHCPv4.
+        f.cfg.vlans[1].net.dns_servers.clear();
+        f.cfg.vlans[1].net.dhcp4.as_mut().expect("d").enabled = false;
+        assert_eq!(option(&dnsmasq_xml(&f), "opt3", "option"), None);
     }
 
     #[test]

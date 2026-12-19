@@ -5,11 +5,15 @@
 //! Pure renderers for `ApplyHostTopology` (design 12.1): the
 //! systemd-networkd `.netdev`/`.network` files of the bridges prefixed
 //! `90-vopnsense-`, the bridge-port files of the two physical NICs
-//! prefixed `00-vopnsense-port-`, and the NetworkManager drop-in that marks the selected NICs and the bridges
-//! unmanaged. The bridges carry no host addresses (`LinkLocalAddressing=no`,
+//! prefixed `00-vopnsense-port-`, the files of the two VM taps
+//! (`90-vopnsense-vm-{wan,lan}.network`), and the NetworkManager drop-in
+//! that marks the selected NICs, the bridges and the taps unmanaged. The bridges carry no host addresses (`LinkLocalAddressing=no`,
 //! `IPv6AcceptRA=no`, no DHCP) and come up without carrier; `br-lan` is
-//! VLAN-aware with every configured VLAN tagged on the LAN port and PVID 1
-//! untagged only when the untagged LAN is enabled.
+//! VLAN-aware with every configured VLAN tagged on the LAN port *and* on the
+//! VM LAN tap, and PVID 1 untagged only when the untagged LAN is enabled.
+//! libvirt creates the taps and enslaves them without any VLAN: each bridge
+//! port needs its own `[BridgeVLAN]` list, or the bridge drops the VLANs
+//! between the NIC and the VM.
 //!
 //! systemd-networkd applies only the *first* `.network` file (sorted by
 //! file name across `/etc`, `/run` and `/lib/systemd/network`) whose
@@ -22,6 +26,7 @@
 //! The fail-open fallback adds drop-ins to the bridge files
 //! ([`bridge_dropin_dir`]) instead of competing `.network` files.
 
+use vop_contracts::names::{TAP_LAN, TAP_WAN};
 use vop_contracts::privileged::HostTopologySpec;
 use vop_domain::network::NicIdentity;
 
@@ -35,6 +40,8 @@ pub const PORT_PREFIX: &str = vop_contracts::privileged::NETWORKD_PORT_PREFIX;
 pub const FALLBACK_DROPIN_NAME: &str = "50-vopnsense-fallback.conf";
 /// The two bridges.
 pub const BRIDGES: [&str; 2] = ["br-wan", "br-lan"];
+/// The forwarding taps of the VM (WAN, LAN), created by libvirt.
+pub const VM_TAPS: [&str; 2] = [TAP_WAN, TAP_LAN];
 
 /// Name of the topology `.network` file of `bridge`.
 pub fn bridge_network_file(bridge: &str) -> String {
@@ -84,6 +91,30 @@ fn port_match(nic: &str, id: Option<&NicIdentity>) -> String {
     m
 }
 
+/// Settings of a bridge port after its `[Match]` section: enslaved to
+/// `bridge`, no host addressing, up without carrier.
+fn port_body(bridge: &str) -> String {
+    format!(
+        "\n[Network]\nBridge={bridge}\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nConfigureWithoutCarrier=yes\n\n[Link]\nRequiredForOnline=no\n"
+    )
+}
+
+/// The `[BridgeVLAN]` sections of a `br-lan` port: the same for the
+/// physical LAN port and the VM LAN tap (design 12.1).
+fn lan_port_vlans(spec: &HostTopologySpec) -> String {
+    let mut vids = spec.vlan_ids.clone();
+    vids.sort_unstable();
+    vids.dedup();
+    let mut out = String::new();
+    for v in vids {
+        out.push_str(&format!("\n[BridgeVLAN]\nVLAN={v}\n"));
+    }
+    if spec.lan_untagged {
+        out.push_str("\n[BridgeVLAN]\nPVID=1\nEgressUntagged=1\n");
+    }
+    out
+}
+
 /// Renders the networkd files for `spec`, sorted by name.
 pub fn networkd_files(spec: &HostTopologySpec) -> Vec<RenderedFile> {
     let mut out = vec![
@@ -109,30 +140,38 @@ pub fn networkd_files(spec: &HostTopologySpec) -> Vec<RenderedFile> {
         file(
             format!("{PORT_PREFIX}{}.network", spec.wan_nic),
             format!(
-                "{}\n[Network]\nBridge=br-wan\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nConfigureWithoutCarrier=yes\n\n[Link]\nRequiredForOnline=no\n",
-                port_match(&spec.wan_nic, spec.wan_identity.as_ref())
+                "{}{}",
+                port_match(&spec.wan_nic, spec.wan_identity.as_ref()),
+                port_body("br-wan")
+            ),
+        ),
+        file(
+            format!("{PORT_PREFIX}{}.network", spec.lan_nic),
+            format!(
+                "{}{}{}",
+                port_match(&spec.lan_nic, spec.lan_identity.as_ref()),
+                port_body("br-lan"),
+                lan_port_vlans(spec)
+            ),
+        ),
+        file(
+            format!("{NETWORKD_PREFIX}vm-wan.network"),
+            format!("[Match]\nName={TAP_WAN}\n{}", port_body("br-wan")),
+        ),
+        file(
+            format!("{NETWORKD_PREFIX}vm-lan.network"),
+            format!(
+                "[Match]\nName={TAP_LAN}\n{}{}",
+                port_body("br-lan"),
+                lan_port_vlans(spec)
             ),
         ),
     ];
-    let mut lan = format!(
-        "{}\n[Network]\nBridge=br-lan\nLinkLocalAddressing=no\nIPv6AcceptRA=no\nConfigureWithoutCarrier=yes\n\n[Link]\nRequiredForOnline=no\n",
-        port_match(&spec.lan_nic, spec.lan_identity.as_ref())
-    );
-    let mut vids = spec.vlan_ids.clone();
-    vids.sort_unstable();
-    vids.dedup();
-    for v in vids {
-        lan.push_str(&format!("\n[BridgeVLAN]\nVLAN={v}\n"));
-    }
-    if spec.lan_untagged {
-        lan.push_str("\n[BridgeVLAN]\nPVID=1\nEgressUntagged=1\n");
-    }
-    out.push(file(format!("{PORT_PREFIX}{}.network", spec.lan_nic), lan));
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
-/// Renders the NetworkManager drop-in (selected NICs and bridges only).
+/// Renders the NetworkManager drop-in (selected NICs, bridges and VM taps only).
 ///
 /// The list is *appended* (`unmanaged-devices+=`), as `vop_network::nm`
 /// renders it: `/etc/NetworkManager/conf.d` is read after
@@ -145,7 +184,7 @@ pub fn nm_unmanaged(spec: &HostTopologySpec) -> RenderedFile {
     file(
         NM_UNMANAGED_FILE.into(),
         format!(
-            "[keyfile]\nunmanaged-devices+=interface-name:{};interface-name:{};interface-name:br-wan;interface-name:br-lan\n",
+            "[keyfile]\nunmanaged-devices+=interface-name:{};interface-name:{};interface-name:br-wan;interface-name:br-lan;interface-name:{TAP_WAN};interface-name:{TAP_LAN}\n",
             spec.wan_nic, spec.lan_nic
         ),
     )
@@ -271,7 +310,7 @@ mod tests {
     #[test]
     fn semantic() {
         let files = networkd_files(&spec());
-        assert_eq!(files.len(), 6);
+        assert_eq!(files.len(), 8);
         assert!(files.iter().all(|f| is_vopnsense_networkd_file(&f.name)));
         let get = |n: &str| files.iter().find(|f| f.name == n).cloned().expect("file");
         let brl = get("90-vopnsense-br-lan.netdev");
@@ -344,7 +383,7 @@ mod tests {
             &nm,
             "keyfile",
             "unmanaged-devices+",
-            "interface-name:enp1s0;interface-name:enp2s0;interface-name:br-wan;interface-name:br-lan"
+            "interface-name:enp1s0;interface-name:enp2s0;interface-name:br-wan;interface-name:br-lan;interface-name:vop-wan;interface-name:vop-lan"
         ));
         assert!(!is_vopnsense_networkd_file("10-netplan-x.network"));
         assert!(!is_vopnsense_networkd_file("90-vopnsense-x.conf"));
@@ -368,6 +407,59 @@ mod tests {
             parse_ini("; c\nnoeq\nk=v"),
             vec![(String::new(), "k".into(), "v".into())]
         );
+    }
+
+    /// Every bridge port needs its own VLAN list: without one on the tap,
+    /// `br-lan` drops the configured VLANs (and, with the untagged LAN off,
+    /// everything) between the LAN NIC and the VM.
+    #[test]
+    fn vm_taps_carry_the_vlans_of_the_lan_port() {
+        for (vlan_ids, lan_untagged) in [
+            (vec![30, 20, 20], true),
+            (vec![30, 20], false),
+            (vec![], true),
+        ] {
+            let mut s = spec();
+            s.vlan_ids = vlan_ids;
+            s.lan_untagged = lan_untagged;
+            let files: Vec<(String, String)> = networkd_files(&s)
+                .into_iter()
+                .map(|f| (f.name, f.content))
+                .collect();
+            let of = |link: &str| {
+                let name = first_match(&files, link).expect("a file for the link");
+                let text = &files.iter().find(|(n, _)| n == name).expect("file").1;
+                parse_ini(text)
+            };
+            let vlans = |link: &str| -> Vec<(String, String)> {
+                of(link)
+                    .into_iter()
+                    .filter(|(s, _, _)| s == "BridgeVLAN")
+                    .map(|(_, k, v)| (k, v))
+                    .collect()
+            };
+            assert_eq!(vlans(TAP_LAN), vlans("enp2s0"));
+            assert_eq!(
+                vlans(TAP_LAN).contains(&("PVID".into(), "1".into())),
+                lan_untagged
+            );
+            for vid in &s.vlan_ids {
+                assert!(vlans(TAP_LAN).contains(&("VLAN".into(), vid.to_string())));
+            }
+            assert!(vlans(TAP_WAN).is_empty());
+            for (tap, bridge) in [(TAP_WAN, "br-wan"), (TAP_LAN, "br-lan")] {
+                for (k, v) in [
+                    ("Bridge", bridge),
+                    ("LinkLocalAddressing", "no"),
+                    ("IPv6AcceptRA", "no"),
+                ] {
+                    assert!(
+                        of(tap).contains(&("Network".into(), k.into(), v.into())),
+                        "{tap}: {k}={v}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -183,6 +183,12 @@ pub fn systemctl_is_active(unit: &str) -> CommandSpec {
     CommandSpec::new(SYSTEMCTL, ["--no-ask-password", "is-active", "--", unit])
 }
 
+/// `systemctl is-enabled -- <unit>` (prints the unit file state; non-zero
+/// for a disabled, masked or missing unit).
+pub fn systemctl_is_enabled(unit: &str) -> CommandSpec {
+    CommandSpec::new(SYSTEMCTL, ["--no-ask-password", "is-enabled", "--", unit])
+}
+
 /// `udevadm info --query=property /sys/class/net/<iface>` (udev
 /// properties such as `ID_PATH`, which networkd's `Path=` matches).
 pub fn udevadm_net_properties(iface: &str) -> CommandSpec {
@@ -390,6 +396,11 @@ pub fn ip_link_nomaster(iface: &str) -> CommandSpec {
     CommandSpec::new(IP, ["link", "set", "dev", iface, "nomaster"])
 }
 
+/// `ip link set dev <iface> master <bridge>`.
+pub fn ip_link_master(iface: &str, bridge: &str) -> CommandSpec {
+    CommandSpec::new(IP, ["link", "set", "dev", iface, "master", bridge])
+}
+
 /// `ip addr replace <cidr> dev <iface> [nodad]` (`nodad` for IPv6 only).
 pub fn ip_addr_replace(cidr: &ipnet::IpNet, iface: &str) -> CommandSpec {
     let mut v = vec![
@@ -435,6 +446,11 @@ pub fn systemctl_disable_now(unit: &str) -> CommandSpec {
         SYSTEMCTL,
         ["--no-ask-password", "disable", "--now", "--", unit],
     )
+}
+
+/// `systemctl --no-ask-password start -- <unit>`.
+pub fn systemctl_start(unit: &str) -> CommandSpec {
+    CommandSpec::new(SYSTEMCTL, ["--no-ask-password", "start", "--", unit])
 }
 
 /// `systemctl --no-ask-password stop -- <unit>`.

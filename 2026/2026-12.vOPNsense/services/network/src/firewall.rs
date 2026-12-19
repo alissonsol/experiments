@@ -134,6 +134,34 @@ fn descr_id(id: &str) -> String {
     if s.is_empty() { "_".into() } else { s }
 }
 
+/// Makes repeated descriptions unique: the first rule of a description
+/// keeps it, later ones get `:2`, `:3`, ... in rule order, skipping texts
+/// another rule already uses.
+///
+/// `vop-guestd` merges the OPNsense lists by description and refuses a set
+/// with a repeated one, and the rule UUIDs derive from the description. One
+/// configured object can expand into several rules (an exception with
+/// several ports or routed subnets), and [`descr_id`] can map two operator
+/// identifiers to the same text. The result depends only on the rule order,
+/// so an unchanged configuration keeps its descriptions and UUIDs.
+fn unique_descrs<'a>(descrs: impl Iterator<Item = &'a mut String>) {
+    let descrs: Vec<&mut String> = descrs.collect();
+    let mut taken: BTreeSet<String> = descrs.iter().map(|d| (**d).clone()).collect();
+    let mut first = BTreeSet::new();
+    for d in descrs {
+        if first.insert(d.clone()) {
+            continue;
+        }
+        let free = (2u32..)
+            .map(|n| format!("{d}:{n}"))
+            .find(|c| !taken.contains(c));
+        if let Some(c) = free {
+            taken.insert(c.clone());
+            *d = c;
+        }
+    }
+}
+
 fn rproto(p: Proto) -> RuleProto {
     match p {
         Proto::Tcp => RuleProto::Tcp,
@@ -452,14 +480,15 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
 
     // Management interface (NET-009).
     if let Some(mk) = map.mgmt.as_deref() {
-        let mut hosts = vec![(IpFamily::Inet, IpAddr::V4(cfg.mgmt.host4))];
+        let mut hosts = vec![(IpFamily::Inet, "", IpAddr::V4(cfg.mgmt.host4))];
         if let Some(m6) = cfg.mgmt.v6 {
             hosts.push((
                 IpFamily::Inet6,
+                "6",
                 IpAddr::V6(Ipv6Addr::from(u128::from(m6.trunc().network()) | 1)),
             ));
         }
-        for (fam, host) in hosts {
+        for (fam, tag, host) in hosts {
             for (what, port) in [
                 ("api", cfg.mgmt.opnsense_api_port),
                 ("guestd", cfg.mgmt.guestd_port),
@@ -467,7 +496,7 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
                 filter.push(
                     R::new(
                         AdminProtection,
-                        format!("vop:mgmt:{what}"),
+                        format!("vop:mgmt:{what}{tag}"),
                         mk,
                         Pass,
                         fam,
@@ -641,7 +670,7 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
     }
 
     filter.sort_by_key(|r| r.group);
-    let outbound_nat = nat_sources(cfg)
+    let mut outbound_nat: Vec<OutboundNatRule> = nat_sources(cfg)
         .into_iter()
         .map(|(name, net)| OutboundNatRule {
             descr: format!("vop:nat:{}", descr_id(&name)),
@@ -650,6 +679,9 @@ pub fn base_policy(cfg: &DesiredConfig, map: &InterfaceMap) -> Result<RuleSet> {
             to_interface_address: true,
         })
         .collect();
+    unique_descrs(filter.iter_mut().map(|r| &mut r.descr));
+    unique_descrs(rdr.iter_mut().map(|r: &mut RdrRule| &mut r.descr));
+    unique_descrs(outbound_nat.iter_mut().map(|r| &mut r.descr));
     let set = RuleSet {
         aliases,
         filter,
@@ -669,6 +701,86 @@ mod tests {
 
     fn find<'a>(s: &'a RuleSet, d: &str) -> Vec<&'a FilterRule> {
         s.filter.iter().filter(|r| r.descr == d).collect()
+    }
+
+    /// The rules of one expanded object: `d`, `d:2`, `d:3`, ...
+    fn expanded<'a>(s: &'a RuleSet, d: &str) -> Vec<&'a FilterRule> {
+        let numbered = |x: &str| {
+            x.strip_prefix(d)
+                .and_then(|t| t.strip_prefix(':'))
+                .is_some_and(|n| n.parse::<u32>().is_ok())
+        };
+        s.filter
+            .iter()
+            .filter(|r| r.descr == d || numbered(&r.descr))
+            .collect()
+    }
+
+    /// `vop-guestd` refuses a list with a repeated description.
+    fn assert_unique(s: &RuleSet) {
+        for list in [
+            s.filter.iter().map(|r| &r.descr).collect::<Vec<_>>(),
+            s.rdr.iter().map(|r| &r.descr).collect(),
+            s.outbound_nat.iter().map(|r| &r.descr).collect(),
+        ] {
+            let unique: BTreeSet<_> = list.iter().collect();
+            assert_eq!(unique.len(), list.len(), "{list:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_descriptions_are_numbered_deterministically() {
+        let mut d: Vec<String> = ["vop:a", "vop:b", "vop:a", "vop:a:2", "vop:a", "vop:a:2"]
+            .map(String::from)
+            .to_vec();
+        unique_descrs(d.iter_mut());
+        assert_eq!(
+            d,
+            [
+                "vop:a",
+                "vop:b",
+                "vop:a:3",
+                "vop:a:2",
+                "vop:a:4",
+                "vop:a:2:2"
+            ]
+        );
+        let again = d.clone();
+        unique_descrs(d.iter_mut());
+        assert_eq!(d, again);
+    }
+
+    /// Every producer keeps its descriptions unique: an exception over
+    /// several ports and routed subnets, identifiers that sanitize to the
+    /// same text, a route listed twice, and a dual-stack management link.
+    #[test]
+    fn expanded_rules_have_unique_descriptions() {
+        let mut cfg = dual_stack();
+        cfg.mgmt.v6 = Some("fd00:1:2:3::/64".parse().expect("n"));
+        let mut twin = cfg.firewall.inter_vlan_exceptions[0].clone();
+        twin.id = "lan cast".into();
+        let mut other = twin.clone();
+        other.id = "lan/cast".into();
+        cfg.firewall.inter_vlan_exceptions.extend([twin, other]);
+        for id in ["web a", "web/a"] {
+            let mut pf = cfg.firewall.port_forwards[0].clone();
+            pf.id = id.into();
+            cfg.firewall.port_forwards.push(pf);
+        }
+        let lan = cfg.lan.untagged.as_mut().expect("lan");
+        let route = lan.static_routes[0].clone();
+        lan.static_routes.push(route);
+        let map = InterfaceMap::standard(&cfg);
+        let s = base_policy(&cfg, &map).expect("policy");
+        assert_unique(&s);
+        assert_eq!(s, base_policy(&cfg, &map).expect("again"));
+        assert_eq!(find(&s, "vop:mgmt:api6").len(), 1);
+        assert_eq!(find(&s, "vop:mgmt:guestd6").len(), 1);
+        assert!(s.rdr.iter().any(|r| r.descr == "vop:pf:web_a:2"));
+        // The shared fixtures too.
+        for cfg in [dual_stack(), static_wan(), pppoe()] {
+            assert_unique(&base_policy(&cfg, &InterfaceMap::standard(&cfg)).expect("policy"));
+        }
     }
 
     #[test]
@@ -727,7 +839,7 @@ mod tests {
                 "{a}->{b}"
             );
         }
-        let exc = find(&s, "vop:exc:lan-cast");
+        let exc = expanded(&s, "vop:exc:lan-cast");
         // 2 port ranges x (LAN subnet + LAN's routed 10.20.0.0/16) -> IoT.
         assert_eq!(exc.len(), 4);
         assert_eq!(
@@ -859,14 +971,15 @@ mod tests {
         let s = base_policy(&cfg, &InterfaceMap::standard(&cfg)).expect("policy");
         // Lab -> LAN exception: (opt2 net | v6 route) x (lan net | v4 route),
         // minus the v6 -> v4 pair whose families conflict.
-        assert_eq!(find(&s, "vop:exc:all").len(), 3);
+        assert_eq!(expanded(&s, "vop:exc:all").len(), 3);
         assert_eq!(
             find(&s, "vop:pass:opt2:route:2001:db8:100:20::/64")[0].family,
             IpFamily::Inet6
         );
         assert_eq!(find(&s, "vop:pf:web6")[0].family, IpFamily::Inet6);
         assert_eq!(find(&s, "vop:exc:all")[0].destination_port, PortSpec::Any);
-        assert_eq!(find(&s, "vop:mgmt:api").len(), 2);
+        assert_eq!(find(&s, "vop:mgmt:api").len(), 1);
+        assert_eq!(find(&s, "vop:mgmt:api6")[0].family, IpFamily::Inet6);
         assert_eq!(find(&s, "vop:mgmt-isolate6:lan").len(), 1);
         assert_eq!(find(&s, "vop:mgmt:icmp6-self").len(), 1);
         assert!(find(&s, "vop:wan:dhcp6-client").is_empty());

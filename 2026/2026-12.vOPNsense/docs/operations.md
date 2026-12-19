@@ -285,18 +285,33 @@ controller's wizard has the steps, in order:
      and gateway, the DHCP server and pool, IPv6 (off, tracking the WAN's
      delegated prefix with a subnet ID, or a static prefix) with the
      router-advertisement mode, client DNS servers, reservations, static
-     routes and managed-network mode.
+     routes and managed-network mode. Without client DNS servers, DHCP
+     clients use the network's gateway, which resolves local names too. A
+     network that tracks a *static* WAN prefix gets the `/64` of its subnet
+     ID with gateway `::1`. With DHCP off the guest offers no lease on that
+     network.
    - **Management:** the private /30 between Ubuntu and the VM; **Use
      suggestion** takes the controller's conflict-free proposal.
 
+   A static address, a static IPv6 prefix, a DHCPv6 range, a DHCP server
+   without a default pool and a new table row are saved once their required
+   fields are filled in. Until then the form shows "not saved yet" with an
+   **Undo** button, keeps the values while you visit other steps, and
+   refuses Validate, Plan and Activate.
+
    **Validate** shows each issue next to the field it concerns.
-4. **Failure policy.** Fail-closed is the default. Fail-open requires you to
-   acknowledge the disclosures (absent protections; explicit proxy
-   unavailable) and to type `FAIL OPEN`. See [recovery.md](recovery.md).
-5. **IDS inventory approval, Exclusions approval.** HTTPS inspection is not
+4. **Failure policy.** Fail-closed is the default. **Select fail-open** asks
+   you to acknowledge the disclosures (absent protections; explicit proxy
+   unavailable) and to type `FAIL OPEN`, and records the choice in the
+   draft. See [recovery.md](recovery.md).
+5. **IDS inventory approval, Exclusions approval.** On a new installation
+   there is no rule inventory yet: the rules arrive during activation, and
+   you review them afterwards in Filtering › Rules. HTTPS inspection is not
    enabled before an exclusion policy has been approved. The default
    catalogue contains *illustrative* banking, healthcare and government
-   entries. Edit them before you approve.
+   entries. Edit them before you approve. **Approve exclusions** saves the
+   listed entries and the approval in the draft; they take effect with
+   **Activate**.
 6. **CA creation, Cache/AV, Telemetry, Startup.**
 7. **Review plan & activate.** Validate, Plan, then **Activate** with
    `ACTIVATE`. **Validate** also lists host warnings for the draft's role
@@ -364,7 +379,7 @@ completed steps in reverse order:
 | host network capture (kept for deactivate-and-restore) | — |
 | OPNsense image download and verification (stable releases only, nano image, RSA signature with the pinned key for the release series) | — (verified image kept) |
 | VM definition and disks | — |
-| host bridge topology | restore the backup taken for this activation attempt |
+| host bridge topology (enables and starts systemd-networkd when Ubuntu had it off, the default on Ubuntu Desktop) | restore the backup taken for this activation attempt (and the earlier systemd-networkd state) |
 | boot guard (fail-closed nftables bridge table) and route guard (`inet vopnsense_failclosed`: the host does not route to or from the vOPNsense bridges, their VLAN devices, `vop-ppp0` and `vopmgmt0`; stays loaded after activation) | both removed |
 | VM start with links down | VM stopped |
 | unattended bootstrap over the serial console (config.xml, guest bundle, `vop-guestd`) | guest link dropped |
@@ -431,7 +446,9 @@ After a reboot, `vopnsensed` follows the startup sequence of design 4.4:
 6. links up.
 
 The state becomes `operational` once every enabled mandatory capability
-verifies. The objective is 180 s from the later of "Ubuntu ready" and
+verifies. At boot a stopped VM waits up to 30 s for the NICs and the host
+bridges to appear before the alarms `nic-identity` or `host-bridges` are
+raised. The objective is 180 s from the later of "Ubuntu ready" and
 "controlled WAN ready" (FAIL-005; not yet measured).
 
 ## 4. Day-2 operations
@@ -498,10 +515,17 @@ lose connectivity.
 
 - **Setup wizard** (Section 3.3).
 - **Network**, **Firewall & Segmentation**, **Inspection & Exclusions**,
-  **Clients & Enrollment**.
-- **CA**: identity, fingerprint, package export, LAN download page, rotation,
-  compromise, removal instructions.
-- **Proxy & Cache**, **Antivirus limits** (including verification of the
+  **Clients & Enrollment** (including the LAN download page). **Approve
+  exclusions** and **Enable/Disable download page** change the draft; use
+  **Plan** and **Apply** on the same page to make them effective. To serve
+  a page again that was disabled automatically, disable it, apply, then
+  enable it and apply.
+- **CA**: identity, fingerprint, package export, rotation, compromise,
+  removal instructions.
+- **Proxy & Cache**. With **Explicit proxy** off, the firewall blocks the
+  explicit port on every protected network; transparent interception of
+  enrolled clients continues.
+- **Antivirus limits** (including verification of the
   effective limits), **Storage & Retention**, **Updates & Advisories**,
   **Backups & Restore**, **VM & Resources**.
 - **Startup**: autostart of `vopnsensed.service`.
@@ -516,7 +540,11 @@ Choose **Apply** and confirm, or **Discard** to drop the proposal. The setup
 wizard ends with **Activate**. Saving a draft leaves the running settings
 unchanged.
 
-- If a save fails, the edit stays in this window. **Retry save** checks
+- If the controller does not accept a value, the edit is not in the draft
+  and the page shows the reason. Other edits are kept. Correct the value
+  and enter it again.
+- If a save fails (no connection, or an error in the controller), the edit
+  stays in this window. **Retry save** checks
   whether the controller already saved the edit before sending it again.
   Choose **Cancel unsaved edit** to return to the saved draft.
 - If the controller disconnects during **Apply**, **Activate** or **Restore
@@ -608,6 +636,27 @@ is bound to the exact operation, valid for 5 minutes and single-use. The
 privileged helper checks it again. Approval requests left over from a
 previous controller run are expired at start.
 
+#### 4.4.1 Changing VM resources and the management network
+
+- **Disks.** A changed system or cache disk size takes effect at the next
+  VM restart from vOPNsense. Disks only grow: a smaller value is accepted
+  but the disk keeps its size. If a disk cannot be created or grown, for
+  example because the host filesystem is full, the VM still starts with its
+  present disks and the alarm `vm-disks` names the reason.
+- **Cache disk.** Without one (the default), the proxy cache uses at most
+  25 % of the system disk. With one, the guest formats it on its first start
+  and the cache uses up to 80 % of it (90 % less the default quarantine
+  quota). Removing or shrinking it reduces the store size at once, so that
+  it fits the system disk after the restart. Added space is used after the
+  VM restart, from the next applied change of a guest setting on (for
+  example of the maximum cache object size).
+- **WAN MAC address.** A change redefines the VM and takes effect at its
+  next restart.
+- **Management network.** It cannot change while vOPNsense is active,
+  because the controller reaches the guest over it. Deactivate (restore the
+  Ubuntu networking), then activate with the new addresses; activation
+  replaces the old management network.
+
 ### 4.5 Status and operations
 
 ```bash
@@ -644,8 +693,14 @@ The qualification badge on Configuration ▸ Components & Compatibility is
 capped at "functionally verified" while an applicable critical or
 unassessed advisory, or missing or stale evidence, exists.
 
-- **Automatic updates:** IDS rules and ClamAV signatures. New IDS rules
-  start in alert mode.
+- **Automatic updates:** IDS rules and ClamAV signatures. The guest updates
+  its IDS rules about once a day, and soon after a rule source is added. A
+  failed update keeps the installed rules and is tried again later (after
+  2 minutes at first, at most every 6 hours). New IDS rules start in alert
+  mode, also in IPS mode. The controller picks up the new rules for review
+  within the hour; until then a changed rule that you approved for blocking
+  keeps blocking. ET Open cannot be switched off while the network IDS is
+  in use (it always is): validation refuses a source list without it.
 - **Updates that need approval** (Configuration ▸ Updates & Advisories):
   Ubuntu packages, OPNsense firmware and plugins, the guest bundle, and
   vOPNsense releases. Each item states whether it is disruptive and the
@@ -969,10 +1024,15 @@ guard again when it brings the VM up, if the helper reports it missing
 and the fail-open fallback is not loaded. While vOPNsense is activated,
 the prerequisites view warns when the route guard is missing
 (`forwarding.route_guard`, from the helper's `HostForwardingStatus`).
-The boot guard comes back only with the privileged helper's next start
-or the next boot. Do not restart `vopnsense-privileged.service` for this
-while the VM runs: its start loads the boot guard, which drops all
-bridged LAN and WAN traffic until the VM is started again.
+The boot guard comes back with the next boot, an activation, a start of the
+VM or a fail-closed recovery. A restart of `vopnsense-privileged.service`
+(an upgrade, a crash) does not load it while the VM runs: once the
+controller has released the guard, the helper keeps a marker in
+`/run/vopnsense-privileged` until the next boot and loads only the route
+guard. If the marker is missing or damaged, the helper loads the boot guard,
+which drops all bridged LAN and WAN traffic; the controller then releases it
+when it next starts (`sudo systemctl restart vopnsensed.service`) and has
+verified the guest healthy, without restarting the VM.
 
 Memory and thermal series (HW-06, HW-09): the controller samples swap
 (`host.swap.total`, `host.swap.used`), memory pressure
@@ -1138,7 +1198,8 @@ operation journal. None of this has run on the MS-A2 under load.
   422. They are never stored and never silently ignored.
 - **Block page or terminated download.** When inspection fails or blocks a
   response before any body byte was released, the client gets the `403`
-  block page (objects up to the 256 KiB tail-hold window). After bytes were
+  block page (objects up to the **Inspection hold window**,
+  `proxy.hold_window`, 256 KiB by default). After bytes were
   released (larger downloads streamed while scanning, AV-003), the download
   is cut off instead (no final chunk). The browser then shows a network or
   incomplete-download error, not a block page. The Security view records
@@ -1183,10 +1244,15 @@ operation journal. None of this has run on the MS-A2 under load.
   server goes from off to on (at activation: every network with DHCP), the
   privileged helper sends one DHCPDISCOVER and/or DHCPv6 Solicit on that
   segment of the physical LAN NIC (untagged or 802.1Q-tagged) and listens
-  5 s. Any answer, or an incomplete probe, refuses the operation with the
-  critical alarm `rogue-dhcp-server` (server address and MAC). Disable or
+  5 s. A LAN NIC that is down (nothing on Ubuntu configures it before the
+  first activation) is set up for the probe, waits up to 10 s for its link
+  and is set down again. Any answer refuses the operation with the critical
+  alarm `rogue-dhcp-server` (server address and MAC): disable or
   disconnect the other server (typically the old router's DHCP) and run
-  the operation again. Not yet verified on hardware: a NIC that filters
+  the operation again. An incomplete probe refuses it as well; then check
+  the LAN interface and its cable. A LAN port without a link counts as a
+  network without another server (the helper logs it), so connect the LAN
+  before activating. Not yet verified on hardware: a NIC that filters
   VLAN tags in hardware even in promiscuous mode could hide a foreign
   server on a VLAN. The host inventory flags such NICs
   (`nic.vlan_filter_fixed`, for example the MS-A2's X710 ports, HW-02). The prober itself is tested on real kernel interfaces

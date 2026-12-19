@@ -275,16 +275,22 @@ fn check_network_iface(iface: &str, name: &str) -> Result<(), OpError> {
     Ok(())
 }
 
+/// Validates the name of a VM tap.
+fn check_vm_tap(t: &str) -> Result<(), OpError> {
+    validate_bridge_port(t).map_err(|e| invalid(e.to_string()))?;
+    if t.starts_with("br-") || t.starts_with("vopmgmt") {
+        return Err(invalid(format!("{t} is not a VM tap")));
+    }
+    Ok(())
+}
+
 /// Validates the parsed profile.
 pub fn validate_profile(p: &FallbackProfile) -> Result<(), OpError> {
     if p.schema != PROFILE_SCHEMA {
         return Err(invalid(format!("unsupported profile schema {}", p.schema)));
     }
     for t in &p.vm_taps {
-        validate_bridge_port(t).map_err(|e| invalid(e.to_string()))?;
-        if t.starts_with("br-") || t.starts_with("vopmgmt") {
-            return Err(invalid(format!("{t} is not a VM tap")));
-        }
+        check_vm_tap(t)?;
     }
     for b in &p.bridge_macs {
         if b.iface != "br-wan" && b.iface != "br-lan" {
@@ -645,6 +651,10 @@ pub struct ActiveFallback {
     /// Network names of the protected interfaces (`(iface, name)`).
     #[serde(default)]
     pub networks: Vec<(String, String)>,
+    /// VM taps detached from their bridge (`(tap, bridge)`): a VM that kept
+    /// running keeps its taps, so deactivation attaches them again.
+    #[serde(default)]
+    pub prev_taps: Vec<(String, String)>,
 }
 
 impl ActiveFallback {
@@ -688,6 +698,14 @@ impl ActiveFallback {
         }
         for (iface, name) in &self.networks {
             check_network_iface(iface, name)?;
+        }
+        for (tap, bridge) in &self.prev_taps {
+            check_vm_tap(tap)?;
+            if !BRIDGES.contains(&bridge.as_str()) {
+                return Err(invalid(format!(
+                    "fallback record: bridge {bridge:?} of {tap} is not allowed"
+                )));
+            }
         }
         Ok(())
     }
@@ -901,8 +919,24 @@ mod tests {
                 "1".into(),
             )],
             networks: vec![("br-lan.20".into(), "IoT".into())],
+            prev_taps: vec![("vop-lan".into(), "br-lan".into())],
         };
         assert!(ok.validate().is_ok());
+        for (tap, bridge) in [
+            ("vop-lan", "virbr0"),
+            ("br-wan", "br-lan"),
+            ("vopmgmt0", "br-lan"),
+            ("../x", "br-lan"),
+        ] {
+            let mut b = ok.clone();
+            b.prev_taps = vec![(tap.into(), bridge.into())];
+            assert!(b.validate().is_err(), "{tap} on {bridge}");
+        }
+        // a record of an earlier release has no taps
+        let mut old = serde_json::to_value(&ok).expect("json");
+        old.as_object_mut().expect("object").remove("prev_taps");
+        let old: ActiveFallback = serde_json::from_value(old).expect("older record");
+        assert!(old.prev_taps.is_empty() && old.validate().is_ok());
         assert_eq!(ok.wan_l3(), "br-wan");
         assert_eq!(ok.network_of("br-lan.20"), "IoT");
         assert_eq!(ok.network_of("br-lan"), "br-lan");

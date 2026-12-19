@@ -12,9 +12,9 @@ the helper consumes are pinned in
 
 | Installed path | Renderer | When |
 |---|---|---|
-| `/etc/systemd/network/90-vopnsense-{br-wan,br-lan}.{netdev,network}`, `00-vopnsense-port-<nic>.network`, VM tap files (taps `vop-wan`/`vop-lan`) | `vopnsense-privileged` `render` from `HostTopologySpec` (golden reference: `vop-network` `host_topology`) | `ApplyHostTopology` (design 12.1) |
+| `/etc/systemd/network/90-vopnsense-{br-wan,br-lan}.{netdev,network}`, `00-vopnsense-port-<nic>.network`, `90-vopnsense-vm-{wan,lan}.network` (the VM taps `vop-wan`/`vop-lan`; the LAN one carries the VLAN list of the LAN port, without which the bridge drops the VM's tagged frames) | `vopnsense-privileged` `render` from `HostTopologySpec` (golden reference: `vop-network` `host_topology`) | `ApplyHostTopology` (design 12.1), which also enables and starts `systemd-networkd.service` when the host had it off (the earlier state is recorded and put back by `RestoreHostNetwork`; `systemd-networkd-wait-online.service` stays off unless it was on) and reconfigures the taps of a running VM |
 | `/etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf` | `nm` | `ApplyHostTopology` |
-| nft tables `bridge vopnsense_boot_guard` and route guard `inet vopnsense_failclosed` (both persisted in `/etc/nftables.d/`) | `nft` | the boot guard at boot (`vopnsense-boot-guard.service`), helper start, activation and fail-closed recovery, released for normal operation (design 4.2); the route guard from activation until deactivate-and-restore, also loaded at boot and helper start, removed by the helper only while the fail-open fallback routes |
+| nft tables `bridge vopnsense_boot_guard` and route guard `inet vopnsense_failclosed` (both persisted in `/etc/nftables.d/`) | `nft` | the boot guard at boot (`vopnsense-boot-guard.service`), helper start unless it was released since the boot (marker `/run/vopnsense-privileged/boot-guard-released`, written by the helper on release; missing, altered or unsafe: the guard loads), activation and fail-closed recovery, released for normal operation (design 4.2); the route guard from activation until deactivate-and-restore, also loaded at boot and helper start, removed by the helper only while the fail-open fallback routes |
 | nft `bridge vopnsense_bridge` (not persisted) | `nft` | not loaded in normal operation (an open item, `docs/operations.md`); only the fail-open fallback loads it (row below), and its normal variant stays loaded after a fail-open episode until the next boot or deactivate-and-restore (design 12.1) |
 | `/etc/systemd/network/90-vopnsense-br-{wan,lan}.network.d/50-vopnsense-fallback.conf`, `/etc/systemd/network/90-vopnsense-fallback-<br-x.vid|vop-ppp0>.{netdev,network}` | `fallback_render` + `helper_profile` | `FallbackActivate` (design 13.3); removed by `FallbackDeactivate` |
 | nft `inet vopnsense_fallback`, fail-open `bridge vopnsense_bridge` | `nft` | `FallbackActivate` (which then removes the route guard); at deactivation the normal bridge table and the route guard are reloaded before the fallback table is deleted |
@@ -47,7 +47,9 @@ from the unit:
   `RuntimeDirectory=vopnsense-privileged`, `RuntimeDirectoryMode=0700`,
   `RuntimeDirectoryPreserve=yes` (the fallback dnsmasq/pppd units run from
   `/run/vopnsense-privileged/fallback` across helper restarts, and the
-  leases are exported from there at deactivation),
+  leases are exported from there at deactivation; the marker of the
+  released boot guard must survive a helper restart, or each one would cut
+  the running VM's bridged traffic),
   `ReadWritePaths=/etc/systemd/network /var/lib/vopnsense /etc/nftables.d …`,
   `ReadWritePaths=-/etc/NetworkManager/conf.d -/etc/NetworkManager/system-connections -/etc/netplan -/etc/ppp` (or `-/etc/NetworkManager`),
   `CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW …`.

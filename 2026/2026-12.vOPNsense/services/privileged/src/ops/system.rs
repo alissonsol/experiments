@@ -7,7 +7,7 @@
 //! `ServiceControl` (allowlisted units; enable, disable, restart) and
 //! `SetSysctl` (allowlisted keys, values 0/1).
 
-use super::{OpContext, done};
+use super::{OpContext, Warnings, done, networkd};
 use crate::allowlist::{check_service_unit, check_sysctl};
 use crate::commands;
 use crate::error::OpError;
@@ -68,9 +68,14 @@ pub(super) async fn service_control(
     action: ServiceAction,
 ) -> Result<PrivOutput, OpError> {
     check_service_unit(unit)?;
-    ctx.run(commands::systemctl_action(action, unit), &[])
-        .await?;
-    Ok(done(format!("{unit}: {action:?} done")))
+    let mut w = Warnings::default();
+    if unit == networkd::SERVICE && action == ServiceAction::Enable {
+        networkd::enable(ctx, &mut w).await?;
+    } else {
+        ctx.run(commands::systemctl_action(action, unit), &[])
+            .await?;
+    }
+    Ok(done(format!("{unit}: {action:?} done{}", w.suffix())))
 }
 
 pub(super) async fn set_sysctl(

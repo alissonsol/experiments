@@ -200,6 +200,8 @@ You can read these markers yourself with `first_boot::parse_markers`.
     - `regdhcp` is not set. Unbound's registration reads only ISC data.
     - Tracked (delegated) IPv6 prefixes are not known at render time, so their reverse zones are not forwarded.
     - No pf rule passes client traffic to port 53053.
+    - dnsmasq also runs when no network has DHCP or IPv6, because Unbound forwards to it. It then lists every protected interface, has no range and offers nothing (dnsmasq opens no DHCP service without a range).
+    - A network without configured DNS servers gets its gateway as option 6, and option6 23 with a static IPv6 gateway: dnsmasq announces itself as the resolver only when its DNS listener is on port 53.
   - **ISC (24.7 compat):** Unbound registers leases and static maps (`regdhcp`, `regdhcpstatic`).
   - **Kea (compat):** neither. Local names are not resolved with Kea (see open issues).
 - dnsmasq router advertisements: `dhcp/enable_ra` is set when a protected network has IPv6. `ra_mode` is chosen per network:

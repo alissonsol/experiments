@@ -33,8 +33,8 @@ vop-guestd enroll-serve --www <dir> --user <name>   (started by guestd only)
      * enrollment page auto-off every 30 s;
      * configd allowlist reload every 300 s;
      * NDP and lease watchers every `stream.watch_secs`;
-     * network IDS rules ensured every 60 s, with a retry delay after
-       failures (with the ClamAV and bundle service reconcile; see
+     * network IDS rules ensured every 60 s and updated daily, with a
+       retry delay after failures (with the ClamAV and bundle service reconcile; see
        "Network IDS rule set" below).
   5. Shuts down gracefully on SIGTERM or SIGINT.
 * **`aclhelper <name>`** is the Squid external ACL helper. It is used as
@@ -607,17 +607,37 @@ offline file is missing from the installed set, and checks the installed
 set again.
 
 Nothing else downloads rules (the IDS model is rendered without an update
-schedule and the controller applies it with `ids restart`). So when the
-model enables rule files and the installed set still has no active rule,
-guestd runs `configctl ids update` once. `rule-updater.py` downloads the
-enabled files and keeps an enabled file whose download fails, so offline
-content survives. A set that is still empty afterwards is an error.
+schedule and the controller applies it with `ids restart`), so guestd does:
 
-This runs after every successful `ids start|restart|reload|update` that
-guestd executes (immediately; a failure fails that action) and from the
-60 s background task. After a failed background attempt the task waits 2
-min, doubling up to 30 min, before the next one; a success resets the
-delay.
+- **Empty set.** When the model enables rule files and the installed set
+  still has no active rule, guestd runs `configctl ids update` once.
+  `rule-updater.py` downloads the enabled files and keeps an enabled file
+  whose download fails, so offline content survives. A set that is still
+  empty afterwards is an error.
+- **Daily update.** The 60 s background task keeps a non-empty set current.
+  It runs `configctl ids update` when the last update is 24 h old, when
+  none is recorded, or when an enabled file is not installed and no update
+  has tried to get it. `<state_dir>/ids-update.json` holds the time of the
+  last update and the files it did not get, so a guestd restart does not
+  repeat it. The updater reports success even when every download failed;
+  an update therefore counts only when it wrote a rule file. A failed one
+  is logged as a warning, the installed set stays in use, and the next
+  attempt follows after 2 min, doubling up to 6 h. It never runs in the
+  apply path.
+
+Downloaded rules are not reviewed yet. The controller reads the new set
+(hourly), queues new and changed rules for review and pushes the policy. In
+inline mode (IPS) guestd rewrites the blocking action (`drop`, `reject*`) of
+downloaded source rules that have no approved `drop` override in the IDS
+model to `alert` and runs `configctl ids reload`, so a new rule that ships a
+blocking action does not block before its review. The rule can block for the
+few seconds between the two reloads.
+
+The offline installation and the empty-set download run after every
+successful `ids start|restart|reload|update` that guestd executes
+(immediately; a failure fails that action) and from the 60 s background
+task. After a failed background attempt the task waits 2 min, doubling up to
+30 min, before the next one; a success resets the delay.
 
 The installed set is checked on every health probe (cached until a file
 changes): no active rule besides `OPNsense.rules`, or Suricata's last load
@@ -709,6 +729,14 @@ are rejected. The default for every key is the OPNsense 26.x path. See
 `config.rs` for the full list.
 
 ## rc.d
+
+`vop_guestd` also owns the dedicated cache disk (`/dev/vtbd1`, attached when
+`resources.cache_disk` is set). Before Squid starts it formats the disk when
+its first 16 MiB are readable and zero, checks and grows an existing UFS
+filesystem, and mounts it on `/var/squid/cache`. A disk with other content is
+left alone with a warning, and the store stays on the system disk. A full
+purge moves the content of `/var/squid/cache` into `.purge-<ms>` inside it
+(a mount point cannot be renamed) and deletes that in the background.
 
 `packaging/opnsense/rc.d/` contains `vop_guestd`, `vop_icapd` and
 `vop_payload_suricata`. All three are rc.subr scripts supervised by

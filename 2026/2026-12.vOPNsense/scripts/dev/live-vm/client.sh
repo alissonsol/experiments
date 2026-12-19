@@ -267,8 +267,10 @@ up() {
   qemu-img convert -q -O qcow2 "$image" "$work/client.qcow2"
   # Controller-VM mode: the controller sizes the Squid cache store from
   # the free space of its runtime root, here on this disk (sparse). 16G left
-  # it below the cache reserve (warning cache-admission-stopped, stage 6).
-  qemu-img resize -q "$work/client.qcow2" "$([[ $controller_vm -eq 1 ]] && echo 32G || echo 8G)"
+  # it below the cache reserve (warning cache-admission-stopped, stage 6),
+  # 32G left no room for a store after the reserve, the system disk and the
+  # budgets (no cache include rendered, the cache untested).
+  qemu-img resize -q "$work/client.qcow2" "$([[ $controller_vm -eq 1 ]] && echo 256G || echo 8G)"
   upload_volume "$QA_CLIENT_VOLUME" "$work/client.qcow2" qcow2
   upload_volume "$QA_CLIENT_SEED" "$work/seed.iso" raw
   rm -f -- "$work/client.qcow2" "$work/user-data"

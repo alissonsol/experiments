@@ -7,10 +7,12 @@
 // leaves no keys of the old mode and "off" is sent as null; issues are shown
 // next to the field whose path they name.
 import { afterEach, describe, expect, it } from 'vitest';
-import type { DesiredConfig, DraftView, ValidationIssue } from '../src/generated/index';
+import { isIpv4, isIpv6, isMac, isNet4, isNet6, net } from '../src/tabs/configuration/addresses';
 import { defaultDhcp4, diffPatch, newNet, nextVlan, parseWhole, PPPOE_SECRET, wan6Of, wanModeOf } from '../src/tabs/configuration/net-forms';
-import { DESIRED, NOW } from './fixtures';
-import { click, mountView, settle, text, type Mounted } from './harness';
+import { ApiError } from '../src/transport/Transport';
+import { liveDraft, unparsable } from './backend';
+import { DESIRED } from './fixtures';
+import { button, click as press, mountView, settle as flushed, text, type Mounted } from './harness';
 
 let m: Mounted | null = null;
 afterEach(() => {
@@ -19,35 +21,17 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
-/** RFC 7396 merge patch, as the controller applies it. */
-function mergePatch(target: unknown, patch: unknown): unknown {
-  if (typeof patch !== 'object' || patch === null || Array.isArray(patch)) return patch;
-  const out: Record<string, unknown> = typeof target === 'object' && target !== null && !Array.isArray(target) ? { ...(target as Record<string, unknown>) } : {};
-  for (const [k, v] of Object.entries(patch as Record<string, unknown>)) {
-    if (v === null) delete out[k];
-    else out[k] = mergePatch(out[k], v);
-  }
-  return out;
+/** The forms render held settings again in a task of their own (after the
+ * browser moved the focus). */
+async function settle(): Promise<void> {
+  await flushed();
+  await new Promise((done) => setTimeout(done, 0));
+  await flushed();
 }
 
-/** A draft that applies the patches it receives, and validation issues to report. */
-function liveDraft(start: DesiredConfig, issues: ValidationIssue[] = []): { cfg: () => DesiredConfig; responders: Record<string, unknown> } {
-  let cfg = start;
-  let id = 10;
-  const view = (): DraftView => ({ id, base: 3, status: 'draft', config: cfg, issues: [] });
-  return {
-    cfg: () => cfg,
-    responders: {
-      'GET /config': { revision: 3, config: start, applied_at: NOW - 1000 },
-      'POST /config/drafts': () => view(),
-      'PATCH /config/drafts/:id': (c: { body?: unknown }) => {
-        cfg = mergePatch(cfg, (c.body as { patch: unknown }).patch) as DesiredConfig;
-        id += 1;
-        return view();
-      },
-      'POST /config/drafts/:id/validate': { valid: issues.length === 0, issues },
-    },
-  };
+async function click(root: ParentNode, label: string | RegExp): Promise<void> {
+  await press(root, label);
+  await settle();
 }
 
 const sel = (root: ParentNode, path: string): HTMLSelectElement => root.querySelector(`select[data-path="${path}"]`) as HTMLSelectElement;
@@ -121,8 +105,11 @@ describe('WAN form', () => {
     await change(inp(m.el, 'wan.mode4.service'), 'svc');
     expect(live.cfg().wan.mode4).toEqual({ kind: 'pppoe', user: 'isp-user', secret: 'secret:pppoe', service: 'svc' });
     await change(sel(m.el, 'wan.mode4'), 'static4');
-    expect(live.cfg().wan.mode4).toEqual({ kind: 'static4', addr: '', gw: '' });
+    // Not sent before both required fields are filled in.
+    expect(live.cfg().wan.mode4.kind).toBe('pppoe');
     await change(inp(m.el, 'wan.mode4.addr'), '203.0.113.10/24');
+    expect(live.cfg().wan.mode4.kind).toBe('pppoe');
+    expect(inp(m.el, 'wan.mode4.addr').value).toBe('203.0.113.10/24');
     await change(inp(m.el, 'wan.mode4.gw'), '203.0.113.1');
     await change(inp(m.el, 'wan.mode4.gw'), '');
     expect(text(m.el)).toContain('a value is required');
@@ -156,6 +143,8 @@ describe('WAN form', () => {
     await change(inp(m.el, 'wan.custom_dhcp_options[0].value'), 'vendor');
     await change(inp(m.el, 'wan.custom_dhcp_options[0].code'), 'x');
     expect(text(m.el)).toContain('Code: a number is required');
+    await change(inp(m.el, 'wan.custom_dhcp_options[0].code'), '300');
+    expect(text(m.el)).toContain('Code: between 1 and 254');
     await change(inp(m.el, 'wan.custom_dhcp_options[0].value'), '');
     expect(text(m.el)).toContain('Value: a value is required');
     expect(live.cfg().wan.vlan ?? null).toBeNull();
@@ -163,6 +152,7 @@ describe('WAN form', () => {
     await click(m.el, 'Remove');
     expect(live.cfg().wan.custom_dhcp_options).toEqual([]);
     // Unchanged input sends nothing.
+    expect(live.refused()).toBe(0);
     const before = m.transport.callsTo('PATCH', '/config/drafts').length;
     await change(inp(m.el, 'wan.mtu'), '1492');
     expect(m.transport.callsTo('PATCH', '/config/drafts')).toHaveLength(before);
@@ -244,15 +234,19 @@ describe('LAN and VLAN form', () => {
     await change(inp(m.el, 'lan.untagged.reservations[0].hostname'), '');
     await click(m.el, 'Add static route');
     await change(inp(m.el, 'lan.untagged.static_routes[0].dest'), '10.20.0.0/16');
+    expect(live.cfg().lan.untagged?.static_routes).toEqual([]);
+    await change(inp(m.el, 'lan.untagged.static_routes[0].via'), '192.168.50.9');
+    expect(live.cfg().lan.untagged?.static_routes).toHaveLength(1);
     await toggle(inp(m.el, 'lan.untagged.managed_network'), true);
     await toggle(inp(m.el, 'lan.preserve_existing'), true);
     expect(live.cfg().lan.untagged).toMatchObject({
       dns_servers: ['192.168.50.2', '192.168.50.3'],
       reservations: [{ mac: '00:11:22:33:44:55', ip: '192.168.50.5', hostname: null, duid: null, ipv6: null }],
-      static_routes: [{ dest: '10.20.0.0/16', via: '', descr: '' }],
+      static_routes: [{ dest: '10.20.0.0/16', via: '192.168.50.9', descr: '' }],
       managed_network: true,
     });
     expect(live.cfg().lan.preserve_existing).toBe(true);
+    expect(live.refused()).toBe(0);
     // Off: the LAN port carries only VLANs.
     await toggle(inp(m.el, 'lan.untagged'), false);
     expect(live.cfg().lan.untagged).toBeUndefined();
@@ -285,6 +279,9 @@ describe('LAN and VLAN form', () => {
     expect(text(m.el)).toContain('between 1 and 4094');
     await change(inp(m.el, 'vlans[0].net.name'), 'IoT');
     await click(m.el, 'Add reservation');
+    expect(live.cfg().vlans[0]?.net.reservations).toEqual([]);
+    await change(inp(m.el, 'vlans[0].net.reservations[0].mac'), '00:11:22:33:44:55');
+    await change(inp(m.el, 'vlans[0].net.reservations[0].ip'), '10.0.10.5');
     expect(live.cfg().vlans.map((v) => [v.id, v.net.name, v.net.reservations.length])).toEqual([
       [10, 'IoT', 1],
       [30, 'VLAN20', 0],
@@ -297,6 +294,7 @@ describe('LAN and VLAN form', () => {
     expect(text(resv)).toContain('outside the subnet');
     expect(text(resv)).toContain('duplicate');
     expect(text(m.el.querySelector('.net-form .issues') as HTMLElement)).toContain('vlans: many VLANs');
+    expect(live.refused()).toBe(0);
     await click(m.el, 'Remove VLAN 10');
     expect(live.cfg().vlans.map((v) => v.id)).toEqual([30]);
   });
@@ -325,5 +323,308 @@ describe('management form', () => {
     m = await wizardAt('Management', { ...liveDraft(DESIRED).responders, 'GET /network/mgmt-proposal': { proposal: null, rejected: [] } });
     expect(text(m.el)).toContain('Suggested management network');
     expect(Array.from(m.el.querySelectorAll('button')).some((b) => b.textContent === 'Use suggestion')).toBe(false);
+  });
+});
+
+describe('settings that miss required fields', () => {
+  const LAN = { ...DESIRED, lan: { untagged: newNet('LAN', '192.168.1.0/24', { kind: 'none' }, 0), preserve_existing: false } };
+  const patches = (): number => (m as Mounted).transport.callsTo('PATCH', '/config/drafts').length;
+
+  it('address syntax matches the types of the controller', () => {
+    for (const s of ['0.0.0.0', '203.0.113.255']) expect(isIpv4(s), s).toBe(true);
+    for (const s of ['', '1.2.3', '1.2.3.4.5', '01.2.3.4', '1.2.3.256', '1.2.3.x']) expect(isIpv4(s), s).toBe(false);
+    for (const s of ['::', '::1', 'fd00:1::1', '1:2:3:4:5:6:7:8', '1:2:3:4:5:6:1.2.3.4', '::ffff:1.2.3.4', 'FE80::A']) expect(isIpv6(s), s).toBe(true);
+    for (const s of ['', ':', ':::', '1::2::3', '1:2:3:4:5:6:7', '1:2:3:4:5:6:7::8', '1:2:3:4:5:6:7:8:9', 'fe80::1%eth0', '12345::', '1.2.3.4::', ':1:2:3:4:5:6:7:8']) expect(isIpv6(s), s).toBe(false);
+    expect([isNet4('10.0.0.0/8'), isNet4('10.0.0.0'), isNet4('10.0.0.0/33'), isNet4('10.0.0.0/08')]).toEqual([true, false, false, false]);
+    expect([isNet6('fd00::/64'), isNet6('fd00::/129'), isNet6('10.0.0.0/8')]).toEqual([true, false, false]);
+    expect([isMac('00:11:22:aa:BB:ff'), isMac('00-11-22-33-44-55'), isMac('001122334455'), isMac('00:11:22:33:44')]).toEqual([true, true, false, false]);
+    expect([net('10.0.0.0/8'), net('fd00::/8')]).toEqual([null, null]);
+    expect(net('x')).toContain('not a network');
+  });
+
+  it('the test controller refuses what the Rust types cannot hold', () => {
+    expect(unparsable(LAN)).toBeNull();
+    expect(unparsable({ ...DESIRED, wan: { ...DESIRED.wan, mode4: { kind: 'static4', addr: '', gw: '' } } })).toContain('wan.mode4.addr');
+    expect(unparsable({ ...DESIRED, wan: { ...DESIRED.wan, custom_dhcp_options: [{ code: 300, value: 'x' }] } })).toContain('code');
+  });
+
+  it('a static WAN address survives the other steps, blocks the plan, and can be undone', async () => {
+    const live = liveDraft(DESIRED);
+    m = await wizardAt('WAN', live.responders);
+    await change(sel(m.el, 'wan.mode4'), 'static4');
+    await change(inp(m.el, 'wan.mode4.addr'), '203.0.113.10');
+    expect(text(m.el)).toContain('not an IPv4 address with prefix length');
+    await change(inp(m.el, 'wan.mode4.addr'), '203.0.113.10/24');
+    expect(patches()).toBe(0);
+    expect(text(m.el.querySelector('.edit-status') as HTMLElement)).toContain('WAN static IPv4 address');
+    // Other settings are still saved.
+    await change(inp(m.el, 'wan.mtu'), '1400');
+    expect(live.cfg().wan).toMatchObject({ mtu: 1400, mode4: { kind: 'pppoe' } });
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'DNS');
+    await click(m.el, 'Plan');
+    expect(text(m.ctx.notify.el)).toContain('Some settings are not saved yet');
+    expect(m.transport.calls.some((c) => c.path.endsWith('/plan'))).toBe(false);
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'Review plan & activate');
+    await click(m.el, 'Activate');
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(0);
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'WAN');
+    expect(sel(m.el, 'wan.mode4').value).toBe('static4');
+    expect(inp(m.el, 'wan.mode4.addr').value).toBe('203.0.113.10/24');
+    await click(m.el, 'Undo');
+    expect(sel(m.el, 'wan.mode4').value).toBe('pppoe');
+    // Choosing the draft's own mode again also drops the held one.
+    await change(sel(m.el, 'wan.v6'), 'static6');
+    await change(sel(m.el, 'wan.v6'), 'none');
+    expect(m.el.querySelector('.incomplete-edit')).toBeNull();
+    await click(m.el, 'Validate');
+    expect(text(m.ctx.notify.el)).toContain('Validation passed.');
+    expect(live.refused()).toBe(0);
+  });
+
+  it('a static LAN prefix is saved with its gateway, a DHCPv6 range with both ends', async () => {
+    const live = liveDraft(LAN);
+    m = await wizardAt('LAN/VLANs', live.responders);
+    const v6 = 'lan.untagged.v6';
+    await change(sel(m.el, v6), 'static');
+    await change(inp(m.el, `${v6}.addressing.gateway`), 'fd00:1::1');
+    expect(patches()).toBe(0);
+    await change(inp(m.el, `${v6}.addressing.prefix`), 'fd00:1::/64');
+    expect(live.cfg().lan.untagged?.v6?.addressing).toEqual({ kind: 'static', prefix: 'fd00:1::/64', gateway: 'fd00:1::1' });
+    expect(m.el.querySelector('.held-note')).toBeNull();
+    await change(sel(m.el, `${v6}.ra`), 'stateful');
+    await change(inp(m.el, `${v6}.dhcp6_range.start`), 'fd00:1::10');
+    expect(live.cfg().lan.untagged?.v6?.dhcp6_range ?? null).toBeNull();
+    expect(text(m.el)).toContain('LAN: static IPv6: not saved yet');
+    // SLAAC has no range: nothing is left to fill in.
+    await change(sel(m.el, `${v6}.ra`), 'slaac');
+    expect(m.el.querySelector('.held-note')).toBeNull();
+    expect(live.cfg().lan.untagged?.v6).toMatchObject({ ra: 'slaac' });
+    expect(live.refused()).toBe(0);
+  });
+
+  it('DHCP on a network too small for the default pool waits for the pool', async () => {
+    const live = liveDraft({ ...LAN, lan: { ...LAN.lan, untagged: { ...newNet('LAN', '192.168.1.0/28', { kind: 'none' }, 0), dhcp4: null } } });
+    m = await wizardAt('LAN/VLANs', live.responders);
+    const d4 = 'lan.untagged.dhcp4';
+    await toggle(inp(m.el, `${d4}.enabled`), true);
+    expect(patches()).toBe(0);
+    await toggle(inp(m.el, `${d4}.enabled`), false);
+    expect(m.el.querySelector('.held-note')).toBeNull();
+    await toggle(inp(m.el, `${d4}.enabled`), true);
+    await change(inp(m.el, `${d4}.pool_start`), '192.168.1.2');
+    await change(inp(m.el, `${d4}.pool_end`), '192.168.1.14');
+    expect(live.cfg().lan.untagged?.dhcp4).toMatchObject({ enabled: true, pool_start: '192.168.1.2', pool_end: '192.168.1.14' });
+    expect(live.refused()).toBe(0);
+  });
+
+  it('holds one new row per table, keeps it while other fields are saved, and checks every cell', async () => {
+    const live = liveDraft(LAN);
+    m = await wizardAt('LAN/VLANs', live.responders);
+    const row = 'lan.untagged.reservations[0]';
+    await click(m.el, 'Add reservation');
+    expect(button(m.el, 'Add reservation').disabled).toBe(true);
+    await change(inp(m.el, `${row}.mac`), '0011');
+    expect(text(m.el)).toContain('MAC: not a MAC address');
+    await change(inp(m.el, `${row}.mac`), '00:11:22:33:44:55');
+    await change(inp(m.el, 'lan.untagged.name'), 'Home');
+    expect(live.cfg().lan.untagged).toMatchObject({ name: 'Home', reservations: [] });
+    expect(inp(m.el, `${row}.mac`).value).toBe('00:11:22:33:44:55');
+    await change(inp(m.el, `${row}.ip`), '192.168.1.5');
+    expect(live.cfg().lan.untagged?.reservations).toEqual([{ mac: '00:11:22:33:44:55', ip: '192.168.1.5', hostname: null, duid: null, ipv6: null }]);
+    expect(m.el.querySelectorAll('[data-path="lan.untagged.reservations"] tbody tr')).toHaveLength(1);
+    expect(button(m.el, 'Add reservation').disabled).toBe(false);
+    await change(inp(m.el, `${row}.ip`), 'x');
+    expect(text(m.el)).toContain('IPv4: not an IPv4 address');
+    // A new row can be removed before it was ever saved.
+    const before = patches();
+    await click(m.el, 'Add static route');
+    await click(m.el.querySelector('[data-path="lan.untagged.static_routes"]') as HTMLElement, 'Remove');
+    expect(patches()).toBe(before);
+    expect(m.el.querySelector('.incomplete-edit')).toBeNull();
+    await change(m.el.querySelector('textarea[data-path="lan.untagged.dns_servers"]') as HTMLTextAreaElement, '192.168.1.2\nresolver');
+    expect(text(m.el)).toContain('resolver: not an IP address');
+    expect(live.cfg().lan.untagged?.dns_servers).toEqual([]);
+  });
+
+  it('held settings follow their VLAN, and go with a removed network', async () => {
+    const live = liveDraft({ ...LAN, vlans: [10, 20].map((id) => ({ id, net: newNet(`V${id}`, `10.0.${id}.0/24`, { kind: 'none' }, 0) })) });
+    m = await wizardAt('LAN/VLANs', live.responders);
+    await change(sel(m.el, 'vlans[0].net.v6'), 'static');
+    await change(sel(m.el, 'vlans[1].net.v6'), 'static');
+    await change(inp(m.el, 'vlans[1].net.v6.addressing.prefix'), 'fd00:20::/64');
+    await change(sel(m.el, 'lan.untagged.v6'), 'static');
+    await click(m.el, 'Remove VLAN 10');
+    expect(inp(m.el, 'vlans[0].net.v6.addressing.prefix').value).toBe('fd00:20::/64');
+    await toggle(inp(m.el, 'lan.untagged'), false);
+    expect(m.ctx.config.incompleteLabels()).toEqual(['V20: static IPv6']);
+    await click(m.el, 'Undo incomplete settings');
+    expect(m.ctx.config.incompleteLabels()).toEqual([]);
+    expect(sel(m.el, 'vlans[0].net.v6').value).toBe('off');
+  });
+
+  it('discarding the draft forgets held settings', async () => {
+    const live = liveDraft(DESIRED);
+    m = await wizardAt('WAN', live.responders);
+    await change(sel(m.el, 'wan.mode4'), 'static4');
+    await m.ctx.config.discard();
+    await settle();
+    expect(sel(m.el, 'wan.mode4').value).toBe('pppoe');
+  });
+
+  it('a held group the controller refuses stays in the form for correction', async () => {
+    const live = liveDraft(DESIRED);
+    let refuse = true;
+    const patch = live.responders['PATCH /config/drafts/:id'] as (c: { body?: unknown }) => unknown;
+    m = await wizardAt('WAN', {
+      ...live.responders,
+      'PATCH /config/drafts/:id': (c: { body?: unknown }) => {
+        if (refuse) throw new ApiError(422, { code: 'validation_failed', message: 'gateway not accepted', issues: [], request_id: null, operation_id: null, conflict: null });
+        return patch(c);
+      },
+    });
+    await change(sel(m.el, 'wan.mode4'), 'static4');
+    await change(inp(m.el, 'wan.mode4.addr'), '203.0.113.10/24');
+    await change(inp(m.el, 'wan.mode4.gw'), '203.0.113.9');
+    expect(text(m.el.querySelector('.refused-edit') as HTMLElement)).toContain('gateway not accepted');
+    expect(m.ctx.config.saveFailed.peek()).toBe(false);
+    expect((m.el.querySelector('.edit-fields') as HTMLFieldSetElement).disabled).toBe(false);
+    expect(inp(m.el, 'wan.mode4.gw').value).toBe('203.0.113.9');
+    refuse = false;
+    await change(inp(m.el, 'wan.mode4.gw'), '203.0.113.1');
+    expect(live.cfg().wan.mode4).toMatchObject({ kind: 'static4', addr: '203.0.113.10/24', gw: '203.0.113.1' });
+    expect(m.el.querySelector('.refused-edit')).toBeNull();
+    expect(m.el.querySelector('.incomplete-edit')).toBeNull();
+  });
+
+  it('a lost connection keeps the completed settings as an unsaved edit', async () => {
+    const live = liveDraft(DESIRED);
+    let down = true;
+    const patch = live.responders['PATCH /config/drafts/:id'] as (c: { body?: unknown }) => unknown;
+    m = await wizardAt('WAN', {
+      ...live.responders,
+      'PATCH /config/drafts/:id': (c: { body?: unknown }) => {
+        if (down) throw new ApiError(0, null, 'connection lost');
+        return patch(c);
+      },
+    });
+    await change(sel(m.el, 'wan.mode4'), 'static4');
+    await change(inp(m.el, 'wan.mode4.addr'), '203.0.113.10/24');
+    await change(inp(m.el, 'wan.mode4.gw'), '203.0.113.1');
+    expect(m.ctx.config.saveFailed.peek()).toBe(true);
+    expect(m.ctx.config.incompleteLabels()).toEqual([]);
+    down = false;
+    await click(m.el, 'Retry save');
+    expect(live.cfg().wan.mode4).toMatchObject({ kind: 'static4', addr: '203.0.113.10/24', gw: '203.0.113.1' });
+    expect(m.ctx.config.saveFailed.peek()).toBe(false);
+  });
+});
+
+describe('focus and pointer while the form is refreshed', () => {
+  const NET = { ...DESIRED, wan: { ...DESIRED.wan, mode4: { kind: 'dhcp4' as const, client_id: null } }, lan: { untagged: newNet('LAN', '192.168.1.0/24', { kind: 'none' }, 0), preserve_existing: false } };
+  const focused = (): string | undefined => (document.activeElement as HTMLElement | null)?.dataset['path'];
+  const press = (el: Element): boolean => el.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  const release = (): boolean => document.dispatchEvent(new Event('pointerup'));
+  /** Types into a field and leaves it for `next`, as a press on `next` does. */
+  const leave = async (from: HTMLInputElement, value: string, next: HTMLElement): Promise<void> => {
+    from.focus();
+    from.value = value;
+    press(next);
+    from.dispatchEvent(new Event('change', { bubbles: true }));
+    next.focus();
+    await settle();
+  };
+
+  it('a button pressed while the previous field is saved still acts, on the saved settings', async () => {
+    const live = liveDraft({ ...NET, vlans: [{ id: 10, net: newNet('V10', '10.0.10.0/24', { kind: 'none' }, 0) }] });
+    m = await wizardAt('LAN/VLANs', live.responders);
+    const add = button(m.el, 'Add VLAN');
+    await leave(inp(m.el, 'vlans[0].net.name'), 'Guests', add);
+    expect(live.cfg().vlans.map((v) => v.net.name)).toEqual(['Guests']);
+    // Replaced between press and release, the button would never be clicked.
+    expect(add.isConnected).toBe(true);
+    release();
+    add.click();
+    await settle();
+    expect(live.cfg().vlans.map((v) => v.net.name)).toEqual(['Guests', 'VLAN20']);
+    expect(add.isConnected).toBe(false);
+  });
+
+  it('a checkbox or list pressed while the previous field is saved keeps both changes', async () => {
+    const live = liveDraft({ ...NET, vlans: [{ id: 10, net: newNet('V10', '10.0.10.0/24', { kind: 'none' }, 0) }] });
+    m = await wizardAt('LAN/VLANs', live.responders);
+    const box = inp(m.el, 'vlans[0].net.managed_network');
+    await leave(inp(m.el, 'vlans[0].net.name'), 'Guests', box);
+    release();
+    box.checked = true;
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    expect(live.cfg().vlans[0]?.net).toMatchObject({ name: 'Guests', managed_network: true });
+    const list = sel(m.el, 'vlans[0].net.v6');
+    const matches = list.matches.bind(list);
+    let open = true;
+    list.matches = ((q: string) => (q === ':open' ? open : matches(q))) as typeof list.matches;
+    await leave(inp(m.el, 'vlans[0].net.name'), 'Visitors', list);
+    release();
+    await settle();
+    expect(list.isConnected).toBe(true);
+    open = false;
+    list.value = 'track';
+    list.dispatchEvent(new Event('change', { bubbles: true }));
+    await settle();
+    expect(list.isConnected).toBe(false);
+    expect(live.cfg().vlans[0]?.net).toMatchObject({ name: 'Visitors', managed_network: true, v6: { addressing: { kind: 'track' } } });
+  });
+
+  it('the status above the form keeps its height while the pointer is pressed', async () => {
+    const live = liveDraft(NET);
+    m = await wizardAt('WAN', live.responders);
+    await change(sel(m.el, 'wan.mode4'), 'static4');
+    await change(inp(m.el, 'wan.mode4.addr'), '203.0.113.10/24');
+    const validate = button(m.el, 'Validate');
+    const status = m.el.querySelector('.edit-status') as HTMLElement;
+    const before = status.innerHTML;
+    await leave(inp(m.el, 'wan.mode4.gw'), '203.0.113.1', validate);
+    expect(live.cfg().wan.mode4.kind).toBe('static4');
+    expect(status.innerHTML).toBe(before);
+    expect(m.el.querySelector('.held-note')).not.toBeNull();
+    release();
+    validate.click();
+    await settle();
+    expect(text(status)).toContain('Draft saved');
+    expect(m.el.querySelector('.incomplete-edit, .held-note')).toBeNull();
+    expect(text(m.ctx.notify.el)).toContain('Validation passed.');
+  });
+
+  it('a press that ends without a click lets the form refresh', async () => {
+    const live = liveDraft(NET);
+    m = await wizardAt('WAN', live.responders);
+    const add = button(m.el, 'Add DHCP option');
+    await leave(inp(m.el, 'wan.mtu'), '1400', add);
+    expect(add.isConnected).toBe(true);
+    release();
+    await settle();
+    expect(add.isConnected).toBe(false);
+    expect(focused()).toBe('wan.custom_dhcp_options.add');
+  });
+
+  it('Undo stands before the fields, and the focus never falls out of the form', async () => {
+    const live = liveDraft(NET);
+    m = await wizardAt('WAN', live.responders);
+    await change(sel(m.el, 'wan.mode4'), 'static4');
+    const order = [...m.el.querySelectorAll<HTMLElement>('.net-form [data-path]')].map((n) => n.dataset['path']);
+    expect(order.slice(0, 5)).toEqual(['wan.mode4.undo', 'wan.mode4', 'wan.mode4.addr', 'wan.mode4.gw', 'wan.v6']);
+    const undo = button(m.el, 'Undo');
+    undo.focus();
+    undo.click();
+    await settle();
+    expect(focused()).toBe('wan.mode4');
+    // Add leads to the new row; removing that row leads to a control that is left.
+    await click(m.el, 'Add DHCP option');
+    expect(focused()).toBe('wan.custom_dhcp_options[0].code');
+    const remove = button(m.el, 'Remove');
+    remove.focus();
+    remove.click();
+    await settle();
+    expect(focused()).toBe('wan.custom_dhcp_options.add');
   });
 });

@@ -163,6 +163,16 @@ async fn activate_and_deactivate_exact_sequence() {
     let h = Harness::new();
     let dir = write_profile(&h, "r12", false);
     fs::write(dir.join("failclosed.nft"), ROUTE_GUARD_TEXT).expect("route guard");
+    // attached at the activation, detached since
+    for reply in [
+        r#"[{"ifname":"vnet-wan","master":"br-wan"}]"#,
+        r#"[{"ifname":"vnet-wan"}]"#,
+    ] {
+        h.exec.once(
+            &[IP, "-j", "link", "show", "dev", "vnet-wan"],
+            CommandOutput::ok(reply),
+        );
+    }
     script_host(&h);
 
     // policy grant required
@@ -194,9 +204,10 @@ async fn activate_and_deactivate_exact_sequence() {
         v(&[SYSCTL, "-e", "-n", "net/ipv4/ip_forward"]),
         v(&[SYSCTL, "-e", "-n", "net/ipv6/conf/br-lan/forwarding"]),
         v(&[SYSCTL, "-e", "-n", "net/ipv6/conf/br-lan.20/forwarding"]),
+        // every tap is read (and its bridge recorded) before one is detached
         v(&[IP, "-j", "link", "show", "dev", "vnet-wan"]),
-        v(&[IP, "link", "set", "dev", "vnet-wan", "nomaster"]),
         v(&[IP, "-j", "link", "show", "dev", "vnet-lan"]),
+        v(&[IP, "link", "set", "dev", "vnet-wan", "nomaster"]),
         v(&[NFT, "-c", "-f", &scratch]),
         v(&[NFT, "-f", &scratch]),
         // the route guard goes once the fallback policy filters
@@ -363,6 +374,10 @@ async fn activate_and_deactivate_exact_sequence() {
             v(&[SYSCTL, "-w", "net/ipv4/ip_forward=0"]),
             v(&[SYSCTL, "-w", "net/ipv6/conf/br-lan/forwarding=0"]),
             v(&[SYSCTL, "-w", "net/ipv6/conf/br-lan.20/forwarding=0"]),
+            // the VM gets its network back, VLANs included
+            v(&[IP, "-j", "link", "show", "dev", "vnet-wan"]),
+            v(&[IP, "link", "set", "dev", "vnet-wan", "master", "br-wan"]),
+            v(&[NETWORKCTL, "reconfigure", "vnet-wan"]),
         ]
     );
     assert!(
@@ -383,6 +398,109 @@ async fn activate_and_deactivate_exact_sequence() {
     let r = h.with_grant(PrivOp::FallbackDeactivate, 6).await;
     assert_eq!(ok_message(&r), "fallback not active");
     assert!(h.argvs().is_empty());
+}
+
+/// FAIL-005: a VM that was not restarted during fail-open has its taps
+/// again after the deactivation; a failure keeps the record for a retry.
+#[tokio::test]
+async fn taps_return_to_their_bridges_and_a_failure_is_retried() {
+    let show = |tap: &str| v(&[IP, "-j", "link", "show", "dev", tap]);
+    let attached = |tap: &str, br: &str| {
+        CommandOutput::ok(format!(r#"[{{"ifname":"{tap}","master":"{br}"}}]"#))
+    };
+    let detached = |tap: &str| CommandOutput::ok(format!(r#"[{{"ifname":"{tap}"}}]"#));
+    let gone = || CommandOutput::fail(1, "Cannot find device");
+    let once = |h: &Harness, argv: Vec<String>, out: CommandOutput| {
+        let prefix: Vec<&str> = argv.iter().map(String::as_str).collect();
+        h.exec.once(&prefix, out);
+    };
+    let h = Harness::new();
+    write_profile(&h, "r1", false);
+    let activate = PrivOp::FallbackActivate {
+        profile_id: "r1".into(),
+    };
+    once(&h, show("vnet-wan"), attached("vnet-wan", "br-wan"));
+    once(&h, show("vnet-lan"), attached("vnet-lan", "br-lan"));
+    // interrupted after the detach: the second attempt finds no master and
+    // must keep what the first one recorded
+    h.exec.once(
+        &[NETWORKCTL, "reconfigure"],
+        CommandOutput::fail(1, "wan failed"),
+    );
+    once(&h, show("vnet-wan"), detached("vnet-wan"));
+    once(&h, show("vnet-lan"), detached("vnet-lan"));
+    h.exec.on(
+        &[IP, "-j", "link", "show", "dev", "br-wan"],
+        CommandOutput::ok(r#"[{"ifname":"br-wan","address":"aa:00:00:00:00:01"}]"#),
+    );
+    h.exec.on(
+        &[IP, "-j", "link", "show", "dev", "br-lan"],
+        CommandOutput::ok(r#"[{"ifname":"br-lan","address":"aa:00:00:00:00:02"}]"#),
+    );
+    h.exec.on(&[SYSCTL, "-e", "-n"], CommandOutput::ok("0\n"));
+    let r = h.with_grant(activate.clone(), 1).await;
+    assert_eq!(err_code(&r), PrivErrorCode::ExecutionFailed);
+    ok_message(&h.with_grant(activate.clone(), 1).await);
+    let record = |h: &Harness| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(h.paths.fallback_state_file()).expect("state"))
+            .expect("json")
+    };
+    let taps = serde_json::json!([["vnet-wan", "br-wan"], ["vnet-lan", "br-lan"]]);
+    assert_eq!(record(&h)["prev_taps"], taps);
+
+    // the LAN tap cannot be attached: reported, and the record is kept
+    once(&h, show("vnet-wan"), detached("vnet-wan"));
+    once(&h, show("vnet-lan"), detached("vnet-lan"));
+    once(&h, show("vnet-lan"), detached("vnet-lan"));
+    let master = |tap: &str, br: &str| v(&[IP, "link", "set", "dev", tap, "master", br]);
+    once(
+        &h,
+        master("vnet-lan", "br-lan"),
+        CommandOutput::fail(2, "busy"),
+    );
+    h.exec.clear_calls();
+    let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    assert!(
+        err_message(&r).contains("VM taps not attached"),
+        "{}",
+        err_message(&r)
+    );
+    assert!(h.argvs().contains(&master("vnet-wan", "br-wan")));
+    assert_eq!(record(&h)["prev_taps"], taps);
+
+    // the retry: one tap is already back, the other one follows
+    once(&h, show("vnet-wan"), attached("vnet-wan", "br-wan"));
+    once(&h, show("vnet-lan"), detached("vnet-lan"));
+    h.exec.clear_calls();
+    ok_message(&h.with_grant(PrivOp::FallbackDeactivate, 1).await);
+    assert!(!h.argvs().contains(&master("vnet-wan", "br-wan")));
+    assert!(h.argvs().contains(&master("vnet-lan", "br-lan")));
+    assert!(
+        h.argvs()
+            .contains(&v(&[NETWORKCTL, "reconfigure", "vnet-wan", "vnet-lan"]))
+    );
+    assert!(!h.paths.fallback_state_file().exists());
+
+    // a stopped VM has no taps, and one that disappears meanwhile is fine
+    once(&h, show("vnet-wan"), attached("vnet-wan", "br-wan"));
+    once(&h, show("vnet-lan"), attached("vnet-lan", "br-lan"));
+    ok_message(&h.with_grant(activate, 1).await);
+    once(&h, show("vnet-wan"), gone());
+    once(&h, show("vnet-lan"), detached("vnet-lan"));
+    once(
+        &h,
+        master("vnet-lan", "br-lan"),
+        CommandOutput::fail(1, "Cannot find device"),
+    );
+    once(&h, show("vnet-lan"), gone());
+    h.exec.clear_calls();
+    let r = h.with_grant(PrivOp::FallbackDeactivate, 1).await;
+    assert_eq!(ok_message(&r), "fallback profile r1 deactivated");
+    assert!(
+        !h.argvs()
+            .iter()
+            .any(|a| a[0] == NETWORKCTL && a[1] == "reconfigure")
+    );
 }
 
 #[tokio::test]

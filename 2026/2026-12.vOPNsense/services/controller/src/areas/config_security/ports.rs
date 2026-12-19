@@ -26,7 +26,7 @@ use vop_contracts::guest::{
     GuestHealth, Leases,
 };
 use vop_contracts::privileged::HostTopologySpec;
-use vop_domain::config::{DesiredConfig, VmResources};
+use vop_domain::config::DesiredConfig;
 use vop_domain::ids::Actor;
 use vop_domain::network::MacAddr;
 use vop_domain::secret::{Secret, SecretRef};
@@ -80,7 +80,7 @@ pub trait LifecycleHooks: Send + Sync {
     /// MACs of the guest `vtnet0` (WAN) and `vtnet1` (LAN) NICs.
     fn guest_macs(&self) -> Option<(MacAddr, MacAddr)>;
     /// Redefines the VM domain with new resources (VM-004).
-    async fn define_vm(&self, actor: &Actor, resources: &VmResources) -> Result<(), String>;
+    async fn define_vm(&self, actor: &Actor, cfg: &DesiredConfig) -> Result<(), String>;
 }
 
 /// One Suricata rule file of the guest after a rule update (design 14.2:
@@ -151,7 +151,7 @@ pub trait ApplyPorts: Send + Sync {
         spec: &HostTopologySpec,
     ) -> Result<String, PortError>;
     /// Redefines the VM with new resources.
-    async fn define_vm(&self, actor: &Actor, resources: &VmResources) -> Result<(), PortError>;
+    async fn define_vm(&self, actor: &Actor, cfg: &DesiredConfig) -> Result<(), PortError>;
     /// `POST /v1/config/apply`.
     async fn guest_apply(&self, body: &ConfigApply) -> Result<ConfigApplyResult, PortError>;
     /// `POST /v1/files`.
@@ -239,7 +239,7 @@ impl ApplyPorts for NoPorts {
     ) -> Result<String, PortError> {
         none()
     }
-    async fn define_vm(&self, _actor: &Actor, _resources: &VmResources) -> Result<(), PortError> {
+    async fn define_vm(&self, _actor: &Actor, _cfg: &DesiredConfig) -> Result<(), PortError> {
         none()
     }
     async fn guest_apply(&self, _body: &ConfigApply) -> Result<ConfigApplyResult, PortError> {

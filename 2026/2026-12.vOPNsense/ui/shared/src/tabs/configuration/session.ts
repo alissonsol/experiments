@@ -29,6 +29,19 @@ interface Edit {
   patch: Patch;
   secrets?: Record<string, string>;
 }
+/** An unsaved edit. `parts` are the single edits merged into `edit`. */
+interface PendingEdit {
+  edit: Edit;
+  parts: Edit[];
+  before?: DesiredConfig;
+}
+/** Settings a form keeps until every required field is filled in. */
+interface Incomplete {
+  readonly label: string;
+  readonly value: unknown;
+  /** Complete and on its way to the controller. */
+  readonly saving: boolean;
+}
 interface EditOrigin {
   visible: DesiredConfig | undefined;
   revision: number | null | undefined;
@@ -37,6 +50,8 @@ interface EditOrigin {
 const editable = (d: DraftView): boolean => ['draft', 'validated', 'planned'].includes(d.status);
 const stale = (e: unknown): boolean =>
   e instanceof ApiError && !e.body?.conflict && (e.code === 'conflict' || e.code === 'invalid_state');
+/** The controller read the edit and refused its values: repeating it cannot help. */
+const refusal = (e: unknown): boolean => e instanceof ApiError && (e.status === 400 || e.status === 422);
 const object = (v: unknown): v is Patch => v !== null && typeof v === 'object' && !Array.isArray(v);
 
 function failedRead<T>(previous: Tracked<T>, error: unknown): Tracked<T> {
@@ -135,9 +150,14 @@ export class ConfigSession {
   readonly editConflict = signal<DiffEntry[] | null>(null);
   readonly saveFailed = signal(false);
   readonly saving = signal(0);
+  /** Why the controller refused the last edit, until a later edit is saved. */
+  readonly refused = signal<string | null>(null);
+  /** Changes with the settings held by {@link setIncomplete}. */
+  readonly incompleteRevision = signal(0);
+  private readonly incomplete = new Map<string, Incomplete>();
   readonly submitted = signal<{ id: string; draft: DraftView; kind: 'setup.activate' | 'config.apply' } | null>(null);
   readonly retry = signal<DraftView | null>(null);
-  private pendingEdit: { edit: Edit; before?: DesiredConfig } | null = null;
+  private pendingEdit: PendingEdit | null = null;
   private externalChanges = 0;
   private origin?: EditOrigin;
   private tail = Promise.resolve();
@@ -273,7 +293,9 @@ export class ConfigSession {
   importConfig(body: ImportConfig): Promise<DraftView> {
     return this.queue(async () => {
       await this.ready();
-      return this.setDraft(await this.api.importConfig(body));
+      const d = this.setDraft(await this.api.importConfig(body));
+      this.dropIncomplete('');
+      return d;
     });
   }
 
@@ -335,6 +357,7 @@ export class ConfigSession {
   patch(patch: Patch, secrets?: Record<string, string>): Promise<DraftView> {
     const { visible, revision, generation } = this.origin ?? this.snapshot();
     const queued = this.saving.peek() > 0;
+    const seen = this.refused.peek();
     this.saving.update((n) => n + 1);
     this.plan.set(null);
     return this.queue(async () => {
@@ -342,8 +365,9 @@ export class ConfigSession {
         const pending = this.pendingEdit;
         if (pending) {
           pending.edit = combineEdits(pending.edit, { patch, secrets });
+          pending.parts.push({ patch, secrets });
           if (this.saveFailed.peek()) throw new Error('Retry or cancel the unsaved edits before continuing.');
-          return this.hold(pending.edit, pending.before);
+          return this.hold(pending.edit, pending.before, pending.parts);
         }
         const d = await this.current();
         if (visible && (generation !== this.externalChanges || (revision !== undefined && revision !== d.base))) {
@@ -351,10 +375,16 @@ export class ConfigSession {
           if (fields.length || secrets) return this.hold({ patch, secrets }, visible);
         }
         const delta = queued ? combineLocalEdits(visible, patch, d.config) as Patch : patch;
-        return await this.write(d, { patch: delta, secrets });
+        const saved = await this.write(d, { patch: delta, secrets });
+        // An edit queued before the refusal does not answer it.
+        if (this.refused.peek() === seen) this.refused.set(null);
+        return saved;
       } catch (e) {
-        if (!this.pendingEdit) {
-          this.pendingEdit = { edit: { patch, secrets }, before: visible };
+        if (refusal(e)) {
+          // Nothing was lost: the operator corrects the value and goes on.
+          this.refused.set(describeError(e));
+        } else if (!this.pendingEdit) {
+          this.pendingEdit = { edit: { patch, secrets }, parts: [{ patch, secrets }], before: visible };
           this.saveFailed.set(true);
         }
         throw e;
@@ -365,11 +395,12 @@ export class ConfigSession {
   }
 
   /** Retain the input, including write-only values, only in this window. */
-  private hold(edit: Edit, before?: DesiredConfig): never {
+  private hold(edit: Edit, before?: DesiredConfig, parts: readonly Edit[] = [edit]): never {
     const next = this.draft.peek()?.config;
-    const patch = completeGroups(before, next, edit.patch);
-    const fields = before ? overlaps(before, next, patch) : [];
-    this.pendingEdit = { edit: { ...edit, patch }, before };
+    const whole = (e: Edit): Edit => ({ ...e, patch: completeGroups(before, next, e.patch) });
+    const held = whole(edit);
+    const fields = before ? overlaps(before, next, held.patch) : [];
+    this.pendingEdit = { edit: held, parts: parts.map(whole), before };
     this.editConflict.set(fields);
     throw new Error('Another editor changed the same setting. Review both versions before continuing.');
   }
@@ -410,7 +441,7 @@ export class ConfigSession {
         this.setDraft(next);
         if (pending.edit.secrets || overlaps(old.config, next.config, pending.edit.patch).length) {
           this.saveFailed.set(false);
-          return this.hold(pending.edit, old.config);
+          return this.hold(pending.edit, old.config, pending.parts);
         }
         if (alreadySaved(next.config, pending.edit.patch)) {
           this.pendingEdit = null;
@@ -422,8 +453,9 @@ export class ConfigSession {
     this.pendingEdit = null;
     this.editConflict.set(null);
     this.saveFailed.set(false);
-    const edit = keepMine ? pending.edit : { patch: conflicts ? disjoint(pending.edit.patch, conflicts) : {} };
-    if (edit.secrets || Object.keys(edit.patch).length) await this.patch(edit.patch, edit.secrets);
+    const kept = (e: Edit): Edit => keepMine ? e : { patch: conflicts ? disjoint(e.patch, conflicts) : {} };
+    const edit = kept(pending.edit);
+    if (edit.secrets || Object.keys(edit.patch).length) await this.resend(edit, pending.parts.map(kept));
     else if (!conflicts) {
       // A failed request can leave the browser displaying the unsaved
       // value. Refresh the controls on an explicit cancellation.
@@ -433,8 +465,107 @@ export class ConfigSession {
     }
   }
 
+  /** Edits made while a save failed are sent together. When the controller
+   * refuses them, send them one by one so that one bad value does not
+   * discard the others. */
+  private async resend(whole: Edit, parts: readonly Edit[]): Promise<void> {
+    try {
+      await this.patch(whole.patch, whole.secrets);
+      return;
+    } catch (e) {
+      if (parts.length < 2 || !refusal(e)) throw e;
+    }
+    const errors: unknown[] = [];
+    for (const p of parts) {
+      if (!p.secrets && !Object.keys(p.patch).length) continue;
+      // After a lost connection patch() keeps this and the remaining edits.
+      try { await this.patch(p.patch, p.secrets); } catch (e) { errors.push(e); }
+    }
+    if (!errors.length) return;
+    const refused = errors.filter(refusal);
+    if (refused.length) this.refused.set(refused.map(describeError).join(' '));
+    throw errors.find((e) => !refusal(e)) ?? errors[0];
+  }
+
+  // A form may offer a mode whose required fields are still empty. The
+  // controller refuses such a draft, so the settings stay here, across the
+  // wizard's steps, until they are complete or the operator undoes them.
+
+  /** The held value of a group or new table row, if there is one. */
+  incompleteEdit(key: string): Incomplete | undefined {
+    return this.incomplete.get(key);
+  }
+
+  /** Labels of the settings that still miss required fields. */
+  incompleteLabels(): string[] {
+    this.incompleteRevision.get();
+    return [...this.incomplete.values()].filter((x) => !x.saving).map((x) => x.label);
+  }
+
+  /** Re-render after the browser finished moving the focus: the forms
+   * replace their controls, including the one that is about to get it. */
+  private incompleteChanged(): void {
+    setTimeout(() => this.incompleteRevision.update((n) => n + 1), 0);
+  }
+
+  /** Holds `value`. The forms already show what was typed: they render
+   * again only for a new or differently labelled value, or with `redraw`
+   * (the change shows or hides fields). */
+  setIncomplete(key: string, label: string, value: unknown, redraw = false): void {
+    const old = this.incomplete.get(key);
+    this.incomplete.set(key, { label, value, saving: false });
+    if (redraw || !old || old.saving || old.label !== label) this.incompleteChanged();
+  }
+
+  /** Forgets every held setting whose key starts with `prefix`. */
+  dropIncomplete(prefix: string): void {
+    const keys = [...this.incomplete.keys()].filter((key) => key.startsWith(prefix));
+    for (const key of keys) this.incomplete.delete(key);
+    if (keys.length) this.incompleteChanged();
+  }
+
+  /** Entry `index` of the array `list` was removed: later entries move up. */
+  removeIncompleteIndex(list: string, index: number): void {
+    const all = [...this.incomplete];
+    this.incomplete.clear();
+    for (const [key, held] of all) {
+      const at = key.startsWith(`${list}[`) ? Number.parseInt(key.slice(list.length + 1), 10) : -1;
+      if (at === index) continue;
+      this.incomplete.set(at > index ? key.replace(`${list}[${at}]`, `${list}[${at - 1}]`) : key, held);
+    }
+    this.incompleteChanged();
+  }
+
+  /** Saves a group or row. One that was held stays visible until the
+   * controller accepted it, and can be corrected when it was refused. */
+  async saveCompleted(key: string, value: unknown, patch: Patch): Promise<DraftView> {
+    const held = this.incomplete.get(key);
+    if (!held) return this.patch(patch);
+    const sent: Incomplete = { label: held.label, value, saving: true };
+    this.incomplete.set(key, sent);
+    try {
+      const d = await this.patch(patch);
+      if (this.incomplete.get(key) === sent) this.incomplete.delete(key);
+      this.incompleteChanged();
+      return d;
+    } catch (e) {
+      if (this.incomplete.get(key) === sent) {
+        // An unsaved or conflicting edit is kept by this session already.
+        if (this.pendingEdit) this.incomplete.delete(key);
+        else this.setIncomplete(key, held.label, value);
+      }
+      throw e;
+    }
+  }
+
+  private requireComplete(): void {
+    const labels = this.incompleteLabels();
+    if (labels.length) throw new Error(`Some settings are not saved yet. Fill in their required fields or undo them: ${labels.join(', ')}.`);
+  }
+
   /** Only read/preview actions may be retried with a new revision. */
   private async preview<T>(run: (id: number) => Promise<T>): Promise<T> {
+    this.requireComplete();
     const d = await this.current();
     try {
       return await run(d.id);
@@ -486,6 +617,7 @@ export class ConfigSession {
   private submit(kind: 'setup.activate' | 'config.apply', run: (p: Plan) => Promise<OperationAccepted | null>): Promise<OperationAccepted | null> {
     return this.queue(async () => {
       await this.ready();
+      this.requireComplete();
       const plan = this.plan.peek() ?? await this.computePlan();
       const draft = this.draft.peek();
       if (!draft || plan.draft !== draft.id) throw new Error('The settings changed. Review a new plan.');
@@ -553,6 +685,8 @@ export class ConfigSession {
       this.pendingEdit = null;
       this.saveFailed.set(false);
       this.editConflict.set(null);
+      this.refused.set(null);
+      this.dropIncomplete('');
       this.setDraft(null);
     });
   }

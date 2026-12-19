@@ -21,6 +21,10 @@
 //!   its socket refuses with the server address and the critical
 //!   `rogue-dhcp-server` alarm naming the MAC; with the servers gone the
 //!   same operation passes and the alarm clears.
+//! * `down_nic_on_veth`: the helper's `DhcpProbe` on a NIC that is down, as
+//!   it is before activation on a host that does not configure it: the raw
+//!   prober cannot send there, the helper sets the NIC up for the probe,
+//!   finds the server and leaves the NIC down.
 //!
 //! The host's interfaces are never touched. Without unprivileged user
 //! namespaces the scenarios are skipped with the reason printed (set
@@ -72,6 +76,102 @@ fn rogue_dhcp_controller_gate_on_real_interfaces() {
     if std::env::var_os(netns::CHILD_ENV).is_none() {
         netns::run_child_or_skip("controller_gate_on_veth");
     }
+}
+
+#[test]
+fn rogue_dhcp_probe_of_a_down_nic_on_real_interfaces() {
+    if std::env::var_os(netns::CHILD_ENV).is_none() {
+        netns::run_child_or_skip("down_nic_on_veth");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn down_nic_on_veth() {
+    use vop_contracts::privileged::{ApprovalKey, PrivOp, PrivOutcome, PrivOutput, PrivRequest};
+    use vopnsense_privileged::{Helper, HelperConfig, HelperPaths};
+    if !netns::is_child("down_nic_on_veth") {
+        return;
+    }
+    let lab = VethLab::setup(&[]).expect("lab");
+    let _server = servers(&lab, None);
+    netns::sh("ip", &["link", "set", PROBE_NIC, "down"]).expect("down");
+    let is_up = || {
+        let flags =
+            std::fs::read_to_string(format!("/sys/class/net/{PROBE_NIC}/flags")).expect("flags");
+        let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16).expect("hex");
+        flags & 1 == 1
+    };
+    assert!(!is_up());
+    let window = Duration::from_millis(1_500);
+    let raw = RawDhcpProber.probe(PROBE_NIC, &[spec(None)], window).await;
+    assert!(!raw[0].completed, "a down NIC cannot be probed: {raw:?}");
+
+    // The helper's state directory needs ancestors owned by root, hence the
+    // private root; it keeps the host's programs through a mount below
+    // `/dev`, which it takes over.
+    let programs = "/dev/shm/usr";
+    netns::sh("mount", &["-t", "tmpfs", "vop-itest-usr", "/dev/shm"]).expect("tmpfs");
+    std::fs::create_dir(programs).expect("mkdir");
+    netns::sh("mount", &["--rbind", "/usr", programs]).expect("bind /usr");
+    netns::private_root().expect("private root");
+    for (link, target) in [
+        ("/usr", programs),
+        ("/lib", "/usr/lib"),
+        ("/lib64", "/usr/lib64"),
+    ] {
+        std::os::unix::fs::symlink(target, link).expect("symlink");
+    }
+
+    // The helper with the real `ip`; a veth has no `device`, which is how
+    // the helper tells a physical NIC, so its sysfs root gets one.
+    let dir = tempfile::tempdir().expect("tmp");
+    std::fs::set_permissions(
+        dir.path(),
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("chmod");
+    let device = dir.path().join(format!("sys/class/net/{PROBE_NIC}/device"));
+    std::fs::create_dir_all(&device).expect("sysfs");
+    let uid = nix::unistd::geteuid().as_raw();
+    let mut cfg = HelperConfig::new(
+        uid,
+        ApprovalKey::new(vec![7; 32]).expect("key"),
+        HelperPaths::under(dir.path()),
+    );
+    cfg.link_verify_interval = Duration::from_millis(50);
+    let helper = Helper::new(
+        cfg,
+        Arc::new(vopnsense_privileged::sys::process::TokioExecutor),
+        Arc::new(vopnsense_privileged::neighbor::RecordingAnnouncer::new()),
+        Arc::new(vopnsense_privileged::ops::StaticAccounts(
+            std::collections::HashMap::new(),
+        )),
+        Arc::new(vop_domain::units::UtcTimestamp::now),
+    )
+    .expect("helper")
+    .with_dhcp_prober(Arc::new(RawDhcpProber));
+    let op = PrivOp::DhcpProbe {
+        nic: PROBE_NIC.into(),
+        probes: vec![spec(None)],
+        listen_ms: 1_500,
+    };
+    let r = helper.handle(uid, PrivRequest::new(op, None)).await;
+    let PrivOutcome::Ok {
+        output: PrivOutput::DhcpProbe { results },
+    } = &r.outcome
+    else {
+        panic!("{r:?}");
+    };
+    assert!(results[0].completed, "{results:?}");
+    let seg = lab.segment(None).expect("segment");
+    assert!(
+        results[0]
+            .offers
+            .iter()
+            .any(|o| o.server == IpAddr::V4(seg.v4)),
+        "{results:?}"
+    );
+    assert!(!is_up(), "the NIC is down again");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

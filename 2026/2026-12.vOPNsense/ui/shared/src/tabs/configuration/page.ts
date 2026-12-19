@@ -14,7 +14,7 @@ import { val } from '../../components/value';
 import { h, type Child } from '../../dom';
 import { fmtTs, humanize } from '../../format';
 import type { Plan, ValidationIssue } from '../../generated/index';
-import { panel, reactive, reactiveForm, toolbar, type ViewContext } from '../../view';
+import { panel, reactive, reactiveForm, steady, toolbar, type ViewContext } from '../../view';
 import { APPLY_PHRASE } from './session';
 
 /** Plan steps with impact (CFG-001: impact before apply). */
@@ -161,7 +161,7 @@ export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], comp
  * remains visible even if the operator navigates to another section. */
 export function editStatus(ctx: ViewContext): HTMLElement {
   const cs = ctx.config;
-  const status = reactive(ctx.scope, (scope) => {
+  const status = steady(ctx.scope, (scope) => {
     const submitted = cs.submitted.get();
     if (submitted) {
       const note = h('p', { role: 'status' }, 'Applying settings…');
@@ -195,6 +195,18 @@ export function editStatus(ctx: ViewContext): HTMLElement {
     if (cs.editConflict.get()) return null;
     return cs.draft.get() ? h('p', { class: 'draft-note', role: 'status' }, 'Draft saved. Your changes take effect only after approval.') : null;
   });
+  const unsaved = steady(ctx.scope, () => {
+    const refused = cs.refused.get();
+    const incomplete = cs.incompleteLabels();
+    const undo = (): void => cs.dropIncomplete('');
+    return [
+      refused === null ? null : h('p', { class: 'field-error refused-edit', role: 'alert' }, `The controller did not accept the last edit, so it is not in the draft. Correct the value and enter it again. ${refused}`),
+      incomplete.length ? h('div', { class: 'warnings incomplete-edit', role: 'status' },
+        h('p', null, `Not in the draft yet, because required fields are empty or were not accepted: ${incomplete.join(', ')}. Complete or undo these settings before you validate, plan or activate.`),
+        h('button', { type: 'button', onclick: undo }, 'Undo incomplete settings'),
+      ) : null,
+    ];
+  });
   const overlap = reactive(ctx.scope, () => {
     const fields = cs.editConflict.get();
     if (!fields) return null;
@@ -223,7 +235,7 @@ export function editStatus(ctx: ViewContext): HTMLElement {
       ),
     );
   });
-  return h('div', { class: 'edit-status' }, status, overlap, conflictBox);
+  return h('div', { class: 'edit-status' }, status, unsaved, overlap, conflictBox);
 }
 
 /** Prevent new input while an approved operation is running, without

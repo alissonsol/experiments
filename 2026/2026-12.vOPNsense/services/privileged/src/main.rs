@@ -87,7 +87,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     );
     match helper.apply_boot_guard().await {
         Ok(true) => tracing::info!("boot guard applied"),
-        Ok(false) => {}
+        Ok(false) => tracing::info!(status = ?helper.boot_guard_status(), "boot guard not loaded"),
         Err(e) => tracing::error!(
             error = %e,
             "boot guard could not be applied; journaled as op boot_guard (the controller must not start the guest)"

@@ -136,6 +136,18 @@ describe('requests', () => {
     expect(e3.body).toBeNull();
   });
 
+  it('a refused approval (403 with another code) is an error of that action only', async () => {
+    const onUnauthorized = vi.fn();
+    const body = { code: 'approval_invalid', message: 'the plan changed since it was approved' };
+    const invoke = vi.fn().mockResolvedValueOnce({ status: 403, body }).mockResolvedValueOnce({ status: 403, body: 'denied' });
+    const t = new TauriTransport({ invoke, onUnauthorized });
+    await expect(t.request('POST', '/config/drafts/10/apply')).rejects.toMatchObject({ status: 403, code: 'approval_invalid', message: body.message });
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    // Without the controller's error body the account itself was refused.
+    await expect(t.request('GET', '/state')).rejects.toMatchObject({ status: 403 });
+    expect(onUnauthorized).toHaveBeenCalledWith(403);
+  });
+
   it('maps rejected invokes (bridge failures) and reports 401', async () => {
     const onUnauthorized = vi.fn();
     const invoke = vi.fn().mockRejectedValueOnce({ status: 0, body: null, message: 'controller unreachable' }).mockRejectedValueOnce({ status: 401, body: null, message: 'HTTP 401' });

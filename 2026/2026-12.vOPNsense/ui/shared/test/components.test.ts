@@ -224,6 +224,10 @@ describe('forms', () => {
     expect(Form.parseFieldInput(f('optional-number'), '')).toEqual({ ok: true, value: null });
     expect(Form.parseFieldInput(f('bytes'), '1.5')).toMatchObject({ ok: false });
     expect(Form.parseFieldInput(f('optional-bytes'), '7')).toEqual({ ok: true, value: 7 });
+    for (const kind of ['number', 'optional-number', 'bytes', 'optional-bytes'] as const) {
+      for (const bad of ['1.5', '-1', 'x', '1e400', '9007199254740993']) expect(Form.parseFieldInput(f(kind), bad), `${kind} ${bad}`).toMatchObject({ ok: false });
+      expect(Form.parseFieldInput(f(kind), '0')).toEqual({ ok: true, value: 0 });
+    }
     expect(Form.parseFieldInput(f('list'), 'a, b\nc')).toEqual({ ok: true, value: ['a', 'b', 'c'] });
     expect(Form.parseFieldInput(f('json'), '{"a":1}')).toEqual({ ok: true, value: { a: 1 } });
     expect(Form.parseFieldInput(f('json'), '')).toEqual({ ok: true, value: null });

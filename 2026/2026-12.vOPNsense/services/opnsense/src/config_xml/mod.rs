@@ -559,9 +559,21 @@ pub fn render_sections(ctx: &RenderContext<'_>) -> Result<RenderedSections, Rend
     Ok(out)
 }
 
+/// Creates, changes and destroys the guest's VLAN devices from `<vlans>`
+/// (`[vlan.configure]` of OPNsense 26.7's `actions_interface.conf`, no
+/// parameters).
+pub fn vlan_configure() -> ConfigctlAction {
+    ConfigctlAction::new("interface", "vlan", &["configure"])
+}
+
 /// Reload actions after an apply, in order.
+///
+/// `interface reconfigure` configures an assigned device but does not
+/// create it, so the VLAN devices come first. The action is always listed
+/// (removing the last VLAN destroys its device); the controller runs it
+/// only when the `vlans` section changed.
 pub fn reloads(ctx: &RenderContext<'_>) -> Vec<ConfigctlAction> {
-    let mut r = Vec::new();
+    let mut r = vec![vlan_configure()];
     let mut keys = vec![
         ctx.map.wan.key.clone(),
         ctx.map.lan.key.clone(),
@@ -632,6 +644,24 @@ mod tests {
         let back: InterfaceMap =
             serde_json::from_str(&serde_json::to_string(&m2).expect("s")).expect("d");
         assert_eq!(back, m2);
+    }
+
+    #[test]
+    fn vlan_devices_are_created_before_the_first_interface_reconfigure() {
+        let f = Fixture::new();
+        let r = render_sections(&f.ctx()).expect("render");
+        let lines: Vec<String> = r
+            .reloads
+            .iter()
+            .map(ConfigctlAction::command_line)
+            .collect();
+        assert_eq!(lines[0], "configctl interface vlan configure");
+        assert!(lines[1].starts_with("configctl interface reconfigure"));
+        // Also without VLANs: the last one removed is destroyed.
+        let mut f = Fixture::new();
+        f.cfg.vlans.clear();
+        f.map = InterfaceMap::assign(&f.cfg, None).expect("map");
+        assert_eq!(reloads(&f.ctx())[0], vlan_configure());
     }
 
     #[test]

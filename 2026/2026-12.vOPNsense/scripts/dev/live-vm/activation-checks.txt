@@ -15,6 +15,11 @@ firmware-mirror :: - :: grep -o '<mirror>[^<]*</mirror>' /conf/config.xml || ech
 pkg-trusted-fingerprints :: fingerprint :: cat /usr/local/etc/pkg/fingerprints/OPNsense/trusted/*
 pkg-revoked-fingerprints :: - :: ls /usr/local/etc/pkg/fingerprints/OPNsense/revoked
 disk-space :: - :: df -h / /var/squid/cache | tr -s ' '
+# dedicated cache disk (VOP_QA_CACHE_DISK, rc.d/vop_guestd): mounted on the store and owned by
+# squid; the configured store and its directories are on the same filesystem. Without a cache
+# disk the store is on the system disk.
+cache-disk-info :: - :: mount -p | grep -E 'vtbd1|/var/squid/cache'; ls -lan /var/squid/cache | head -n 8
+cache-disk :: VOP_OK :: m=$(mount -p | awk '$2=="/var/squid/cache" {print $1}'); if [ -c /dev/vtbd1 ]; then [ "$m" = /dev/vtbd1 ] && [ "$(stat -f %Su /var/squid/cache)" = squid ] && echo VOP_OK; else echo 'VOP_OK no cache disk'; fi
 models :: - :: ls /usr/local/opnsense/mvc/app/models/OPNsense | tr '\n' ' '
 configd-actions :: - :: ls /usr/local/opnsense/service/conf/actions.d | tr '\n' ' '
 
@@ -23,6 +28,7 @@ model-sections :: VOP_OK :: for x in proxy cicap clamav IDS; do grep -Eq "<$x[ >
 squid-include :: vop_resp_chain :: cat /usr/local/etc/squid/pre-auth/50-vopnsense.conf
 squid-files :: - :: ls -l /usr/local/etc/squid /usr/local/etc/squid/pre-auth /usr/local/etc/squid/post-auth
 squid-parse :: VOP_OK :: squid -k parse -f /usr/local/etc/squid/squid.conf >/tmp/vop-parse.log 2>&1 && echo VOP_OK; tail -n 40 /tmp/vop-parse.log
+cache-store :: VOP_OK :: d=$(sed -n 's/.*Processing: cache_dir [a-z]* \([^ ]*\).*/\1/p' /tmp/vop-parse.log); echo "store $d"; [ -d "$d/00" ] && [ "$(stat -f %d "$d")" = "$(stat -f %d /var/squid/cache)" ] && echo VOP_OK
 # "Processing:" lines echo directives (sslproxy_cert_error, error_directory);
 # "HTTP requires the use of Via" comes from OPNsense's own `via off`, the
 # empty bump_nobumpsites ACL from os-squid's empty "SSL no bump sites" list, and

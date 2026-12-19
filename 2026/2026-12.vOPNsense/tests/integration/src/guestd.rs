@@ -667,6 +667,16 @@ impl Provisioner for MtlsProvisioner {
         self.enter("prepare_disks")
     }
 
+    async fn ensure_disks(
+        &self,
+        _root: &Path,
+        _res: &VmResources,
+        _running: bool,
+        _report: Reporter,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn bootstrap(
         &self,
         _req: &BootstrapRequest,

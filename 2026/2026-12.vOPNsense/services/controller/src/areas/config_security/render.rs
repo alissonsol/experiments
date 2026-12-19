@@ -161,7 +161,8 @@ pub const IDS_FILE_TARGETS: [GuestFileTarget; 5] = [
 /// the include's loopback manager listener
 /// ([`vop_proxy::squid_conf::MANAGER_PORT`]). `[replay] home_net` lets
 /// icapd check that its synthetic placeholder ranges stay outside the
-/// payload Suricata's `HOME_NET`.
+/// payload Suricata's `HOME_NET`. `[hold] window` is the configured
+/// tail-hold window (`proxy.hold_window`).
 pub fn icapd_toml(
     mode: IdsMode,
     limits: &AvLimits,
@@ -206,7 +207,10 @@ pub fn icapd_toml(
          explicit_port = {explicit}\n\
          \n\
          [replay]\n\
-         home_net = [{home}]\n",
+         home_net = [{home}]\n\
+         \n\
+         [hold]\n\
+         window = {hold}\n",
         effective = limits.effective().get(),
         sml = limits.stream_max_length.get(),
         mss = limits.max_scan_size.get(),
@@ -218,6 +222,7 @@ pub fn icapd_toml(
         manager = vop_proxy::squid_conf::MANAGER_PORT,
         explicit = proxy.explicit_port,
         home = home.join(", "),
+        hold = proxy.hold_window.get(),
     )
 }
 
@@ -267,12 +272,21 @@ pub fn reload_needed(a: &ConfigctlAction, map: &InterfaceMap, changed: &BTreeSet
     let any_iface =
         changed.iter().any(|x| x.starts_with("interfaces/")) || has("vlans") || has("ppps");
     let routing = has("gateways") || has("staticroutes");
+    // OPNsense writes the addresses of the proxy's interfaces into
+    // `squid.conf` (`http_port <address>:<port>`), so a protected interface
+    // that changed needs a new template and a restart even when the proxy
+    // model did not change.
+    let proxy = has(PROXY_XPATH)
+        || std::iter::once(&map.lan.key)
+            .chain(map.vlans.iter().map(|v| &v.iface.key))
+            .any(|k| has(&format!("interfaces/{k}")));
     match (a.service.as_str(), a.action.as_str()) {
         ("interface", "reconfigure") => a.args.first().is_some_and(|k| {
             has(&format!("interfaces/{k}"))
                 || (has("ppps") && *k == map.wan.key)
                 || (has("vlans") && map.vlans.iter().any(|v| v.iface.key == *k))
         }),
+        ("interface", "vlan") => has("vlans"),
         ("interface", "routes") => any_iface || routing,
         ("filter", _) => {
             any_iface
@@ -290,14 +304,14 @@ pub fn reload_needed(a: &ConfigctlAction, map: &InterfaceMap, changed: &BTreeSet
         ("webgui", _) => changed.iter().any(|x| x.starts_with("system/")),
         // Model templates render with their service (see `model_apply`).
         ("template", "reload") => match a.args.first().map(String::as_str) {
-            Some(PROXY_TEMPLATE) => has(PROXY_XPATH),
+            Some(PROXY_TEMPLATE) => proxy,
             Some(IDS_TEMPLATE) => has(IDS_XPATH),
             Some(CLAMAV_TEMPLATE) => has(CLAMAV_XPATH),
             Some(CICAP_TEMPLATE) => has(CICAP_XPATH) || has(CLAMAV_XPATH),
             _ => !changed.is_empty(),
         },
         ("ids", _) => has(IDS_XPATH),
-        ("proxy", _) => has(PROXY_XPATH),
+        ("proxy", _) => proxy,
         ("clamav", _) => has(CLAMAV_XPATH),
         // c-icap's virus_scan service talks to clamd: a clamd restart
         // drops its connections, so c-icap follows.
@@ -564,6 +578,9 @@ fn push_reload(reloads: &mut Vec<ConfigctlAction>, a: ConfigctlAction) {
 /// stable (the map of the same or the previous revision); `tombstone_base`
 /// is the map currently applied in the guest (VLAN interfaces it has and
 /// the new map lacks are deleted).
+///
+/// Networks that track a static routed WAN prefix are rendered as the
+/// static networks they are ([`vop_network::lan::resolve_static_tracks`]).
 pub fn render(
     revision: RevisionId,
     cfg: &DesiredConfig,
@@ -571,6 +588,8 @@ pub fn render(
     map_base: Option<&InterfaceMap>,
     tombstone_base: Option<&InterfaceMap>,
 ) -> Result<Rendered, RenderFailure> {
+    let resolved = vop_network::lan::resolve_static_tracks(cfg);
+    let cfg = resolved.as_ref();
     let mut notes = Vec::new();
     let map = InterfaceMap::assign(cfg, map_base).map_err(|e| fail("interfaces", e))?;
 

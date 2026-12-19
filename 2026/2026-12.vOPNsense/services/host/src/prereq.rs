@@ -297,12 +297,15 @@ pub fn evaluate(i: &PrereqInputs<'_>) -> PrerequisiteReport {
                 conditions.push(Condition {
                     id: "service.networkd".into(),
                     blocking: false,
-                    message: "systemd-networkd is not active; activation enables it for the vOPNsense bridges only".into(),
-                    remedy: "approve enabling systemd-networkd".into(),
-                    remedy_ops: vec![PrivOp::ServiceControl {
-                        unit: "systemd-networkd.service".into(),
-                        action: ServiceAction::Enable,
-                    }],
+                    message: "systemd-networkd is not active; activation enables and starts it for the vOPNsense bridges, and deactivation turns it off again".into(),
+                    remedy: "nothing to do: activation does it (Install missing prerequisites enables and starts it now)".into(),
+                    remedy_ops: [ServiceAction::Enable, ServiceAction::Restart]
+                        .into_iter()
+                        .map(|action| PrivOp::ServiceControl {
+                            unit: "systemd-networkd.service".into(),
+                            action,
+                        })
+                        .collect(),
                 });
             }
         }
@@ -605,10 +608,19 @@ mod tests {
             panic!()
         };
         assert!(!names.contains(&"libwebkit2gtk-4.1-0".into()));
-        // networkd inactive is a non-blocking condition with an enable op
+        // networkd inactive is a non-blocking condition with an enable and
+        // a start op: enabling alone starts nothing before the next boot
         assert_eq!(r.conditions.len(), 1);
         assert!(!r.conditions[0].blocking);
-        assert_eq!(r.service_plan().len(), 1);
+        assert_eq!(
+            r.service_plan(),
+            [ServiceAction::Enable, ServiceAction::Restart].map(|action| {
+                PrivOp::ServiceControl {
+                    unit: "systemd-networkd.service".into(),
+                    action,
+                }
+            })
+        );
         let reasons = r.blocking_reasons();
         assert_eq!(
             reasons.len(),
@@ -634,7 +646,9 @@ mod tests {
         assert_eq!(a.req, "PRE-002");
         assert_eq!(
             a.remedy.as_deref(),
-            Some("approve enabling systemd-networkd")
+            Some(
+                "nothing to do: activation does it (Install missing prerequisites enables and starts it now)"
+            )
         );
         assert!(!a.ack_required);
         assert_eq!(api.notes, r.notes);

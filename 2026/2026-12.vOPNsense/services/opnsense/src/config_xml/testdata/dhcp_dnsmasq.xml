@@ -61,12 +61,33 @@
     <lease_time>86400</lease_time>
     <description>vop:Guest v6</description>
   </dhcp_ranges>
+  <dhcp_options uuid="1480a652-cafa-463f-8616-857599a547ec">
+    <type>set</type>
+    <option>6</option>
+    <interface>lan</interface>
+    <value>192.168.1.1</value>
+    <description>vop:LAN dns</description>
+  </dhcp_options>
   <dhcp_options uuid="f25ebdac-ac1b-4d74-9e34-676efef07fce">
     <type>set</type>
     <option>6</option>
     <interface>opt2</interface>
     <value>192.168.20.1</value>
     <description>vop:IoT dns</description>
+  </dhcp_options>
+  <dhcp_options uuid="527d5fa4-2c7c-472e-9a92-e426569cee1d">
+    <type>set</type>
+    <option>6</option>
+    <interface>opt3</interface>
+    <value>192.168.30.1</value>
+    <description>vop:Guest dns</description>
+  </dhcp_options>
+  <dhcp_options uuid="40864f20-fb9e-42d5-af8a-2c9758bf390e">
+    <type>set</type>
+    <option6>23</option6>
+    <interface>opt3</interface>
+    <value>[2001:db8:30::1]</value>
+    <description>vop:Guest dns</description>
   </dhcp_options>
   <hosts uuid="52001ebc-7af9-414e-b9b2-e96011c4a8bc">
     <host>nas</host>

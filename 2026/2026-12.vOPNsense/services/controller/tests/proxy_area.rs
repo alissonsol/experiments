@@ -1211,6 +1211,9 @@ async fn capacity_and_admission() {
     let r = fx.call("GET", "/cache/capacity", None).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.body["admission_allowed"], true);
+    // No cache disk: the store is on the 40 GiB system disk, whatever the
+    // host has free.
+    assert_eq!(r.body["squid_cache_dir"], 10_u64 << 30);
     proxy_ca_cache::tick(&fx.ctx().clone(), 0).await;
     assert_eq!(fx.requests("POST", "/v1/cache/admission").await.len(), 1);
     proxy_ca_cache::cache::check_capacity(fx.ctx())
@@ -2243,6 +2246,49 @@ async fn av_verification_is_ignored_after_the_limits_change() {
         )
         .await;
     assert_eq!(r.body["code"], "invalid_state", "{}", r.body);
+}
+
+/// Before the first activation no disks are applied: the render gets what
+/// the host grants and limits it to the configured disks itself. The
+/// defaults (no cache disk) would hide a configured cache disk. Afterwards
+/// the applied disks limit it, since a running guest gets new ones only at
+/// its next restart.
+#[tokio::test]
+async fn the_first_activation_is_not_limited_by_default_disks() {
+    let fx = fx_bare().await;
+    mount_defaults(&fx.guest).await;
+    let root = vop_storage::RuntimeRoot::initialize_new_with(
+        fx._dir.path().join("root"),
+        Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(
+            fx._dir.path(),
+            u64::MAX / 4,
+        )),
+        vop_storage::runtime_root::RootPolicy::new(None, None, 0),
+    )
+    .expect("runtime root");
+    let path = root.path().display().to_string();
+    fx.ctx().set_runtime_root(root);
+    let area = &fx.ctx().areas.proxy_ca_cache;
+    area.set_fs_stats(Arc::new(vop_host::storage::FakeFsStats::new().with(
+        &path,
+        1 << 40,
+        1 << 39,
+    )));
+    let granted = || {
+        fx.ctx()
+            .areas
+            .config_security
+            .external_facts()
+            .cache_dir_mb
+            .expect("granted")
+    };
+    let r = proxy_ca_cache::cache::capacity_now(fx.ctx()).expect("capacity");
+    assert_eq!(r.squid_cache_dir, Bytes::from_gib(10));
+    assert!(granted() > 100 * 1024, "{} MB", granted());
+
+    apply_config(fx.ctx(), config()).await;
+    proxy_ca_cache::cache::capacity_now(fx.ctx()).expect("capacity");
+    assert_eq!(granted(), 10 * 1024);
 }
 
 #[tokio::test]

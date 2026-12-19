@@ -22,7 +22,8 @@
 //! sysctls.
 //!
 //! Before changing anything the helper records what it needs to undo the
-//! change (previous MACs and sysctls, the route guard) in
+//! change (previous MACs and sysctls, the bridge of each tap, the route
+//! guard) in
 //! `privileged-fallback.json`; deactivation reverses every step from that
 //! record and is idempotent. It loads the route guard (the profile's
 //! `failclosed.nft`, else the persisted
@@ -31,7 +32,9 @@
 //! cannot be loaded it fails before the fallback table, the forwarding
 //! sysctls and the record go, and a retry runs it again. An activation
 //! whose route guard removal fails is undone the same way (the guard is
-//! still loaded) and fails.
+//! still loaded) and fails. The VM taps go back to their bridges last: a VM
+//! that was not restarted still uses them, and raising its links alone does
+//! not attach them.
 //! An interrupted activation is resumed (every step is idempotent: the
 //! transient units are stopped and reset before they are started again);
 //! an interrupted activation of an *older* profile is undone first so a
@@ -61,7 +64,7 @@ use crate::fallback_profile::{
 use crate::fsutil::{EntryKind, list_dir, read_no_follow, read_text_no_follow};
 use crate::journal::Redactor;
 use crate::leases::parse_dnsmasq_leases;
-use crate::render::shadowed;
+use crate::render::{BRIDGES, shadowed};
 use crate::safedir::{DirHandle, ensure_private_dir};
 use std::path::{Path, PathBuf};
 use vop_contracts::guest::Leases;
@@ -255,24 +258,21 @@ pub(super) async fn activate(
         .iter()
         .map(|n| (n.iface.clone(), n.name.clone()))
         .collect();
+    let mut attached = Vec::new();
+    for tap in &p.vm_taps {
+        if let Tap::Attached(bridge) = tap_state(ctx, tap).await? {
+            // A resumed attempt keeps the bridge recorded before the detach.
+            if BRIDGES.contains(&bridge.as_str()) && !st.prev_taps.iter().any(|(t, _)| t == tap) {
+                st.prev_taps.push((tap.clone(), bridge));
+            }
+            attached.push(tap);
+        }
+    }
     save_state(ctx, &st)?;
 
     // 2. detach VM taps (absent taps are fine)
-    for tap in &p.vm_taps {
-        let out = ctx
-            .network_read(commands::ip_link_show(tap), |o| {
-                if o.success() {
-                    return super::system::device_link(&o.stdout_text(), tap).is_some();
-                }
-                let reason = o.stderr_text();
-                reason.contains("does not exist")
-                    || reason.contains("Cannot find device")
-                    || reason.contains("No such device")
-            })
-            .await?;
-        if out.success() && link_master(&out.stdout_text(), tap).is_some() {
-            ctx.run(commands::ip_link_nomaster(tap), &[]).await?;
-        }
+    for tap in attached {
+        ctx.run(commands::ip_link_nomaster(tap), &[]).await?;
     }
     // 3. firewall first, so nothing forwards unfiltered; then the bridge
     //    table's fail-open variant (the normal one drops host traffic on
@@ -468,6 +468,68 @@ fn remove_networkd_file(ctx: &OpContext, rel: &str) -> Result<(), OpError> {
     Ok(())
 }
 
+/// A VM tap as `ip link` shows it.
+#[derive(Debug, PartialEq, Eq)]
+enum Tap {
+    /// The VM does not run (or no longer has this tap).
+    Absent,
+    /// No bridge.
+    Detached,
+    /// A port of this bridge.
+    Attached(String),
+}
+
+async fn tap_state(ctx: &OpContext, tap: &str) -> Result<Tap, OpError> {
+    let out = ctx
+        .network_read(commands::ip_link_show(tap), |o| {
+            if o.success() {
+                return super::system::device_link(&o.stdout_text(), tap).is_some();
+            }
+            let reason = o.stderr_text();
+            reason.contains("does not exist")
+                || reason.contains("Cannot find device")
+                || reason.contains("No such device")
+        })
+        .await?;
+    if !out.success() {
+        return Ok(Tap::Absent);
+    }
+    Ok(link_master(&out.stdout_text(), tap).map_or(Tap::Detached, Tap::Attached))
+}
+
+/// Attaches the recorded taps to their bridges again. A VM that was
+/// restarted meanwhile has new taps, which libvirt attached itself. The VLAN
+/// list of a port is lost with its bridge, so networkd applies the tap files
+/// once more; only that part may fail with a warning.
+async fn reattach_taps(
+    ctx: &OpContext,
+    st: &ActiveFallback,
+    w: &mut Warnings,
+) -> Result<(), OpError> {
+    let mut present = Vec::new();
+    for (tap, bridge) in &st.prev_taps {
+        match tap_state(ctx, tap).await? {
+            Tap::Absent => continue,
+            Tap::Attached(b) if b == *bridge => {}
+            Tap::Detached | Tap::Attached(_) => {
+                if let Err(e) = ctx.run(commands::ip_link_master(tap, bridge), &[]).await {
+                    // the VM may have stopped in between
+                    if tap_state(ctx, tap).await? == Tap::Absent {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        present.push(tap.clone());
+    }
+    if !present.is_empty() {
+        ctx.run_tolerant(commands::networkctl_reconfigure(&present), &[], w)
+            .await;
+    }
+    Ok(())
+}
+
 /// Reverses every step recorded in `st` and removes the record. With
 /// `export`, the final dnsmasq leases are written to the profile directory
 /// and returned parsed.
@@ -560,6 +622,13 @@ async fn undo(
         ctx.run_tolerant(commands::sysctl_write(key, value), &[], w)
             .await;
     }
+    // last, with the host closed again. A failure keeps the record, so a
+    // retry attaches the taps: without them the VM forwards nothing.
+    reattach_taps(ctx, st, w).await.map_err(|e| {
+        OpError::Failed(format!(
+            "VM taps not attached to their bridges again: {e}; the fallback record was kept"
+        ))
+    })?;
     for f in RUN_FILES {
         ctx.remove_file(&run.join(f))?;
     }

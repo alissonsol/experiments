@@ -419,6 +419,7 @@ pub struct FakeProvisioner {
     calls: Mutex<Vec<String>>,
     fail: Mutex<Option<String>>,
     guest_url: Mutex<Option<String>>,
+    disks: Mutex<Vec<(VmResources, bool)>>,
 }
 
 impl FakeProvisioner {
@@ -428,7 +429,13 @@ impl FakeProvisioner {
             calls: Mutex::new(Vec::new()),
             fail: Mutex::new(None),
             guest_url: Mutex::new(guest.map(FakeGuest::url)),
+            disks: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Recorded `ensure_disks` requests (resources, VM running).
+    pub fn disks(&self) -> Vec<(VmResources, bool)> {
+        self.disks.lock().clone()
     }
 
     /// Makes the stage `name` (`prepare_image`, `prepare_disks`,
@@ -490,6 +497,20 @@ impl Provisioner for FakeProvisioner {
         _report: Reporter,
     ) -> Result<(), String> {
         self.enter("prepare_disks")
+    }
+
+    async fn ensure_disks(
+        &self,
+        _root: &Path,
+        resources: &VmResources,
+        running: bool,
+        _report: Reporter,
+    ) -> Result<(), String> {
+        self.disks.lock().push((resources.clone(), running));
+        if self.fail.lock().as_deref() == Some("ensure_disks") {
+            return Err("ensure_disks failed (injected)".into());
+        }
+        Ok(())
     }
 
     async fn bootstrap(

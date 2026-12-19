@@ -21,6 +21,8 @@
 #   vop_guestd_args    (str)   extra arguments after "serve" (default empty;
 #                              not _flags, which rc.subr would put before
 #                              the daemon(8) options)
+#   vop_guestd_cache_disk  (path)  default /dev/vtbd1 (used when present)
+#   vop_guestd_cache_mount (path)  default /var/squid/cache
 
 . /etc/rc.subr
 
@@ -32,6 +34,8 @@ load_rc_config "$name"
 : "${vop_guestd_enable:=NO}"
 : "${vop_guestd_config:=/usr/local/vopnsense/etc/guestd.toml}"
 : "${vop_guestd_args:=}"
+: "${vop_guestd_cache_disk:=/dev/vtbd1}"
+: "${vop_guestd_cache_mount:=/var/squid/cache}"
 
 vop_guestd_bin="/usr/local/vopnsense/bin/vop-guestd"
 pidfile="/var/run/${name}.pid"
@@ -120,6 +124,55 @@ vop_install_dirs()
 	done
 }
 
+# vop_blank_disk <device>: the first 16 MiB are readable and all zero. A
+# read error counts as data: the caller formats blank disks.
+vop_blank_disk()
+{
+	dd if="$1" of=/dev/null bs=1048576 count=16 2>/dev/null || return 1
+	[ "$(dd if="$1" bs=1048576 count=16 2>/dev/null | tr -d '\000' | head -c 1 | wc -c | tr -d ' ')" = "0" ]
+}
+
+# The dedicated cache disk (second virtio disk, attached when the operator
+# approved a cache disk) is mounted on Squid's store directory; without it
+# the store would fill the system disk. It holds nothing but cached
+# objects. A disk with foreign content is never touched, and no failure
+# here keeps vop-guestd from starting.
+vop_cache_disk()
+{
+	[ -c "${vop_guestd_cache_disk}" ] || return 0
+	if mount -p | awk -v m="${vop_guestd_cache_mount}" '$2 == m { f = 1 } END { exit !f }'; then
+		return 0
+	fi
+	_fs=$(fstyp "${vop_guestd_cache_disk}" 2>/dev/null)
+	if [ "${_fs}" = "ufs" ]; then
+		if fsck_ffs -p "${vop_guestd_cache_disk}" >/dev/null 2>&1; then
+			# Fails when the disk was not enlarged.
+			growfs -y "${vop_guestd_cache_disk}" >/dev/null 2>&1
+		else
+			warn "cache filesystem damaged: creating an empty one"
+			_fs=""
+		fi
+	elif [ -n "${_fs}" ] || ! vop_blank_disk "${vop_guestd_cache_disk}"; then
+		warn "${vop_guestd_cache_disk} holds unknown data: not used for the cache"
+		return 1
+	fi
+	if [ -z "${_fs}" ] && ! newfs -U -L vopcache "${vop_guestd_cache_disk}" >/dev/null; then
+		warn "cannot create the cache filesystem on ${vop_guestd_cache_disk}"
+		return 1
+	fi
+	install -d -m 0750 "${vop_guestd_cache_mount}"
+	if ! mount -t ufs -o noatime "${vop_guestd_cache_disk}" "${vop_guestd_cache_mount}"; then
+		warn "cannot mount the cache disk ${vop_guestd_cache_disk}"
+		return 1
+	fi
+	# os-squid creates the account; its own setup covers the first start.
+	if id squid >/dev/null 2>&1; then
+		chown squid:squid "${vop_guestd_cache_mount}"
+		chmod 0750 "${vop_guestd_cache_mount}"
+	fi
+	return 0
+}
+
 vop_guestd_precmd()
 {
 	if [ ! -x "${vop_guestd_bin}" ]; then
@@ -127,6 +180,7 @@ vop_guestd_precmd()
 	fi
 	vop_ensure_icapd_group
 	vop_install_dirs
+	vop_cache_disk || true
 }
 
 run_rc_command "$1"

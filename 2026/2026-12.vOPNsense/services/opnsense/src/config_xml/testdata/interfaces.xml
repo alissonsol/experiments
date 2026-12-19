@@ -92,7 +92,7 @@
   <route uuid="d7bd400c-7321-42bc-925c-9da4c3a067a5">
     <network>10.50.0.0/16</network>
     <gateway>VOP_LAN_GW1</gateway>
-    <descr>vop:route:LAN:lab</descr>
+    <descr>vop:route:LAN:1:lab</descr>
     <disabled>0</disabled>
   </route>
 </staticroutes>

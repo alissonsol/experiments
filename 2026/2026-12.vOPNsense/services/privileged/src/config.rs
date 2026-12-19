@@ -171,6 +171,11 @@ impl HelperPaths {
         self.state_dir.join("privileged-scratch")
     }
 
+    /// Marker on tmpfs: the boot guard was released since this boot.
+    pub fn guard_released_file(&self) -> PathBuf {
+        self.run_dir.join("boot-guard-released")
+    }
+
     /// Fallback runtime directory on tmpfs.
     pub fn fallback_run_dir(&self) -> PathBuf {
         self.run_dir.join("fallback")

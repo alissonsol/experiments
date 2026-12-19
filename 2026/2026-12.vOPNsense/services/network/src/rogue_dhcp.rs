@@ -267,8 +267,14 @@ impl DhcpGateDecision {
                 self.unverified.join(", ")
             ));
         }
+        // An incomplete probe alone says nothing about another server.
+        let advice = if self.blocked.is_empty() {
+            "Check the LAN network interface and its cable"
+        } else {
+            "Disable or disconnect the other DHCP server"
+        };
         Some(format!(
-            "DHCP is not enabled: {}. Disable or disconnect the other DHCP server (or turn DHCP off for that network) and run the operation again; it probes again",
+            "DHCP is not enabled: {}. {advice} (or turn DHCP off for that network) and run the operation again; it probes again",
             parts.join("; ")
         ))
     }
@@ -469,6 +475,9 @@ mod tests {
         assert_eq!(d.unverified, vec![targets[0].network.clone()]);
         let msg = d.refusal().expect("refused");
         assert!(msg.contains("did not complete on"), "{msg}");
+        // nobody answered: no advice about a server that may not exist
+        assert!(msg.contains("Check the LAN network interface"), "{msg}");
+        assert!(!msg.contains("other DHCP server"), "{msg}");
         // a foreign server on the first target
         outcomes.push(DhcpProbeOutcome {
             vlan: specs[0].vlan,
@@ -483,6 +492,7 @@ mod tests {
         let msg = d.refusal().expect("refused");
         assert!(msg.contains("another DHCP server answers on"), "{msg}");
         assert!(msg.contains("192.168.1.254"), "{msg}");
+        assert!(msg.contains("disconnect the other DHCP server"), "{msg}");
         assert!(!msg.contains("did not complete"), "{msg}");
         // everything allowed: no refusal
         let ok: Vec<DhcpProbeOutcome> = specs

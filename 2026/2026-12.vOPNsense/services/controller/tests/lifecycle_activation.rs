@@ -736,6 +736,35 @@ async fn activation_rollback_on_bootstrap_failure() {
     h.ctx().areas.lifecycle.stop();
 }
 
+/// A management network left by an earlier activation with other addresses
+/// is replaced; it made every later activation fail at "define VM".
+#[tokio::test]
+async fn activation_replaces_a_stale_management_network() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let mut old = valid_config();
+    old.mgmt.v4 = "10.99.98.0/30".parse().expect("net");
+    old.mgmt.host4 = "10.99.98.1".parse().expect("host");
+    old.mgmt.guest4 = "10.99.98.2".parse().expect("guest");
+    let spec = vop_virt::domain_xml::MgmtNetworkSpec::from_mgmt_cfg(&old.mgmt).expect("spec");
+    vop_virt::hypervisor::ensure_mgmt_network(h.app.hypervisor.as_ref(), &spec)
+        .await
+        .expect("old network");
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activate");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let want =
+        vop_virt::domain_xml::MgmtNetworkSpec::from_mgmt_cfg(&valid_config().mgmt).expect("spec");
+    vop_virt::hypervisor::ensure_mgmt_network(h.app.hypervisor.as_ref(), &want)
+        .await
+        .expect("the approved addresses are in place");
+    h.ctx().areas.lifecycle.stop();
+}
+
 #[tokio::test]
 async fn activation_stops_if_helper_does_not_confirm_the_backup() {
     use vop_contracts::privileged::PrivOutput;

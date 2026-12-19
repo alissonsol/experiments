@@ -31,6 +31,16 @@ fn topo() -> HostTopologySpec {
     }
 }
 
+fn networkd_is(query: &str) -> Vec<String> {
+    v(&[
+        SYSTEMCTL,
+        "--no-ask-password",
+        query,
+        "--",
+        "systemd-networkd.service",
+    ])
+}
+
 #[tokio::test]
 async fn create_runtime_root_new_existing_and_refused() {
     use std::os::unix::fs::MetadataExt;
@@ -493,6 +503,8 @@ async fn capture_apply_restore_cycle() {
     assert_eq!(
         h.argvs(),
         vec![
+            networkd_is("is-active"),
+            networkd_is("is-enabled"),
             // networkd can start changing addresses on reload itself.
             v(&[NMCLI, "general", "reload", "conf"]),
             v(&[NETWORKCTL, "reload"]),
@@ -510,6 +522,8 @@ async fn capture_apply_restore_cycle() {
     assert!(nd.join("00-vopnsense-port-enp1s0.network").exists());
     assert!(nd.join("90-vopnsense-fallback-x.network").exists());
     assert!(nd.join("90-vopnsense-br-lan.netdev").exists());
+    let tap = fs::read_to_string(nd.join("90-vopnsense-vm-lan.network")).expect("tap file");
+    assert!(tap.contains("Name=vop-lan") && tap.contains("VLAN=20"));
     let nm = fs::read_to_string(
         h.root()
             .join("etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf"),
@@ -523,6 +537,8 @@ async fn capture_apply_restore_cycle() {
     assert_eq!(
         h.argvs(),
         vec![
+            networkd_is("is-active"),
+            networkd_is("is-enabled"),
             v(&[IP, "-j", "link", "show", "dev", "enp1s0"]),
             v(&[IP, "-j", "link", "show", "dev", "enp2s0"])
         ]
@@ -574,6 +590,8 @@ async fn capture_apply_restore_cycle() {
         std::path::PathBuf::from("01-wifi.yaml")
     );
     assert!(!nd.join("90-vopnsense-br-lan.netdev").exists());
+    assert!(!nd.join("90-vopnsense-vm-wan.network").exists());
+    assert!(!nd.join("90-vopnsense-vm-lan.network").exists());
     assert!(!nd.join("00-vopnsense-port-enp1s0.network").exists());
     assert!(!nd.join("90-vopnsense-br-wan.network.d").exists());
     assert!(
@@ -660,7 +678,7 @@ async fn topology_turns_bridge_netfilter_off_and_restore_puts_it_back() {
         "host topology unchanged; bridge netfilter turned off (net.bridge.bridge-nf-call-iptables=0, net.bridge.bridge-nf-call-ip6tables=0)"
     );
     assert_eq!(
-        h.argvs()[..2],
+        h.argvs()[2..4],
         [
             v(&[SYSCTL, "-w", "net/bridge/bridge-nf-call-iptables=0"]),
             v(&[SYSCTL, "-w", "net/bridge/bridge-nf-call-ip6tables=0"]),
@@ -1702,6 +1720,97 @@ async fn nft_apply_check_then_apply_and_persist() {
     assert_eq!(h.argvs().len(), 1);
 }
 
+/// A helper that restarts under a running VM (upgrade, crash) must not cut
+/// its traffic, and every doubt about the marker loads the guard (FAIL-003).
+#[tokio::test]
+async fn released_boot_guard_stays_released_until_the_next_boot() {
+    let guard = "table bridge vopnsense_boot_guard {\n chain forward { type filter hook forward priority -100; policy drop; }\n}\n";
+    let route_guard = "table inet vopnsense_failclosed {\n chain forward { type filter hook forward priority -200; policy accept; iifname \"br-wan\" counter drop; }\n}\n";
+    let apply = |table: &str, ruleset: &str| PrivOp::NftApply {
+        table: table.into(),
+        ruleset: ruleset.into(),
+    };
+    let release = apply(
+        "vopnsense_boot_guard",
+        "delete table bridge vopnsense_boot_guard\n",
+    );
+    let h = Harness::new();
+    let marker = h.paths.guard_released_file();
+    ok_message(&h.unapproved(apply("vopnsense_boot_guard", guard)).await);
+    ok_message(
+        &h.unapproved(apply("vopnsense_failclosed", route_guard))
+            .await,
+    );
+    let loads = |h: &Harness, table: &str| {
+        h.argvs()
+            .iter()
+            .filter(|a| a[0] == NFT && a[1] == "-f" && a[2].contains(table))
+            .count()
+    };
+    // a release that nft refuses leaves no marker
+    h.exec
+        .once(&[NFT, "-c"], CommandOutput::fail(1, "no such table"));
+    err_code(&h.unapproved(release.clone()).await);
+    assert!(!marker.exists());
+
+    ok_message(&h.unapproved(release.clone()).await);
+    assert_eq!(fs::read_to_string(&marker).expect("marker"), "released\n");
+    assert_eq!(
+        fs::metadata(&marker).expect("meta").permissions().mode() & 0o777,
+        0o600
+    );
+    h.exec.clear_calls();
+    assert!(!h.helper.apply_boot_guard().await.expect("released"));
+    assert_eq!(h.helper.boot_guard_status(), BootGuardStatus::Released);
+    assert_eq!(loads(&h, "vopnsense_boot_guard"), 0);
+    assert_eq!(
+        loads(&h, "vopnsense_failclosed"),
+        1,
+        "the route guard is always loaded"
+    );
+    assert!(h.journal_text().contains("released since this boot"));
+
+    // doubtful markers
+    let elsewhere = h.root().join("elsewhere");
+    fs::write(&elsewhere, "released\n").expect("w");
+    for doubt in ["content", "empty", "symlink", "directory", "open run dir"] {
+        let _ = fs::remove_file(&marker);
+        match doubt {
+            "content" => fs::write(&marker, "released? \n").expect("w"),
+            "empty" => fs::write(&marker, "").expect("w"),
+            "symlink" => std::os::unix::fs::symlink(&elsewhere, &marker).expect("link"),
+            "directory" => fs::create_dir(&marker).expect("mkdir"),
+            _ => {
+                fs::remove_dir(&marker).expect("rmdir");
+                fs::write(&marker, "released\n").expect("w");
+                fs::set_permissions(&h.paths.run_dir, fs::Permissions::from_mode(0o777))
+                    .expect("chmod");
+            }
+        }
+        h.exec.clear_calls();
+        assert!(
+            h.helper.apply_boot_guard().await.expect("applied"),
+            "{doubt}"
+        );
+        assert_eq!(loads(&h, "vopnsense_boot_guard"), 1, "{doubt}");
+    }
+    fs::set_permissions(&h.paths.run_dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+
+    // loading the guard (activation, recovery) withdraws the release
+    ok_message(&h.unapproved(release.clone()).await);
+    assert!(marker.exists());
+    ok_message(&h.unapproved(apply("vopnsense_boot_guard", guard)).await);
+    assert!(!marker.exists());
+    assert!(h.helper.apply_boot_guard().await.expect("applied"));
+
+    // the marker cannot be written: released now, closed at the next start
+    fs::create_dir(&marker).expect("block");
+    fs::write(marker.join("x"), "").expect("w");
+    let r = h.unapproved(release).await;
+    assert!(ok_message(&r).contains("release not recorded"), "{r:?}");
+    assert!(h.helper.apply_boot_guard().await.expect("applied"));
+}
+
 #[tokio::test]
 async fn boot_guard_needs_no_approval_and_is_reapplied() {
     let h = Harness::new();
@@ -1715,6 +1824,8 @@ async fn boot_guard_needs_no_approval_and_is_reapplied() {
         .await;
     assert!(ok_message(&r).contains("vopnsense_boot_guard"));
     h.exec.clear_calls();
+    let marker = h.paths.guard_released_file();
+    assert!(!marker.exists());
     assert!(h.helper.apply_boot_guard().await.expect("applied"));
     assert_eq!(h.argvs().len(), 2);
     assert_eq!(h.argvs()[1][1], "-f");
@@ -1731,6 +1842,9 @@ async fn boot_guard_needs_no_approval_and_is_reapplied() {
     assert!(ok_message(&r).contains("persisted boot guard definition kept"));
     let persisted = h.root().join("etc/nftables.d/vopnsense_boot_guard.nft");
     assert_eq!(fs::read_to_string(&persisted).expect("kept"), guard);
+    assert!(marker.exists());
+    // gone after a reboot, like everything in /run
+    fs::remove_file(&marker).expect("reboot");
     assert!(h.helper.apply_boot_guard().await.expect("applied again"));
     // a persisted file that only deletes the table is a failure, journaled
     fs::write(&persisted, "delete table bridge vopnsense_boot_guard\n").expect("w");
@@ -2751,7 +2865,11 @@ async fn dhcp_probe_is_read_only_and_needs_no_approval() {
     };
     assert_eq!(results.len(), 2);
     assert!(results.iter().all(|o| !o.completed && o.error.is_some()));
-    assert!(h.argvs().is_empty(), "no external program");
+    assert_eq!(
+        h.argvs(),
+        vec![ip_link_show("enp2s0").argv()],
+        "only the state of the link is read"
+    );
     assert!(h.journal_text().contains("dhcp_probe"));
     // with a prober: offers per VLAN, in request order
     let offer = DhcpOffer {
@@ -2798,4 +2916,258 @@ async fn dhcp_probe_is_read_only_and_needs_no_approval() {
         ),
         "{r:?}"
     );
+}
+
+/// A NIC that no network manager configures is down before activation: it is
+/// set up for the probe and down again afterwards, on every path.
+#[tokio::test]
+async fn dhcp_probe_raises_a_down_nic_and_puts_it_back() {
+    use std::sync::Arc;
+    use vop_contracts::privileged::{DhcpFamily, DhcpProbeOutcome, DhcpProbeSpec};
+    use vopnsense_privileged::dhcp_probe::ScriptedProber;
+    let op = PrivOp::DhcpProbe {
+        nic: "enp2s0".into(),
+        probes: vec![DhcpProbeSpec {
+            vlan: None,
+            families: [DhcpFamily::V4].into(),
+        }],
+        listen_ms: 5_000,
+    };
+    let flags = |f: &str| {
+        CommandOutput::ok(format!(
+            r#"[{{"ifname":"enp2s0","flags":["BROADCAST"{f}]}}]"#
+        ))
+    };
+    let show = ["-j", "link", "show", "dev", "enp2s0"];
+    let show: Vec<&str> = std::iter::once(IP).chain(show).collect();
+    let set = |up: bool| ip_link_state("enp2s0", up).argv();
+    let changes = |h: &Harness| -> Vec<Vec<String>> {
+        h.argvs()
+            .into_iter()
+            .filter(|a| !a.contains(&"show".to_owned()))
+            .collect()
+    };
+    let outcomes = |r: &vop_contracts::privileged::PrivResponse| -> Vec<DhcpProbeOutcome> {
+        match &r.outcome {
+            PrivOutcome::Ok {
+                output: PrivOutput::DhcpProbe { results },
+            } => results.clone(),
+            o => panic!("{o:?}"),
+        }
+    };
+    for (name, physical, first, up_fails, carrier, probed, changed) in [
+        ("carrier after a while", true, "", false, true, 1, true),
+        ("no carrier", true, "", false, false, 1, true),
+        ("cannot be set up", true, "", true, false, 0, true),
+        ("already up", true, r#","UP""#, false, false, 1, false),
+        ("not a physical NIC", false, "", false, false, 1, false),
+    ] {
+        let prober = Arc::new(ScriptedProber::new(vec![]));
+        let h = Harness::with_prober(prober.clone());
+        if physical {
+            fs::create_dir_all(h.root().join("sys/class/net/enp2s0/device")).expect("sysfs");
+        }
+        h.exec.once(&show, flags(first));
+        h.exec.once(&show, flags(r#","UP""#));
+        h.exec.on(
+            &show,
+            flags(if carrier {
+                r#","UP","LOWER_UP""#
+            } else {
+                r#","UP""#
+            }),
+        );
+        if up_fails {
+            let up = set(true);
+            let up: Vec<&str> = up.iter().map(String::as_str).collect();
+            h.exec
+                .on(&up, CommandOutput::fail(2, "Operation not permitted"));
+        }
+        let results = outcomes(&h.unapproved(op.clone()).await);
+        assert_eq!(prober.calls().len(), probed, "{name}");
+        assert_eq!(results.len(), 1, "{name}");
+        assert_eq!(results[0].completed, probed == 1, "{name}");
+        assert_eq!(results[0].error.is_some(), probed == 0, "{name}");
+        let expected = if changed {
+            vec![set(true), set(false)]
+        } else {
+            vec![]
+        };
+        assert_eq!(changes(&h), expected, "{name}");
+    }
+}
+
+/// PRE-002: on an Ubuntu Desktop host only NetworkManager runs. Activation
+/// turns systemd-networkd on, and the restore turns it off again.
+#[tokio::test]
+async fn topology_starts_a_disabled_networkd_and_the_restore_stops_it() {
+    let systemctl =
+        |action: &str, unit: &str| v(&[SYSTEMCTL, "--no-ask-password", action, "--", unit]);
+    let on = |h: &Harness, argv: Vec<String>, out: CommandOutput, once: bool| {
+        let prefix: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if once {
+            h.exec.once(&prefix, out);
+        } else {
+            h.exec.on(&prefix, out);
+        }
+    };
+    const NETWORKD: &str = "systemd-networkd.service";
+    const WAIT: &str = "systemd-networkd-wait-online.service";
+    const SOCKET: &str = "systemd-networkd.socket";
+    let h = Harness::new();
+    h.exec
+        .on(&[NMCLI, "-g"], CommandOutput::ok("10 (unmanaged)"));
+    h.script_ports("enp1s0", "enp2s0");
+    let (capture_id, _) = backup(&h).await;
+    // stopped until the start; `enabled` in /run only does not last
+    on(
+        &h,
+        systemctl("is-active", NETWORKD),
+        CommandOutput::fail(3, "inactive"),
+        true,
+    );
+    let h_out = |status, text: &str| {
+        let mut out = CommandOutput::fail(status, "");
+        out.stdout = text.as_bytes().to_vec();
+        out
+    };
+    on(
+        &h,
+        systemctl("is-enabled", NETWORKD),
+        h_out(0, "enabled-runtime\n"),
+        true,
+    );
+    for unit in [
+        SOCKET,
+        "systemd-networkd-varlink.socket",
+        "systemd-networkd-resolve-hook.socket",
+    ] {
+        on(
+            &h,
+            systemctl("is-enabled", unit),
+            h_out(1, "disabled\n"),
+            false,
+        );
+        on(
+            &h,
+            systemctl("is-active", unit),
+            h_out(3, "inactive\n"),
+            true,
+        );
+    }
+    // this one the host uses for itself
+    on(
+        &h,
+        systemctl("is-enabled", "systemd-network-generator.service"),
+        h_out(0, "enabled\n"),
+        false,
+    );
+    on(
+        &h,
+        systemctl("is-enabled", WAIT),
+        h_out(1, "disabled\n"),
+        false,
+    );
+    h.exec.clear_calls();
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
+    assert!(ok_message(&r).starts_with("host topology applied"), "{r:?}");
+    let argvs = h.argvs();
+    let at = |a: &[String]| {
+        argvs
+            .iter()
+            .position(|x| x == a)
+            .unwrap_or_else(|| panic!("{a:?} missing in {argvs:?}"))
+    };
+    let order = [
+        at(&v(&[NMCLI, "general", "reload", "conf"])),
+        at(&systemctl("enable", NETWORKD)),
+        at(&systemctl("disable", WAIT)),
+        at(&systemctl("start", NETWORKD)),
+        at(&v(&[NETWORKCTL, "reload"])),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+    let record = || fs::read_to_string(h.paths.topology_file()).expect("record");
+    let recorded: serde_json::Value = serde_json::from_str(&record()).expect("json");
+    assert_eq!(
+        recorded["networkd_before"],
+        serde_json::json!({"enabled": ["systemd-network-generator.service"], "active": []})
+    );
+    // applying again does not take the appliance's own state for the host's
+    let before = record();
+    h.exec.clear_calls();
+    let r = h.approved(PrivOp::ApplyHostTopology { spec: topo() }).await;
+    assert_eq!(ok_message(&r), "host topology unchanged");
+    assert_eq!(record(), before);
+    assert!(!h.argvs().contains(&systemctl("start", NETWORKD)));
+
+    // the restore: bridges first, then the service, its sockets before it
+    on(
+        &h,
+        systemctl("is-active", NETWORKD),
+        h_out(0, "active\n"),
+        true,
+    );
+    on(
+        &h,
+        systemctl("is-active", NETWORKD),
+        h_out(3, "inactive\n"),
+        false,
+    );
+    h.exec.clear_calls();
+    ok_message(&h.approved(PrivOp::RestoreHostNetwork { capture_id }).await);
+    let argvs = h.argvs();
+    let at = |a: &[String]| {
+        argvs
+            .iter()
+            .position(|x| x == a)
+            .unwrap_or_else(|| panic!("{a:?} missing in {argvs:?}"))
+    };
+    let order = [
+        at(&v(&[NETWORKCTL, "delete", "br-wan", "br-lan"])),
+        at(&systemctl("disable", NETWORKD)),
+        at(&systemctl("enable", "systemd-network-generator.service")),
+        at(&systemctl("stop", SOCKET)),
+        at(&systemctl("stop", NETWORKD)),
+        at(&v(&[NMCLI, "connection", "reload"])),
+    ];
+    assert!(order.is_sorted(), "{order:?}");
+    assert!(
+        !argvs.contains(&v(&[NETWORKCTL, "reload"])),
+        "it would start the stopped service again"
+    );
+    assert!(!h.paths.topology_file().exists());
+}
+
+/// NET-006: a changed VLAN list reaches the taps of a running VM, but taps
+/// detached for fail-open stay detached.
+#[tokio::test]
+async fn topology_reconfigures_the_taps_of_a_running_vm() {
+    let h = Harness::new();
+    h.exec
+        .on(&[NMCLI, "-g"], CommandOutput::ok("10 (unmanaged)"));
+    h.script_ports("enp1s0", "enp2s0");
+    let taps = v(&[NETWORKCTL, "reconfigure", "vop-wan", "vop-lan"]);
+    let mut spec = topo();
+    ok_message(
+        &h.approved(PrivOp::ApplyHostTopology { spec: spec.clone() })
+            .await,
+    );
+    assert!(!h.argvs().contains(&taps), "no VM, no taps");
+    for tap in ["vop-wan", "vop-lan"] {
+        fs::create_dir_all(h.root().join("sys/class/net").join(tap)).expect("sysfs");
+    }
+    spec.vlan_ids = vec![20, 30];
+    h.exec.clear_calls();
+    ok_message(
+        &h.approved(PrivOp::ApplyHostTopology { spec: spec.clone() })
+            .await,
+    );
+    assert!(h.argvs().contains(&taps));
+    // unknown or active fail-open state: hands off
+    fs::create_dir_all(h.paths.fallback_state_file().parent().expect("dir")).expect("mkdir");
+    fs::write(h.paths.fallback_state_file(), "{").expect("w");
+    spec.vlan_ids = vec![20];
+    h.exec.clear_calls();
+    ok_message(&h.approved(PrivOp::ApplyHostTopology { spec }).await);
+    assert!(!h.argvs().contains(&taps));
 }

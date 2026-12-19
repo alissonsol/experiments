@@ -26,6 +26,8 @@ export interface DialogOptions {
   /** Phrase the operator must type exactly before OK is enabled. */
   readonly phrase?: string;
   readonly okLabel?: string;
+  /** Checked on OK: a message keeps the dialog and its input open. */
+  readonly check?: (values: Readonly<Record<string, string>>) => string | null;
   readonly danger?: boolean;
   /** Host element (default `document.body`). */
   readonly host?: HTMLElement;
@@ -105,6 +107,7 @@ export function formDialog(opts: DialogOptions): Promise<Record<string, string> 
       );
     }
 
+    const problem = h('p', { class: 'field-error', role: 'alert' });
     const close = (result: Record<string, string> | null): void => {
       overlay.remove();
       resolve(result);
@@ -125,6 +128,11 @@ export function formDialog(opts: DialogOptions): Promise<Record<string, string> 
             out[name] = el instanceof HTMLInputElement && el.type === 'checkbox' ? String(el.checked) : el.value;
           }
           if (phraseInput) out['confirmation'] = phraseInput.value;
+          const wrong = opts.check?.(out) ?? null;
+          if (wrong !== null) {
+            problem.textContent = wrong;
+            return;
+          }
           close(out);
         },
         onkeydown: (ev: KeyboardEvent) => {
@@ -134,6 +142,7 @@ export function formDialog(opts: DialogOptions): Promise<Record<string, string> 
       h('h2', { id: `${id}-title` }, opts.title),
       opts.message ? h('div', { class: 'dialog-message' }, opts.message) : null,
       rows,
+      problem,
       h('div', { class: 'dialog-actions' }, cancel, ok),
     );
     const overlay = h('div', { class: 'overlay' }, form);

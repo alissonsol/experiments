@@ -134,10 +134,13 @@ pub fn render(ctx: &RenderContext<'_>) -> Result<(String, El), RenderError> {
             "forwarding mode needs at least one upstream",
         ));
     }
-    if dns.dot && (!forward || dns.dot_server_name.as_deref().is_none_or(str::is_empty)) {
+    // DNS over TLS applies to the upstreams only: in recursive mode the
+    // setting is kept but unused (validation warns about it).
+    let dot = forward && dns.dot;
+    if dot && dns.dot_server_name.as_deref().is_none_or(str::is_empty) {
         return Err(invalid(
             "dns.dot_server_name",
-            "DNS over TLS needs forwarding mode and a TLS server name",
+            "DNS over TLS needs a TLS server name",
         ));
     }
     let isc = ctx.dhcp == DhcpBackend::Isc;
@@ -173,12 +176,12 @@ pub fn render(ctx: &RenderContext<'_>) -> Result<(String, El), RenderError> {
     }
     if forward {
         for u in &dns.upstreams {
-            let (kind, port) = if dns.dot {
+            let (kind, port) = if dot {
                 ("dot", "853")
             } else {
                 ("forward", "53")
             };
-            let verify = if dns.dot {
+            let verify = if dot {
                 dns.dot_server_name.clone()
             } else {
                 None
@@ -306,10 +309,15 @@ mod tests {
                 .all("dot")
                 .all(|d| d.text_at("description") == Some(LOCAL_FORWARD_DESCR))
         );
+        // Left over from forwarding mode: unused, not an error (validation
+        // only warns, so the apply must not fail).
         f.cfg.dns.dot = true;
-        assert!(render(&f.ctx()).is_err());
-        f.cfg.dns.dot = false;
+        assert_eq!(render(&f.ctx()).expect("recursive").1, el);
         f.cfg.dns.mode = DnsMode::Forward;
+        f.cfg.dns.upstreams = vec!["1.1.1.1".parse().expect("a")];
+        assert!(render(&f.ctx()).is_err(), "no TLS server name");
+        f.cfg.dns.upstreams.clear();
+        f.cfg.dns.dot = false;
         assert!(render(&f.ctx()).is_err());
         f.cfg.dns.upstreams = vec!["1.1.1.1".parse().expect("a")];
         let (_, el) = render(&f.ctx()).expect("forward");

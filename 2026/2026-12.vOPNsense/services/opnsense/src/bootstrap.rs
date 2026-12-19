@@ -840,8 +840,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
         let until = Instant::now() + self.cfg.execute_timeout;
         self.send_line(stage, &format!("sh {REMOTE_SCRIPT}"))
             .await?;
+        // The console delivers the output in pieces (often byte by byte):
+        // the result is complete only with its line end, or `fail bundle`
+        // would be read as `fail b`.
         let re = Self::re(&format!(
-            r"{} (ok|fail [A-Za-z0-9-]+)",
+            r"{} (ok|fail [A-Za-z0-9-]+)[ \t]*[\r\n]",
             first_boot::MARKER_RESULT
         ))?;
         let (before, caps) = self.expect(stage, &re, until).await?;
@@ -1089,6 +1092,8 @@ mod tests {
         silent: bool,
         close_after_login: bool,
         tamper_script: bool,
+        /// Deliver the first-boot output byte by byte.
+        trickle: bool,
         start_at_menu: bool,
         /// The menu shown after `exit` ends by itself with `login:`.
         menu_ends: bool,
@@ -1111,6 +1116,7 @@ mod tests {
                 silent: false,
                 close_after_login: false,
                 tamper_script: false,
+                trickle: false,
                 start_at_menu: false,
                 menu_ends: false,
                 other_command: |_| (127, "sh: not found".to_owned()),
@@ -1216,6 +1222,12 @@ mod tests {
                     } else if line.starts_with("set +o emacs +o vi; stty -echo") {
                         echo = false;
                         out.push_str("__VOP_PS__ ");
+                    } else if line == "sh /tmp/vopfb.sh" && f.trickle {
+                        for b in f.result.bytes() {
+                            let _ = w.write_all(&[b]).await;
+                            let _ = w.flush().await;
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
                     } else if line == "sh /tmp/vopfb.sh" {
                         out.push_str(&f.result);
                     } else if let Some(c) = end.captures(&line) {
@@ -1598,6 +1610,25 @@ mod tests {
         };
         let (r, _, _) = drive(f, cfg()).await;
         assert!(matches!(r, Err(BootstrapError::ScriptDigest)), "{r:?}");
+    }
+
+    /// Live 26.7 finding: the serial console delivers single bytes and the
+    /// failed step `bundle` was reported as `b`.
+    #[tokio::test]
+    async fn a_result_line_in_pieces_is_read_whole() {
+        let f = Fake {
+            trickle: true,
+            result: "VOP-FB-STEP bundle\r\nVOP-FB-ERROR cannot download\r\nVOP-FB-RESULT fail bundle\r\n".into(),
+            ..Fake::default()
+        };
+        let (r, _, _) = drive(f, cfg()).await;
+        match r {
+            Err(BootstrapError::ScriptFailed { step, errors }) => {
+                assert_eq!(step, "bundle");
+                assert_eq!(errors, vec!["cannot download"]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@ readonly QA_NETWORKS=(vop-qa-mgmt vop-qa-wan vop-qa-lan vop-qa-ctl)
 readonly QA_POOL="vop-qa-pool"
 readonly QA_POOL_DIR="/var/lib/libvirt/images/vop-qa-pool"
 readonly QA_VOLUME="vop-qa-system.qcow2"
+readonly QA_CACHE_VOLUME="vop-qa-cache.raw"
 readonly QA_CLIENT_VOLUME="vop-qa-client.qcow2"
 readonly QA_CLIENT_SEED="vop-qa-client-seed.iso"
 readonly QA_NVRAM="/var/lib/libvirt/qemu/nvram/vop-qa-opnsense_VARS.fd"

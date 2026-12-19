@@ -783,6 +783,9 @@ pub async fn package_route(
 /// The guest firewall topology derived from the configuration (keys and
 /// devices from the `vop-opnsense` interface map).
 pub fn topology(cfg: &DesiredConfig) -> Result<FirewallTopology, ApiError> {
+    // The same addresses the guest is rendered with.
+    let resolved = vop_network::lan::resolve_static_tracks(cfg);
+    let cfg = resolved.as_ref();
     let map = vop_opnsense::config_xml::InterfaceMap::assign(cfg, None)
         .map_err(|e| ApiError::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
     let mut protected = Vec::new();
@@ -1963,6 +1966,24 @@ mod tests {
         assert!(!st.is_installed());
         assert!(st.instructions().is_empty());
         assert!(st.rotation().is_none());
+        // A network tracking a static routed prefix has known addresses.
+        let mut routed = crate::testkit::valid_config();
+        routed.wan.v6 = vop_domain::config::Wan6::Static6 {
+            addr: "2001:db8:ff::2/64".parse().expect("addr"),
+            gw: "2001:db8:ff::1".parse().expect("gw"),
+            prefix: Some("2001:db8:100::/56".parse().expect("prefix")),
+        };
+        if let Some(lan) = routed.lan.untagged.as_mut() {
+            lan.v6 = Some(vop_domain::config::V6NetCfg {
+                addressing: vop_domain::config::V6Addressing::Track { pd_subnet_id: 1 },
+                ra: vop_domain::config::RaMode::Slaac,
+                dhcp6_range: None,
+            });
+        }
+        assert_eq!(
+            topology(&routed).expect("topo").protected[0].gw6,
+            Some("2001:db8:100:1::1".parse().expect("gw6"))
+        );
         let t = topology(&crate::testkit::valid_config()).expect("topo");
         assert_eq!(t.protected.len(), 2);
         assert!(t.validate().is_ok());

@@ -515,6 +515,135 @@ fn reloads_follow_the_changed_sections() {
     assert_eq!(changed_keys(&same, Some(&base)), ["gone".to_owned()].into());
 }
 
+/// Squid's listeners are rendered with the interface addresses.
+#[test]
+fn protected_interface_changes_restart_the_proxy() {
+    let map = InterfaceMap::assign(&valid_config(), None).expect("map");
+    let template = vop_opnsense::compat::template_reload("OPNsense/Proxy");
+    let restart = ConfigctlAction::new("proxy", "restart", &[]);
+    let vlan = map.vlans[0].iface.key.clone();
+    for (key, needed) in [
+        (map.lan.key.as_str(), true),
+        (vlan.as_str(), true),
+        (map.wan.key.as_str(), false),
+        (map.mgmt.key.as_str(), false),
+    ] {
+        let changed: BTreeSet<String> = [format!("interfaces/{key}")].into();
+        for a in [&template, &restart] {
+            assert_eq!(reload_needed(a, &map, &changed), needed, "{key}: {a:?}");
+        }
+    }
+    let unrelated: BTreeSet<String> = ["filter/rule".to_owned(), "vlans".to_owned()].into();
+    assert!(!reload_needed(&restart, &map, &unrelated));
+}
+
+#[test]
+fn vlan_devices_are_configured_only_when_the_vlans_change() {
+    let f = facts();
+    let mut cfg = valid_config();
+    let r = render(RevisionId(1), &cfg, &f, None, None).expect("render");
+    let vlan = vop_opnsense::config_xml::vlan_configure();
+    assert_eq!(r.reloads_since(None)[0], vlan);
+    assert!(
+        !r.reloads_since(Some(&r.section_digests())).contains(&vlan),
+        "unchanged"
+    );
+    // Another change on the VLAN's network keeps the device.
+    cfg.vlans[0].net.gw4 = "192.168.20.2".parse().ok();
+    let readdressed = render(RevisionId(2), &cfg, &f, Some(&r.map), Some(&r.map)).expect("render");
+    let reloads = readdressed.reloads_since(Some(&r.section_digests()));
+    assert!(
+        !reloads.is_empty() && !reloads.contains(&vlan),
+        "{reloads:?}"
+    );
+    // A VLAN added: its device first, then its interface.
+    let mut lab = cfg.vlans[0].clone();
+    lab.id = 40;
+    lab.net.name = "Lab".into();
+    lab.net.v4 = "192.168.40.0/24".parse().ok();
+    lab.net.gw4 = "192.168.40.1".parse().ok();
+    lab.net.dhcp4 = None;
+    lab.net.v6 = None;
+    cfg.vlans.push(lab);
+    let added = render(
+        RevisionId(3),
+        &cfg,
+        &f,
+        Some(&r.map),
+        Some(&readdressed.map),
+    )
+    .expect("render");
+    let lines: Vec<String> = added
+        .reloads_since(Some(&readdressed.section_digests()))
+        .iter()
+        .map(ConfigctlAction::command_line)
+        .collect();
+    assert_eq!(lines[0], "configctl interface vlan configure");
+    let key = added.map.vlans[1].iface.key.clone();
+    assert!(
+        lines.contains(&format!("configctl interface reconfigure {key}")),
+        "{lines:?}"
+    );
+    // The last VLAN removed: the device is destroyed.
+    cfg.vlans.clear();
+    let removed = render(RevisionId(4), &cfg, &f, Some(&added.map), Some(&added.map)).expect("r");
+    assert_eq!(
+        removed.reloads_since(Some(&added.section_digests()))[0],
+        vlan
+    );
+}
+
+/// A network tracking a static routed WAN prefix is a static network for
+/// every guest consumer.
+#[test]
+fn a_static_routed_wan_prefix_reaches_every_ipv6_consumer() {
+    let mut f = facts();
+    with_rules(&mut f);
+    let mut cfg = valid_config();
+    cfg.exclusions.version = "2026.12".into();
+    cfg.exclusions.approved_at = Some(now());
+    cfg.exclusions.approved_by = Some("operator".into());
+    cfg.wan.v6 = vop_domain::config::Wan6::Static6 {
+        addr: "2001:db8:ffff::2/64".parse().expect("n"),
+        gw: "2001:db8:ffff::1".parse().expect("a"),
+        prefix: Some("2001:db8:100::/48".parse().expect("n")),
+    };
+    let issues: Vec<_> = cfg
+        .validate()
+        .into_iter()
+        .filter(|i| i.path.contains("v6"))
+        .collect();
+    assert!(issues.is_empty(), "{issues:?}");
+    let r = render(RevisionId(1), &cfg, &f, None, None).expect("render");
+    let xml = |p: &str| {
+        r.sections
+            .get(p)
+            .unwrap_or_else(|| panic!("{p}"))
+            .xml
+            .clone()
+    };
+    let key = r.map.vlans[0].iface.key.clone();
+    let iface = xml(&format!("interfaces/{key}"));
+    assert!(
+        iface.contains("<ipaddrv6>2001:db8:100:14::1</ipaddrv6>") && !iface.contains("track6"),
+        "{iface}"
+    );
+    let dnsmasq = xml("dnsmasq");
+    assert!(dnsmasq.contains("<start_addr>2001:db8:100:14::</start_addr>"));
+    assert!(dnsmasq.contains("[2001:db8:100:14::1]") && !dnsmasq.contains("constructor"));
+    assert!(xml("OPNsense/unboundplus").contains("4.1.0.0.0.0.1.0.8.b.d.0.1.0.0.2.ip6.arpa"));
+    assert!(xml(IDS_XPATH).contains("2001:db8:100:14::/64"));
+    assert!(!r.notes.iter().any(|n| n.contains("delegated prefix")));
+    let gw: std::net::IpAddr = "2001:db8:100:14::1".parse().expect("a");
+    assert!(
+        r.rules
+            .rdr
+            .iter()
+            .any(|x| x.interface == key && x.target == gw),
+        "interception targets the gateway"
+    );
+}
+
 #[test]
 fn platform_facts_reach_the_ids_section_and_notes() {
     // The fixture's IoT VLAN tracks the delegated prefix.
@@ -592,6 +721,7 @@ fn failures_name_their_producer() {
 fn icapd_toml_matches_the_icapd_contract_golden() {
     let proxy = vop_domain::config::ProxyCfg {
         explicit_port: 8080,
+        hold_window: Bytes(131_072),
         ..Default::default()
     };
     let actual = icapd_toml(

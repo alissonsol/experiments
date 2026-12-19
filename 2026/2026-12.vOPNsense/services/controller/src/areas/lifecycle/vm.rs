@@ -104,7 +104,10 @@ fn applied_config(ctx: &AppState) -> Result<DesiredConfig, ApiFailure> {
 /// link reconnected and recovery started in boot mode; recovery raises the
 /// links and releases the guard once the guest is verified healthy. An
 /// already running VM is adopted: recovery starts in normal mode and the
-/// links are left as they are. In both cases the route guard is loaded
+/// links are left as they are, unless the boot guard is loaded and blocks
+/// its traffic ([`recovery::boot_guard_blocks`]); recovery then starts in
+/// boot mode, which releases the guard once the guest is verified healthy
+/// (FAIL-003). In both cases the route guard is loaded
 /// when the helper reports it missing and the fail-open fallback is not
 /// loaded ([`recovery::ensure_route_guard`]); the boot guard is never
 /// loaded for an adopted VM.
@@ -133,6 +136,7 @@ pub async fn bring_up(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), String>
         Err(e) => tracing::warn!(error = %e, "route guard not checked or not loaded"),
     }
     if !adopt {
+        ensure_disks(ctx, cfg).await;
         ctx.ports
             .hypervisor
             .start(uuid)
@@ -141,9 +145,44 @@ pub async fn bring_up(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), String>
     }
     ctx.state.set_operator_stopped(None);
     reconnect_guest(ctx, cfg).await;
-    recovery::start(ctx, cfg, !adopt).await?;
+    let closed = !adopt || recovery::boot_guard_blocks(ctx).await;
+    recovery::start(ctx, cfg, closed).await?;
     ctx.areas.lifecycle.set_startup_error(ctx, None);
     Ok(())
+}
+
+/// Alarm code of VM disks that do not have their approved sizes.
+pub const DISKS_ALARM: &str = "vm-disks";
+
+/// Grows the disks of the stopped VM to the approved sizes before it
+/// starts (VM-004). A failure raises an alarm only: the router still works
+/// with its present disks.
+async fn ensure_disks(ctx: &AppState, cfg: &DesiredConfig) {
+    let Some(root) = ctx.runtime_root() else {
+        return;
+    };
+    let report: super::ports::Reporter =
+        std::sync::Arc::new(|m: String| tracing::info!(message = %m, "VM disks"));
+    match ctx
+        .areas
+        .lifecycle
+        .ports(ctx)
+        .provisioner
+        .ensure_disks(root.path(), &cfg.resources, false, report)
+        .await
+    {
+        Ok(()) => {
+            ctx.state.clear_alarm(DISKS_ALARM);
+        }
+        Err(e) => {
+            ctx.state.raise_alarm(
+                DISKS_ALARM,
+                AlarmSeverity::Warning,
+                Component::Hypervisor,
+                &format!("the VM disks could not be brought to the approved sizes: {e}"),
+            );
+        }
+    }
 }
 
 /// The managed domain identity, once activation generated it (VM-001).

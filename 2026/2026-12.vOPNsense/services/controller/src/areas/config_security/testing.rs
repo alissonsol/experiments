@@ -288,9 +288,9 @@ impl ApplyPorts for RecordingPorts {
         rec.topologies.push(spec.clone());
         Ok(rec.topology_message.clone())
     }
-    async fn define_vm(&self, _actor: &Actor, resources: &VmResources) -> Result<(), PortError> {
+    async fn define_vm(&self, _actor: &Actor, cfg: &DesiredConfig) -> Result<(), PortError> {
         self.call("define-vm")?;
-        self.rec.lock().vms.push(resources.clone());
+        self.rec.lock().vms.push(cfg.resources.clone());
         Ok(())
     }
     async fn guest_apply(&self, body: &ConfigApply) -> Result<ConfigApplyResult, PortError> {

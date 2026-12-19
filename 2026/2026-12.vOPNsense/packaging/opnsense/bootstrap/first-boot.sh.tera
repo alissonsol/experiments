@@ -115,7 +115,10 @@ curl --fail --silent --show-error --insecure \
     --pinnedpubkey '{{ bundle_pin }}' \
     --connect-timeout 30 --max-time {{ bundle_timeout }} \
     --output "${WORK}/bundle.tar" \
-    '{{ bundle_url }}'
+    '{{ bundle_url }}' || {
+    echo "VOP-FB-ERROR cannot download the guest bundle from the controller on the management network (curl status $?)"
+    exit 1
+}
 check_sha256 "${WORK}/bundle.tar" "{{ bundle_sha256 }}"
 install -d -m 0755 -o root -g wheel {{ install_root }}
 # The bundle (zstd-compressed tar, detected by bsdtar) has one top-level

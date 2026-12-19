@@ -119,8 +119,16 @@ pub(crate) fn qa_config() -> DesiredConfig {
     let mut cfg = DesiredConfig::default();
     cfg.resources.vcpus = qa_vcpus(std::env::var("VOP_QA_VCPUS").ok().as_deref());
     cfg.resources.memory = vop_domain::config::VM_MIN_MEMORY;
-    cfg.resources.cache_disk = Bytes(0);
+    cfg.resources.cache_disk = qa_cache_disk(std::env::var("VOP_QA_CACHE_DISK").ok().as_deref());
     cfg
+}
+
+/// Dedicated cache disk of the QA guest: `VOP_QA_CACHE_DISK` (GiB, 1-256),
+/// otherwise none.
+fn qa_cache_disk(env: Option<&str>) -> Bytes {
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| (1..=256).contains(n))
+        .map_or(Bytes(0), Bytes::from_gib)
 }
 
 /// Default vCPUs of the QA guest: boot, activation and the Suricata/ClamAV
@@ -182,7 +190,7 @@ fn render(a: &Args) -> Result<()> {
     );
     spec.disks = DiskPaths {
         system: a.path("volume")?,
-        cache: PathBuf::from("/nonexistent/cache.raw"),
+        cache: a.path("cache-volume")?,
         nvram: a.path("nvram")?,
     };
     let xml = render_domain_xml(&spec)?;

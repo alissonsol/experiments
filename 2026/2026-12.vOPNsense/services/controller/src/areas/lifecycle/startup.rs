@@ -15,7 +15,12 @@
 //!    down); a persisted VM-005 limit keeps the VM down (`Error`) until an
 //!    operator restart;
 //!    the host bridges `br-wan`/`br-lan` with their role NICs (T+3; a
-//!    missing piece raises a critical alarm and keeps a stopped VM down);
+//!    missing piece raises a critical alarm and keeps a stopped VM down).
+//!    At boot the service may be faster than the NIC drivers and
+//!    systemd-networkd, so a stopped VM first waits up to
+//!    [`TOPOLOGY_POLLS`] polls (30 s) for both, without an alarm. The
+//!    sequence runs after the service reported itself ready, so the wait
+//!    does not count against the unit's start timeout;
 //! 4. boot guard → VM started with its links down → guest link →
 //!    recovery in boot mode, which raises the links and releases the guard
 //!    only once guest health is independently verified (an already running
@@ -47,6 +52,10 @@ pub const NIC_ALARM: &str = "nic-identity";
 /// Alarm code of a missing host bridge topology (design 4.4 T+3).
 pub const TOPOLOGY_ALARM: &str = "host-bridges";
 
+/// Checks of the NICs and bridges before a stopped VM is given up on, one
+/// per `Tuning::poll` (500 ms).
+const TOPOLOGY_POLLS: u32 = 60;
+
 /// Verifies the persisted WAN/LAN identities against the inventory
 /// (design 12.5, NET-002). A missing identity fails its capability and
 /// raises a critical alarm; no other NIC is substituted.
@@ -72,28 +81,66 @@ pub async fn verify_nics(ctx: &AppState, cfg: &DesiredConfig) -> Result<HostNics
     }
 }
 
-/// Verifies the host bridge topology applied at activation (design 4.4
-/// T+3): `br-wan` and `br-lan` exist with their role NICs enslaved. A
-/// missing piece raises a critical alarm with its remedy instead of
-/// surfacing as a generic VM start failure.
-pub async fn verify_bridges(ctx: &AppState, nics: &HostNics) -> Result<(), String> {
+/// What is missing of `br-wan` and `br-lan` with their role NICs.
+async fn bridge_problems(ctx: &AppState, nics: &HostNics) -> Vec<(CapabilityId, String)> {
     let ports = ctx.areas.lifecycle.ports(ctx);
     let mut problems = Vec::new();
     for (bridge, nic, cap) in [
         ("br-wan", &nics.wan, CapabilityId::Wan),
         ("br-lan", &nics.lan, CapabilityId::Lan),
     ] {
-        let problem = match ports.host.bridge_members(bridge).await {
-            None => Some(format!("the host bridge {bridge} does not exist")),
-            Some(m) if !m.iter().any(|x| x == nic) => {
-                Some(format!("{nic} is not a port of the host bridge {bridge}"))
-            }
-            Some(_) => None,
-        };
-        if let Some(p) = problem {
-            capabilities::mark(ctx, cap, false, &p);
-            problems.push(p);
+        match ports.host.bridge_members(bridge).await {
+            None => problems.push((cap, format!("the host bridge {bridge} does not exist"))),
+            Some(m) if !m.iter().any(|x| x == nic) => problems.push((
+                cap,
+                format!("{nic} is not a port of the host bridge {bridge}"),
+            )),
+            Some(_) => {}
         }
+    }
+    problems
+}
+
+/// Waits until the role NICs and the bridges are there, at most
+/// [`TOPOLOGY_POLLS`] polls. Reports nothing: the checks after it do.
+async fn wait_for_topology(ctx: &AppState, cfg: &DesiredConfig) {
+    let poll = ctx.areas.lifecycle.tuning().poll;
+    for attempt in 0..TOPOLOGY_POLLS {
+        let ready = match support::host_nics(ctx, cfg).await {
+            Ok(nics) => bridge_problems(ctx, &nics).await.is_empty(),
+            Err(_) => false,
+        };
+        if ready {
+            return;
+        }
+        if attempt == 0 {
+            tracing::info!("waiting for the WAN/LAN NICs and the host bridges");
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+async fn vm_running(ctx: &AppState) -> bool {
+    match support::vm_uuid(ctx) {
+        Some(u) => ctx
+            .ports
+            .hypervisor
+            .domain_state(u)
+            .await
+            .is_ok_and(|s| s.is_active()),
+        None => false,
+    }
+}
+
+/// Verifies the host bridge topology applied at activation (design 4.4
+/// T+3): `br-wan` and `br-lan` exist with their role NICs enslaved. A
+/// missing piece raises a critical alarm with its remedy instead of
+/// surfacing as a generic VM start failure.
+pub async fn verify_bridges(ctx: &AppState, nics: &HostNics) -> Result<(), String> {
+    let mut problems = Vec::new();
+    for (cap, p) in bridge_problems(ctx, nics).await {
+        capabilities::mark(ctx, cap, false, &p);
+        problems.push(p);
     }
     if problems.is_empty() {
         ctx.state.clear_alarm(TOPOLOGY_ALARM);
@@ -188,6 +235,9 @@ pub async fn run(ctx: AppState) {
     capabilities::register(&ctx, &cfg);
     ctx.state.set_failure_policy(cfg.failure.policy);
     supervise(&ctx);
+    if !vm_running(&ctx).await {
+        wait_for_topology(&ctx, &cfg).await;
+    }
     let nics = match verify_nics(&ctx, &cfg).await {
         Ok(n) => n,
         Err(why) => {
@@ -201,16 +251,7 @@ pub async fn run(ctx: AppState) {
     if let Err(why) = verify_bridges(&ctx, &nics).await {
         // A running VM is still adopted (it keeps whatever forwarding is
         // left); a stopped one stays down until the topology is back.
-        let running = match support::vm_uuid(&ctx) {
-            Some(u) => ctx
-                .ports
-                .hypervisor
-                .domain_state(u)
-                .await
-                .is_ok_and(|s| s.is_active()),
-            None => false,
-        };
-        if !running {
+        if !vm_running(&ctx).await {
             ctx.state.set_phase(LifecyclePhase::Starting, None);
             tracing::error!(reason = %why, "startup stopped");
             return;
@@ -253,6 +294,7 @@ mod tests {
     use super::*;
     use crate::app::Mode;
     use crate::areas::lifecycle::fakes::{self, Harness};
+    use crate::privileged_client::PrivilegedPort;
     use crate::testkit::valid_config;
     use vop_domain::capability::CapStatus;
     use vop_domain::operation::OperationState;
@@ -379,6 +421,105 @@ mod tests {
         verify_bridges(h.ctx(), &nics).await.expect("ok");
         assert!(!alarmed(&h, TOPOLOGY_ALARM));
         h.ctx().areas.lifecycle.stop();
+    }
+
+    /// Every later forwarding status query answers with these tables (the
+    /// harness' own queued answers are used up first).
+    async fn script_forwarding(h: &Harness, boot_guard: bool, fallback: bool) {
+        use vop_contracts::privileged::{PrivOp, PrivOutput, PrivRequest};
+        let p = &h.app.privileged;
+        while let Ok(PrivOutput::ForwardingStatus { .. }) = p
+            .call(PrivRequest::new(PrivOp::HostForwardingStatus, None))
+            .await
+        {}
+        for _ in 0..1_000 {
+            p.script(
+                PrivOp::HostForwardingStatus.name(),
+                Ok(PrivOutput::ForwardingStatus {
+                    status: fakes::forwarding(boot_guard, fallback, true),
+                }),
+            );
+        }
+    }
+
+    /// At boot the service can be faster than the NIC drivers and networkd.
+    #[tokio::test]
+    async fn late_nics_and_bridges_are_waited_for_without_an_alarm() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let h = restarted(dir.path()).await;
+        let before = starts(&h);
+        let nics = support::host_nics(h.ctx(), &valid_config())
+            .await
+            .expect("nics");
+        h.fakes.host.set_nics(Vec::new());
+        h.fakes.host.set_bridge("br-wan", None);
+        h.fakes.host.set_bridge("br-lan", Some(Vec::new()));
+        let late = async {
+            let seen = h.fakes.host.inventories();
+            let polled = |n: u32| {
+                let h = &h;
+                async move {
+                    while h.fakes.host.inventories() < seen + n {
+                        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    }
+                }
+            };
+            polled(2).await;
+            assert!(!alarmed(&h, NIC_ALARM) && starts(&h) == before);
+            h.fakes.host.set_nics(fakes::inventory_nics());
+            polled(4).await;
+            assert!(!alarmed(&h, TOPOLOGY_ALARM) && starts(&h) == before);
+            h.fakes
+                .host
+                .set_bridge("br-wan", Some(vec![nics.wan.clone()]));
+            h.fakes
+                .host
+                .set_bridge("br-lan", Some(vec![nics.lan.clone()]));
+        };
+        tokio::join!(run(h.ctx().clone()), late);
+        assert!(!alarmed(&h, NIC_ALARM) && !alarmed(&h, TOPOLOGY_ALARM));
+        assert!(!alarmed(&h, STARTUP_ALARM));
+        assert_eq!(starts(&h), before + 1, "started once the topology is there");
+        h.ctx().areas.lifecycle.stop();
+    }
+
+    /// A running VM behind a boot guard that nobody released (a helper
+    /// restart, a controller that died while starting) gets its network
+    /// back, but only after the guest was verified (FAIL-003).
+    #[tokio::test]
+    async fn an_adopted_vm_behind_the_boot_guard_is_released_once_healthy() {
+        for (boot_guard, fallback, heals) in [
+            (true, false, true),
+            (false, false, false),
+            (true, true, false),
+        ] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let h = restarted(dir.path()).await;
+            let uuid = h.vm().expect("vm");
+            h.app
+                .hypervisor
+                .set_state(uuid, vop_virt::DomainState::Running);
+            h.fakes.guest.set_health(None);
+            script_forwarding(&h, boot_guard, fallback).await;
+            let (before, ops) = (starts(&h), h.priv_ops().len());
+            run(h.ctx().clone()).await;
+            let released = |h: &Harness| {
+                h.priv_ops()[ops..]
+                    .iter()
+                    .any(|o| o == "nft_apply:vopnsense_boot_guard:remove")
+            };
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(!released(&h), "never before the guest is healthy");
+            h.fakes.guest.set_health(Some(fakes::healthy_guest()));
+            if heals {
+                assert!(h.until(20, released).await, "released");
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                assert!(!released(&h), "guard {boot_guard}, fallback {fallback}");
+            }
+            assert_eq!(starts(&h), before, "adopted, not restarted");
+            h.ctx().areas.lifecycle.stop();
+        }
     }
 
     #[tokio::test]

@@ -14,6 +14,7 @@ import {
   API_PREFIX,
   ApiError,
   asErrorBody,
+  isUnauthorized,
   parseStreamEvent,
   resyncEvent,
   type ConnectionStatus,
@@ -68,7 +69,7 @@ export interface TauriTransportOptions {
   readonly invoke?: InvokeFn;
   readonly listen?: ListenFn;
   readonly emit?: EmitFn;
-  /** Called when the controller answers 401/403 (not a `vopnsense-admin` member). */
+  /** Called when the controller does not accept this desktop account (see {@link isUnauthorized}). */
   readonly onUnauthorized?: (status: number) => void;
 }
 
@@ -119,7 +120,7 @@ export class TauriTransport implements Transport {
   }
 
   private fail(err: ApiError): ApiError {
-    if (err.status === 401 || err.status === 403) this.onUnauthorized?.(err.status);
+    if (isUnauthorized(err)) this.onUnauthorized?.(err.status);
     return err;
   }
 

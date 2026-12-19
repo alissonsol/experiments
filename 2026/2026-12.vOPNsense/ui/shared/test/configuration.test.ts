@@ -11,16 +11,18 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiClient } from '../src/api/client';
 import { activationAdvisories, advisoryList } from '../src/components/advisories';
-import type { ConflictBody, HostInventory, Operation, PrerequisiteReport, StateSnapshot } from '../src/generated/index';
+import type { ConflictBody, HostInventory, Operation, PrerequisiteReport, SessionInfo, StateSnapshot } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { AppStore } from '../src/store/store';
 import { configurationTab } from '../src/tabs/configuration/index';
+import { newNet } from '../src/tabs/configuration/net-forms';
 import { confirmPlan, planView } from '../src/tabs/configuration/page';
 import { nicLabel, unusableReason } from '../src/tabs/configuration/nic-roles';
 import { managedBy, PHRASES, SECTIONS, sectionView } from '../src/tabs/configuration/sections';
 import { APPLY_PHRASE, ConfigSession, isDisruptive } from '../src/tabs/configuration/session';
 import { ACKNOWLEDGE_NOTE, ACTIVATE_PHRASE, SETUP_MODE_STEPS, WIZARD_STEPS, wizardSteps } from '../src/tabs/configuration/setup';
 import { ApiError } from '../src/transport/Transport';
+import { liveDraft } from './backend';
 import { DESIRED, defaultResponses, draftView, FakeTransport, NOW, plan } from './fixtures';
 import { answerDialog, button, click, makeCtx, mountView, openDialog, settle, text, type Mounted } from './harness';
 
@@ -201,6 +203,62 @@ describe('configuration session', () => {
     expect(cs.editConflict.peek()?.[0]?.path).toBe('dns.local_domain');
     await cs.resolveEdit(false);
     expect(t.callsTo('PATCH', '/config/drafts/13')[0]?.body).toMatchObject({ patch: { dns: { dot: true } } });
+  });
+
+  it('a refused value is dropped with its reason; edits queued behind it are saved', async () => {
+    const live = liveDraft(DESIRED);
+    m = await mountView('configuration', 'network', live.responders);
+    const cs = m.ctx.config;
+    const results = await Promise.allSettled([cs.edit('dns.upstreams', ['9.9.9']), cs.edit('dns.dot', true), cs.edit('dns.local_domain', 'home.arpa')]);
+    expect(results.map((r) => r.status)).toEqual(['rejected', 'fulfilled', 'fulfilled']);
+    expect(live.cfg().dns).toMatchObject({ upstreams: [], dot: true, local_domain: 'home.arpa' });
+    expect(cs.saveFailed.peek()).toBe(false);
+    expect(text(m.el.querySelector('.refused-edit') as HTMLElement)).toContain('dns.upstreams[0]: "9.9.9"');
+    expect(text(m.el)).not.toContain('Edit not saved');
+    expect((m.el.querySelector('.edit-fields') as HTMLFieldSetElement).disabled).toBe(false);
+    // Nothing is pending: validation and later edits work, and answer the message.
+    await expect(cs.validate()).resolves.toBe(true);
+    await cs.edit('dns.upstreams', ['9.9.9.9']);
+    expect(m.el.querySelector('.refused-edit')).toBeNull();
+    expect(live.cfg().dns.upstreams).toEqual(['9.9.9.9']);
+    await expect(cs.edit('dns.upstreams', ['x'])).rejects.toThrow('invalid configuration patch');
+    await cs.discard();
+    expect(cs.refused.peek()).toBeNull();
+  });
+
+  it('only a refusal of the values drops an edit: timeouts and server errors keep it', async () => {
+    for (const [status, kept] of [[400, false], [422, false], [408, true], [500, true], [503, true], [0, true]] as const) {
+      const { ctx: { config: cs } } = makeCtx({ 'PATCH /config/drafts/10': new ApiError(status, null) });
+      await expect(cs.edit('dns.dot', true)).rejects.toThrow();
+      expect([status, cs.saveFailed.peek(), cs.refused.peek() === null]).toEqual([status, kept, kept]);
+    }
+  });
+
+  it('Retry save after a lost connection drops only the value the controller refuses', async () => {
+    const live = liveDraft(DESIRED);
+    const patch = live.responders['PATCH /config/drafts/:id'] as (c: { body?: unknown }) => unknown;
+    let down = true;
+    const { ctx: { config: cs } } = makeCtx({
+      ...live.responders,
+      'PATCH /config/drafts/:id': (c: { body?: unknown }) => {
+        if (down) throw new ApiError(0, null, 'connection lost');
+        return patch(c);
+      },
+    });
+    await Promise.allSettled([cs.edit('dns.dot', true), cs.edit('dns.upstreams', ['bad']), cs.edit('dns.local_domain', 'home.arpa')]);
+    expect(cs.saveFailed.peek()).toBe(true);
+    down = false;
+    await expect(cs.resolveEdit(true)).rejects.toThrow('dns.upstreams[0]');
+    expect(live.cfg().dns).toMatchObject({ dot: true, upstreams: [], local_domain: 'home.arpa' });
+    expect(cs.saveFailed.peek()).toBe(false);
+    expect(cs.refused.peek()).toContain('dns.upstreams[0]');
+    // Without a bad value they are saved together, in one request.
+    down = true;
+    await Promise.allSettled([cs.edit('dns.dot', false), cs.edit('dns.local_domain', 'lan')]);
+    down = false;
+    await cs.resolveEdit(true);
+    expect(live.cfg().dns).toMatchObject({ dot: false, local_domain: 'lan' });
+    expect(cs.refused.peek()).toBeNull();
   });
 
   it('guards against mismatched, cyclic and malformed draft responses', async () => {
@@ -1032,13 +1090,79 @@ describe('configuration pages', () => {
 
   it('inspection and clients extras', async () => {
     m = await mountView('configuration', 'inspection');
-    await click(m.el, 'Approve exclusions');
-    expect(m.transport.callsTo('PUT', '/proxy/exclusions')).toHaveLength(1);
+    expect(text(m.el)).toContain('bank.example');
+    expect(text(m.el)).toContain('Filtering › Rules');
     m.dispose();
     m = await mountView('configuration', 'clients');
     expect(text(m.el)).toContain('http://192.168.1.1:8080/');
+  });
+
+  it('approving exclusions stages the approved catalogue in the draft, which Apply submits', async () => {
+    const live = liveDraft(DESIRED);
+    m = await mountView('configuration', 'inspection', live.responders);
+    const box = (): HTMLElement => (m as Mounted).el.querySelector('section[aria-label="Exclusions approval"]') as HTMLElement;
+    expect(text(box())).toContain('not approved');
+    await click(m.el, 'Approve exclusions');
+    expect(m.transport.callsTo('PUT', '/proxy/exclusions')).toHaveLength(0);
+    expect(live.cfg().exclusions).toMatchObject({ version: '1', approved_at: NOW, approved_by: 'op' });
+    expect(live.cfg().exclusions.entries.map((e) => e.category)).toEqual(['banking_finance', 'custom']);
+    expect(text(box())).toContain('Approved in the draft only. Use Plan and Apply');
+    expect(text(m.ctx.notify.el)).toContain('Exclusions approved in the draft');
+    // One draft holds the approval and the other edits, and is applied.
+    await m.ctx.config.edit('ids.mode', 'ips');
+    expect(live.cfg()).toMatchObject({ ids: { mode: 'ips' }, exclusions: { approved_by: 'op' } });
+    await click(m.el, 'Apply');
+    await answerDialog();
+    const sent = m.transport.calls.filter((c) => c.method === 'POST' && c.path.endsWith('/apply'));
+    expect(sent.map((c) => c.path)).toEqual(['/config/drafts/12/apply']);
+  });
+
+  it('approves the entries edited in the draft, and refuses domains the controller would refuse', async () => {
+    const entry = (name: string) => ({ category: 'custom' as const, target: { kind: 'domain' as const, name }, reason: 'r' });
+    const live = liveDraft({ ...DESIRED, exclusions: { version: '', entries: [entry('localhost')], approved_at: null, approved_by: null } });
+    m = await mountView('configuration', 'inspection', live.responders);
+    await click(m.el, 'Approve exclusions');
+    expect(text(m.ctx.notify.el)).toContain('Correct these domains before approving: localhost');
+    expect(live.cfg().exclusions.approved_at).toBeNull();
+    await m.ctx.config.edit('exclusions.entries', [entry('*.bank.example')]);
+    m.ctx.store.session.set({ ...(m.transport.responses['GET /session'] as SessionInfo), user: 'alex' });
+    await click(m.el, 'Approve exclusions');
+    expect(live.cfg().exclusions).toEqual({ version: '1', entries: [entry('*.bank.example')], approved_at: NOW, approved_by: 'alex' });
+  });
+
+  it('the download page is switched in the draft for chosen networks', async () => {
+    const lan = newNet('LAN', '192.168.1.0/24', { kind: 'none' }, 0);
+    const vlan = { id: 10, net: newNet('IoT', '10.0.10.0/24', { kind: 'none' }, 0) };
+    const live = liveDraft({ ...DESIRED, lan: { untagged: lan, preserve_existing: false }, vlans: [vlan] });
+    m = await mountView('configuration', 'clients', live.responders);
+    expect(text(m.el)).toContain('(none: disabled)');
+    await click(m.el, 'Enable download page');
+    await answerDialog({});
+    expect(text(openDialog() as HTMLElement)).toContain('Select at least one network.');
+    await answerDialog({ net1: true });
+    expect(openDialog()).toBeNull();
+    expect(live.cfg().enroll_page.enabled_networks).toEqual(['IoT']);
+    expect(text(m.el)).toContain('Changed in the draft only. Use Plan and Apply');
     await click(m.el, 'Disable download page');
-    expect(m.transport.callsTo('PUT', '/ca/download-page')[0]?.body).toEqual({ enabled: false, networks: [], auto_disable_hours: null });
+    expect(live.cfg().enroll_page.enabled_networks).toEqual([]);
+    await click(m.el, 'Enable download page');
+    await answerDialog({}, false);
+    expect(live.cfg().enroll_page.enabled_networks).toEqual([]);
+    expect(m.transport.callsTo('PUT', '/ca/download-page')).toHaveLength(0);
+  });
+
+  it('the download page needs a network, and explains an automatic disable', async () => {
+    m = await mountView('configuration', 'clients', liveDraft(DESIRED).responders);
+    await click(m.el, 'Enable download page');
+    expect(openDialog()).toBeNull();
+    expect(text(m.ctx.notify.el)).toContain('Add a network before enabling the download page');
+    m.dispose();
+    const on = { ...DESIRED, enroll_page: { ...DESIRED.enroll_page, enabled_networks: ['LAN'] } };
+    m = await mountView('configuration', 'clients', {
+      ...liveDraft(on).responders,
+      'GET /ca/download-page': { enabled: false, networks: ['LAN'], port: 8080, urls: [], disable_at: null, downloads: 0 },
+    });
+    expect(text(m.el)).toContain('for example after the automatic disable');
   });
 
   it('CA: package export, rotation and compromise with typed confirmation', async () => {
@@ -1443,7 +1567,7 @@ describe('setup wizard', () => {
       }
       if (WIZARD_STEPS[i]?.id === 'exclusions') {
         await click(m.el, 'Approve exclusions');
-        expect(m.transport.callsTo('PUT', '/proxy/exclusions')).toHaveLength(1);
+        expect(m.transport.callsTo('PATCH', '/config/drafts').at(-1)?.body).toMatchObject({ patch: { exclusions: { version: '1', approved_at: NOW, approved_by: 'op' } } });
       }
     }
     expect((button(m.el, 'Next')).disabled).toBe(true);
@@ -1463,6 +1587,51 @@ describe('setup wizard', () => {
     // Jump directly to a step.
     await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'WAN');
     expect(text(m.el)).toContain('Step 4 of 17: WAN');
+  });
+
+  it('fail-open needs the disclosures and the typed phrase; the exclusions are approved in the same draft', async () => {
+    const live = liveDraft(DESIRED);
+    m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: null, activation: null, setup_mode: false, os_supported: true }, ...live.responders }, unconfigured);
+    const step = (label: string): Promise<void> => click((m as Mounted).el.querySelector('.wizard-steps') as HTMLElement, label);
+    await step('Failure policy');
+    // The policy itself cannot be picked without the acknowledgement.
+    expect((m.el.querySelector('select[data-path="failure.policy"]') as HTMLSelectElement | null)?.disabled ?? true).toBe(true);
+    await click(m.el, 'Select fail-open');
+    await answerDialog({}, false);
+    await click(m.el, 'Select fail-open');
+    await answerDialog({ absent_protections: true, explicit_proxy_unavailable: true, confirmation: 'fail open' });
+    expect(openDialog()).not.toBeNull();
+    await answerDialog({}, false);
+    await click(m.el, 'Select fail-open');
+    await answerDialog({ absent_protections: true, confirmation: PHRASES.failOpen });
+    expect(text(m.ctx.notify.el)).toContain('every disclosure must be acknowledged');
+    expect(live.cfg().failure.policy).toBe('fail_closed');
+    await click(m.el, 'Select fail-open');
+    await answerDialog({ absent_protections: true, explicit_proxy_unavailable: true, confirmation: PHRASES.failOpen });
+    expect(live.cfg().failure).toEqual({ policy: 'fail_open', disclosures_acknowledged: ['absent_protections', 'explicit_proxy_unavailable'], acknowledged_at: NOW, acknowledged_by: 'op' });
+    await step('Exclusions approval');
+    await click(m.el, 'Approve exclusions');
+    expect(text(m.el)).toContain('Approved in the draft only. Activate at the end of the setup');
+    expect(live.cfg()).toMatchObject({ failure: { policy: 'fail_open' }, exclusions: { approved_at: NOW } });
+    await step('Failure policy');
+    await click(m.el, 'Select fail-closed');
+    expect(live.cfg().failure).toEqual({ policy: 'fail_closed', disclosures_acknowledged: [] });
+    expect(m.transport.calls.some((c) => c.method === 'PUT')).toBe(false);
+  });
+
+  it('offers no IDS approval before there is an inventory', async () => {
+    m = await mountView(
+      'configuration',
+      'setup',
+      {
+        'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: null, activation: null, setup_mode: false, os_supported: true },
+        'GET /ids/inventory': { mode: 'ids', version: '', rules: [], pending_review: 0 },
+      },
+      unconfigured,
+    );
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'IDS inventory approval');
+    expect(text(m.el)).toContain('There is nothing to approve yet.');
+    expect([...m.el.querySelectorAll('button')].some((b) => b.textContent === 'Approve inventory as listed')).toBe(false);
   });
 
   it('in setup mode only chooses the runtime root, checks the OS and installs the service', async () => {

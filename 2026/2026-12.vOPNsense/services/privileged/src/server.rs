@@ -32,7 +32,7 @@ use crate::error::OpError;
 use crate::exec::Executor;
 use crate::journal::{Journal, Redactor};
 use crate::neighbor::NeighborAnnouncer;
-use crate::ops::{Accounts, Clock, OpContext};
+use crate::ops::{Accounts, Clock, GuardAtStart, OpContext};
 use crate::safedir::{check_private_tree, ensure_private_dir};
 use crate::state::{AdmissionStore, StateError};
 use async_trait::async_trait;
@@ -108,6 +108,9 @@ pub enum BootGuardStatus {
     Absent,
     /// The guard is loaded.
     Applied,
+    /// The controller released the guard since this boot, so this start (an
+    /// upgrade, a crash) did not load it again.
+    Released,
     /// The guard could not be applied; the controller must not start the
     /// guest (the failure is also in the journal as op `boot_guard`).
     Failed(String),
@@ -267,20 +270,26 @@ impl Helper {
         &self.ctx
     }
 
-    /// Re-applies the persisted boot guard table (design 4.2). The result
-    /// is kept ([`Helper::boot_guard_status`]) and journaled as op
+    /// Re-applies the persisted boot guard table (design 4.2), unless the
+    /// controller released it since this boot; returns whether it was
+    /// loaded. The result is kept ([`Helper::boot_guard_status`]) and journaled as op
     /// `boot_guard` (outcome `applied` or `failed`), so the controller can
     /// see a failure through `ReadJournal` and keep the guest stopped.
     pub async fn apply_boot_guard(&self) -> Result<bool, OpError> {
         let _g = self.network_lock.lock().await;
         let result = crate::ops::apply_boot_guard(&self.ctx).await;
         let (status, outcome, detail) = match &result {
-            Ok(true) => (
+            Ok(GuardAtStart::Applied) => (
                 BootGuardStatus::Applied,
                 JournalOutcome::Applied,
                 "boot guard applied".to_owned(),
             ),
-            Ok(false) => (
+            Ok(GuardAtStart::Released) => (
+                BootGuardStatus::Released,
+                JournalOutcome::Applied,
+                "boot guard not loaded: released since this boot".to_owned(),
+            ),
+            Ok(GuardAtStart::Absent) => (
                 BootGuardStatus::Absent,
                 JournalOutcome::Applied,
                 "no persisted boot guard".to_owned(),
@@ -295,7 +304,7 @@ impl Helper {
             *g = status;
         }
         self.journal_event("boot", "boot_guard", outcome, &detail);
-        result
+        result.map(|g| g == GuardAtStart::Applied)
     }
 
     /// Outcome of the last [`Helper::apply_boot_guard`].

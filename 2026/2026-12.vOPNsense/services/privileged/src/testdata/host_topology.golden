@@ -78,7 +78,43 @@ ConfigureWithoutCarrier=yes
 
 [Link]
 RequiredForOnline=no
+==> 90-vopnsense-vm-lan.network <==
+# Managed by vOPNsense (vopnsense-privileged). Do not edit.
+[Match]
+Name=vop-lan
+
+[Network]
+Bridge=br-lan
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+ConfigureWithoutCarrier=yes
+
+[Link]
+RequiredForOnline=no
+
+[BridgeVLAN]
+VLAN=20
+
+[BridgeVLAN]
+VLAN=30
+
+[BridgeVLAN]
+PVID=1
+EgressUntagged=1
+==> 90-vopnsense-vm-wan.network <==
+# Managed by vOPNsense (vopnsense-privileged). Do not edit.
+[Match]
+Name=vop-wan
+
+[Network]
+Bridge=br-wan
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+ConfigureWithoutCarrier=yes
+
+[Link]
+RequiredForOnline=no
 ==> 90-vopnsense-unmanaged.conf <==
 # Managed by vOPNsense (vopnsense-privileged). Do not edit.
 [keyfile]
-unmanaged-devices+=interface-name:enp1s0;interface-name:enp2s0;interface-name:br-wan;interface-name:br-lan
+unmanaged-devices+=interface-name:enp1s0;interface-name:enp2s0;interface-name:br-wan;interface-name:br-lan;interface-name:vop-wan;interface-name:vop-lan

@@ -220,6 +220,58 @@ fn apply_image_retention(root: &Path, in_use: &Path, cfg: &DesiredConfig, report
     }
 }
 
+/// [`Provisioner::ensure_disks`] over a command runner.
+async fn ensure_disks_with(
+    runner: &dyn vop_virt::command::CommandRunner,
+    paths: &vop_virt::domain_xml::DiskPaths,
+    resources: &VmResources,
+    running: bool,
+    report: &Reporter,
+) -> Result<(), String> {
+    use vop_domain::Bytes;
+    use vop_virt::disks;
+    let err = |e: vop_virt::VirtError| e.to_string();
+    let want = resources.cache_disk;
+    if want.get() > 0 {
+        match std::fs::metadata(&paths.cache) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let plan = disks::plan_cache_disk_create(&paths.cache, want).map_err(err)?;
+                disks::execute_plan(runner, &plan).await.map_err(err)?;
+                report("cache disk created".into());
+            }
+            Err(e) => return Err(format!("{}: {e}", paths.cache.display())),
+            Ok(m) if !running && Bytes(m.len()) < want => {
+                let plan = disks::plan_cache_disk_growth(&paths.cache, Bytes(m.len()), want, None)
+                    .map_err(err)?;
+                disks::execute_plan(runner, &plan).await.map_err(err)?;
+                report(format!("cache disk grown to {}", want.human()));
+            }
+            Ok(_) => {}
+        }
+    }
+    if running {
+        return Ok(());
+    }
+    let cmd = disks::image_info_command(&paths.system).map_err(err)?;
+    let out = runner
+        .run(&cmd)
+        .await
+        .and_then(|o| o.into_result(&cmd.program))
+        .map_err(err)?;
+    let info = disks::parse_image_info(&out.stdout).map_err(err)?;
+    if let Some(plan) =
+        disks::plan_system_disk_growth(&paths.system, info.virtual_size, resources.system_disk)
+            .map_err(err)?
+    {
+        disks::execute_plan(runner, &plan).await.map_err(err)?;
+        report(format!(
+            "system disk grown to {}",
+            resources.system_disk.human()
+        ));
+    }
+    Ok(())
+}
+
 /// Image, disks and guest provisioning through `vop-opnsense` and
 /// `vop-virt`.
 #[derive(Debug)]
@@ -327,15 +379,26 @@ impl Provisioner for SysProvisioner {
                 .map_err(|e| e.to_string())?;
             report("system disk created".into());
         }
-        if resources.cache_disk.get() > 0 && !paths.cache.exists() {
-            let plan = disks::plan_cache_disk_create(&paths.cache, resources.cache_disk)
-                .map_err(|e| e.to_string())?;
-            disks::execute_plan(&runner, &plan)
-                .await
-                .map_err(|e| e.to_string())?;
-            report("cache disk created".into());
-        }
-        Ok(())
+        // Also covers disks left by an earlier attempt with other sizes.
+        self.ensure_disks(root, resources, false, report).await
+    }
+
+    async fn ensure_disks(
+        &self,
+        root: &Path,
+        resources: &VmResources,
+        running: bool,
+        report: Reporter,
+    ) -> Result<(), String> {
+        let paths = vop_virt::domain_xml::DiskPaths::under_runtime_root(root);
+        ensure_disks_with(
+            &vop_virt::sys::process::TokioCommandRunner,
+            &paths,
+            resources,
+            running,
+            &report,
+        )
+        .await
     }
 
     async fn bootstrap(
@@ -483,6 +546,71 @@ mod tests {
                 nic_probe: Arc::new(vop_host::nics::FakeNicProbe::new()),
             },
         }
+    }
+
+    /// A cache disk approved after activation is created, disks grow to
+    /// the approved sizes and never shrink (VM-004).
+    #[tokio::test]
+    async fn disks_follow_the_approved_resources() {
+        use vop_domain::Bytes;
+        use vop_virt::command::CommandOutput;
+        use vop_virt::disks::{FALLOCATE, LN, QEMU_IMG, RM};
+        let dir = tempfile::tempdir().expect("tmp");
+        let paths = vop_virt::domain_xml::DiskPaths::under_runtime_root(dir.path());
+        let (sys, cache) = (
+            paths.system.display().to_string(),
+            paths.cache.display().to_string(),
+        );
+        let tmp = format!("{cache}.partial");
+        let report: Reporter = Arc::new(|_| {});
+        let ok = || CommandOutput::ok("");
+        let mut want = VmResources {
+            system_disk: Bytes::from_gib(60),
+            cache_disk: Bytes::from_gib(1),
+            ..VmResources::default()
+        };
+        let gib = (1_u64 << 30).to_string();
+        let info = |gib: u64| {
+            CommandOutput::ok(format!(
+                r#"{{"virtual-size": {}, "actual-size": 1, "format": "qcow2"}}"#,
+                gib << 30
+            ))
+        };
+        let create = |r: &vop_virt::fake::ScriptedRunner| {
+            r.expect(&[RM, "-f", &tmp], ok());
+            r.expect(&[FALLOCATE, "-l", &gib, &tmp], ok());
+            r.expect(&[LN, "-T", &tmp, &cache], ok());
+            r.expect(&[RM, "-f", &tmp], ok());
+        };
+        // Running VM: only the missing file is created.
+        let r = vop_virt::fake::ScriptedRunner::new();
+        create(&r);
+        ensure_disks_with(&r, &paths, &want, true, &report)
+            .await
+            .expect("running");
+        assert_eq!(r.remaining(), 0);
+        // Stopped VM: a short cache disk and the system disk grow.
+        std::fs::create_dir_all(paths.cache.parent().expect("dir")).expect("dir");
+        std::fs::write(&paths.cache, b"short").expect("cache");
+        let r = vop_virt::fake::ScriptedRunner::new();
+        r.expect(&[FALLOCATE, "-l", &gib, &cache], ok());
+        let argv = vop_virt::disks::image_info_command(&paths.system).expect("info");
+        r.expect(&argv.argv(), info(40));
+        let size = (60_u64 << 30).to_string();
+        r.expect(&[QEMU_IMG, "resize", "-f", "qcow2", &sys, &size], ok());
+        ensure_disks_with(&r, &paths, &want, false, &report)
+            .await
+            .expect("grow");
+        assert_eq!(r.remaining(), 0);
+        // Smaller approved sizes change nothing.
+        want.cache_disk = Bytes::ZERO;
+        want.system_disk = Bytes::from_gib(40);
+        let r = vop_virt::fake::ScriptedRunner::new();
+        r.expect(&argv.argv(), info(60));
+        ensure_disks_with(&r, &paths, &want, false, &report)
+            .await
+            .expect("no shrink");
+        assert_eq!(r.remaining(), 0);
     }
 
     /// NET-009: the host routes come from `ip -j route` run as `tools::IP`;
