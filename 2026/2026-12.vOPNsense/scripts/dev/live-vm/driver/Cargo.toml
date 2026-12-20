@@ -35,14 +35,13 @@ async-trait = "0.1.92"
 # The controller handlers take axum extractors (the product lock's axum).
 axum = "0.8.9"
 sha2 = "0.11.3"
-# The product workspace's reqwest (root Cargo.toml: version "*", locked at
-# 0.13.x, features rustls/json/stream/http2), pinned to its minor here.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2"] }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# Match the product workspace's reqwest version and features.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream", "http2"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 anyhow = "1.0.105"
 hex = "0.4.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros"] }
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }

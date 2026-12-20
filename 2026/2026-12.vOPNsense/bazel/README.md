@@ -17,9 +17,9 @@ vOPNsense (DEV-005). This folder holds everything Bazel needs besides the root
 
 ## Versions in use
 
-* Bazel **9.3.3** (latest release of the current LTS major, `.bazelversion`).
-* Bzlmod modules: `rules_rust` 0.75.0 (with `crate_universe`), `platforms`
-  1.1.0, `rules_cc` 0.2.30, `rules_shell` 0.10.0, `rules_pkg` 1.4.0,
+* Bazel **9.4.0** (latest release of the current LTS major, `.bazelversion`).
+* Bzlmod modules: `rules_rust` 0.76.1 (with `crate_universe`), `platforms`
+  1.1.0, `rules_cc` 0.2.31, `rules_shell` 0.10.0, `rules_pkg` 1.4.0,
   `bazel_skylib` 1.9.2. `MODULE.bazel.lock` is committed.
 * Rust **1.100.1**, edition 2024, targets `x86_64-unknown-linux-gnu` and
   `x86_64-unknown-freebsd` (the same version is pinned in `rust-toolchain.toml`

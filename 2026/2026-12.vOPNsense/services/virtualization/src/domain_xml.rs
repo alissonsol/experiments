@@ -316,7 +316,7 @@ type Attrs<'a> = &'a [(&'a str, &'a str)];
 impl Xml {
     fn new() -> Self {
         Xml {
-            w: Writer::new_with_indent(Vec::new(), b' ', 2),
+            w: Writer::new_with_indent(Vec::new(), ' ', 2),
         }
     }
 
