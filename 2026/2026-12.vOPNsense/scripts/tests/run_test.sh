@@ -5,8 +5,8 @@
 # run.sh: options, exit 78 without a successful build, delegation to
 # dist/current/bin/vopnsensectl open-gui (argv and environment), the native
 # default in a graphical session, the sg re-run for a session that lacks the
-# operators' group, the untested-build warning and --skeleton. Uses a scratch copy of run.sh with a
-# fake dist/current and a stub vopnsensectl.
+# operators' group, release mismatch and authorized upgrades, the untested
+# warning and --skeleton. All installations and commands are fixtures.
 # shellcheck shell=bash disable=SC2329
 
 mk_run_root() {
@@ -19,7 +19,8 @@ mk_run_root() {
   printf '#!/usr/bin/env bash\nexit 2\n' > "$TEST_TMP/bin/getent"
   chmod 0755 "$TEST_TMP/bin/getent"
   export PATH="$TEST_TMP/bin:$PATH"
-  unset VOPNSENSE_RUN_SG
+  export VOP_INSTALLED_PREFIX="$TEST_TMP/opt/current"
+  unset VOPNSENSE_RUN_SG VOPNSENSE_API_SOCK VOP_UPGRADE_FROM DISPLAY WAYLAND_DISPLAY
 }
 
 # mk_admin_group MEMBERS PROCESS_GROUPS: stub getent, id and sg. The group
@@ -59,6 +60,10 @@ mk_current() {
 printf 'argv=%s\n' "\$*" >> "$TEST_TMP/ctl.log"
 printf 'release=%s\n' "\$VOPNSENSE_RELEASE_DIR" >> "$TEST_TMP/ctl.log"
 printf 'project=%s\n' "\$VOPNSENSE_PROJECT_DIR" >> "$TEST_TMP/ctl.log"
+if [[ "\$*" == "operations list" ]]; then
+  [[ "\$VOPNSENSE_API_SOCK" == /run/vopnsense/api.sock ]] || exit 69
+  cat "$TEST_TMP/operations.json" || exit 69
+fi
 exit ${1:-0}
 STUB
   chmod 0755 "$rel/bin/vopnsensectl"
@@ -75,6 +80,7 @@ test_help_and_usage_errors() {
   assert_rc 64 "$R/run.sh" --native --browser
   assert_contains "$OUT" "mutually exclusive"
   assert_rc 64 "$R/run.sh" --skeleton --native
+  assert_rc 64 "$R/run.sh" --skeleton --upgrade-service
   assert_rc 64 "$R/run.sh" --skeleton -- x
 }
 
@@ -184,6 +190,123 @@ test_warns_about_untested_build() {
   printf '{"tests":"run"}\n' > "$REL/BUILD_INFO"
   assert_rc 0 "$R/run.sh"
   assert_not_contains "$OUT" "UNTESTED"
+}
+
+# Exercise the real wrapper. A fake pkexec copies only the test release and
+# changes the scratch symlink, matching an installed upgrade.
+mk_older_install() {
+  mk_run_root
+  mk_current
+  mkdir -p "$R/scripts/host" "$R/scripts/lib"
+  cp "$PROJECT/scripts/host/install-service.sh" "$R/scripts/host/"
+  cp "$PROJECT/scripts/lib/common.sh" "$R/scripts/lib/"
+  fake_cmd "$REL/libexec/vopnsense-install" 99
+  printf '{"version":"0.1.0","release":"%s","tests":"run"}\n' "${REL##*/}" > "$REL/BUILD_INFO"
+  printf 'local manifest\n' > "$REL/SHA256SUMS"
+  OLD="$TEST_TMP/opt/releases/20261213T000000Z-abc"
+  mkdir -p "$OLD"
+  cp -a "$REL/." "$OLD/"
+  printf '{"version":"0.1.0","release":"%s","tests":"run"}\n' "${OLD##*/}" > "$OLD/BUILD_INFO"
+  printf 'installed manifest\n' > "$OLD/SHA256SUMS"
+  ln -s "$OLD" "$VOP_INSTALLED_PREFIX"
+  printf '{"operations":[{"state":"failed"},{"state":"succeeded"}]}\n' > "$TEST_TMP/operations.json"
+  fake_cmd "$TEST_TMP/bin/zenity" 1
+  fake_cmd "$TEST_TMP/bin/notify-send" 0
+  export VOP_PKEXEC="$TEST_TMP/bin/pkexec"
+  cat > "$VOP_PKEXEC" <<STUB
+#!/usr/bin/env bash
+set -eu
+printf '%s\n' "\$*" >> "$VOP_PKEXEC.log"
+[[ "\$*" == "$VOP_INSTALLED_PREFIX/libexec/vopnsense-install --release $REL --start" ]] || exit 99
+cp -a "$REL" "$TEST_TMP/opt/releases/"
+ln -sfn "$TEST_TMP/opt/releases/${REL##*/}" "$VOP_INSTALLED_PREFIX"
+STUB
+  chmod 0755 "$VOP_PKEXEC"
+}
+
+test_mismatch_warns_by_release_id_and_preserves_recovery() {
+  mk_older_install
+  assert_rc 0 "$R/run.sh" --browser
+  assert_contains "$OUT" "${OLD##*/}"
+  assert_contains "$OUT" "${REL##*/}"
+  assert_contains "$OUT" "--upgrade-service"
+  assert_line "$TEST_TMP/ctl.log" "argv=open-gui --browser"
+  DISPLAY=:0 assert_rc 0 "$R/run.sh" --native
+  assert_contains "$(cat "$TEST_TMP/bin/zenity.log")" "--default-cancel"
+  assert_line "$TEST_TMP/ctl.log" "argv=open-gui --native"
+  assert_not_contains "$(cat "$TEST_TMP/ctl.log")" "operations list"
+  assert_no_path "$VOP_PKEXEC.log"
+}
+
+test_upgrade_checked_installed_installer_and_rechecks_manifest() {
+  mk_older_install
+  assert_rc 0 "$R/run.sh" --upgrade-service --browser
+  assert_line "$TEST_TMP/ctl.log" "argv=operations list"
+  assert_line "$TEST_TMP/ctl.log" "argv=open-gui --browser"
+  assert_line "$VOP_PKEXEC.log" "$VOP_INSTALLED_PREFIX/libexec/vopnsense-install --release $REL --start"
+  DISPLAY=:0 assert_rc 0 "$R/run.sh"
+  assert_not_contains "$OUT" "WARNING"
+  assert_no_path "$TEST_TMP/bin/zenity.log"
+  assert_rc 0 "$R/run.sh" --upgrade-service
+  assert_contains "$OUT" "already installed"
+  printf 'different content\n' > "$VOP_INSTALLED_PREFIX/SHA256SUMS"
+  assert_rc 0 "$R/run.sh"
+  assert_contains "$OUT" "releases differ"
+  assert_eq "$(wc -l < "$VOP_PKEXEC.log")" 1
+}
+
+test_upgrade_graphical_acceptance_and_authorization_denied() {
+  mk_older_install
+  fake_cmd "$TEST_TMP/bin/zenity" 0
+  fake_cmd "$VOP_PKEXEC" 126
+  WAYLAND_DISPLAY=wayland-0 assert_rc 77 "$R/run.sh" --native
+  assert_contains "$(cat "$TEST_TMP/bin/zenity.log")" "Upgrade and restart"
+  assert_contains "$OUT" "upgrade failed"
+  assert_file "$VOP_PKEXEC.log"
+  assert_not_contains "$(cat "$TEST_TMP/ctl.log")" "open-gui"
+  assert_eq "$(readlink "$VOP_INSTALLED_PREFIX")" "$OLD"
+}
+
+test_upgrade_deferred_on_queued_running_or_unknown_operations() {
+  mk_older_install
+  local response
+  for response in '{"operations":[{"state":"running"}]}' '{"operations":[{"state":"queued"}]}' '{}' invalid; do
+    printf '%s\n' "$response" > "$TEST_TMP/operations.json"
+    assert_rc 75 "$R/run.sh" --upgrade-service
+    assert_contains "$OUT" "Upgrade deferred"
+  done
+  rm "$TEST_TMP/operations.json"
+  assert_rc 75 "$R/run.sh" --upgrade-service
+  assert_no_path "$VOP_PKEXEC.log"
+}
+
+test_upgrade_skips_custom_socket_missing_or_untested_installs() {
+  mk_older_install
+  VOPNSENSE_API_SOCK=@developer assert_rc 0 "$R/run.sh"
+  assert_not_contains "$OUT" "WARNING"
+  VOPNSENSE_API_SOCK=@developer assert_rc 78 "$R/run.sh" --upgrade-service
+  printf '{"tests":"skipped"}\n' > "$REL/BUILD_INFO"
+  assert_rc 78 "$R/run.sh" --upgrade-service
+  assert_contains "$OUT" "UNTESTED"
+  rm "$OLD/libexec/vopnsense-install"
+  assert_rc 0 "$R/run.sh"
+  assert_contains "$OUT" "missing or inaccessible"
+  assert_rc 78 "$R/run.sh" --upgrade-service
+  rm "$VOP_INSTALLED_PREFIX"
+  assert_rc 78 "$R/run.sh" --upgrade-service
+  assert_no_path "$VOP_PKEXEC.log"
+}
+
+test_upgrade_refuses_downgrade_and_stale_install_success() {
+  mk_older_install
+  fake_cmd "$VOP_PKEXEC" 0
+  assert_rc 78 "$R/run.sh" --upgrade-service
+  assert_contains "$OUT" "still differs"
+  mv "$OLD" "$TEST_TMP/opt/releases/20261215T000000Z-abc"
+  ln -sfn "$TEST_TMP/opt/releases/20261215T000000Z-abc" "$VOP_INSTALLED_PREFIX"
+  assert_rc 78 "$R/run.sh" --upgrade-service
+  assert_contains "$OUT" "installed build is newer"
+  assert_eq "$(wc -l < "$VOP_PKEXEC.log")" 1
 }
 
 test_skeleton_runs_tree_check_only() {

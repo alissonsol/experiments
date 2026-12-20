@@ -157,6 +157,7 @@ export class ConfigSession {
   private readonly incomplete = new Map<string, Incomplete>();
   readonly submitted = signal<{ id: string; draft: DraftView; kind: 'setup.activate' | 'config.apply' } | null>(null);
   readonly retry = signal<DraftView | null>(null);
+  private awaitingReplacement?: string;
   private pendingEdit: PendingEdit | null = null;
   private externalChanges = 0;
   private origin?: EditOrigin;
@@ -225,10 +226,10 @@ export class ConfigSession {
 
   /** Re-check the actual outcome before another change, including when
    * operation events were missed while the GUI was disconnected. */
-  async refreshSubmission(): Promise<Operation | undefined> {
+  async refreshSubmission(observed?: Operation): Promise<Operation | undefined> {
     const sent = this.submitted.peek();
     if (!sent) return;
-    const op = await this.api.operation(sent.id);
+    const op = observed ?? await this.api.operation(sent.id);
     if (sent !== this.submitted.peek()) return;
     if (!validOperation(op) || op.id !== sent.id || op.kind !== sent.kind) {
       throw new Error('Could not verify the operation result. Check Operations & events.');
@@ -254,6 +255,13 @@ export class ConfigSession {
     }
     if (sent !== this.submitted.peek()) return;
     if (generation !== this.loading) throw new Error('The configuration changed. Checking the result again.');
+    // The operation can finish just before the failure hook links the
+    // replacement. Give it one more poll before offering a local copy.
+    if (sent.kind === 'setup.activate' && replacement?.id === sent.draft.id &&
+      ['approved', 'applying', 'failed', 'rolled_back'].includes(replacement.status) && this.awaitingReplacement !== sent.id) {
+      this.awaitingReplacement = sent.id;
+      throw new Error('Checking for a recovered setup draft…');
+    }
     batch(() => {
       // Activation can have already saved an unapproved replacement. Only
       // use a linked successor, never a separate proposal on the same base.
@@ -599,6 +607,8 @@ export class ConfigSession {
     const current = this.draft.peek();
     if (!current || p?.draft !== current.id || p.base !== current.base
       || typeof p.plan_hash !== 'string' || !p.plan_hash.trim() || typeof p.requires_approval !== 'boolean'
+      || (p.host_access !== undefined && (!Array.isArray(p.host_access) || !p.host_access.every(a =>
+        typeof a?.id === 'string' && typeof a.message === 'string' && typeof a.ack_required === 'boolean' && ['warning', 'note'].includes(a.level))))
       || !Array.isArray(p.diff) || !p.diff.every(d => typeof d?.path === 'string')
       || !Array.isArray(p.steps) || !p.steps.every(s => typeof s?.name === 'string' && typeof s.description === 'string'
         && ['none', 'reload', 'brief_interruption', 'forwarding_interruption', 'host_network'].includes(s.impact))) {

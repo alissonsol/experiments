@@ -129,7 +129,9 @@ cd ~/git/vOPNsense
      missing prerequisites through the privileged helper, collects the
      network, failure-policy, IDS, exclusion, CA, cache/AV and telemetry
      settings (setup-mode entries are not carried over), and
-  4. runs activation after you type `ACTIVATE`.
+  4. runs activation after you type `ACTIVATE`. Stay in Setup for any
+     separate approval. If access to the host is at risk, use a local
+     console or an independent connection before approving.
 
   Without a polkit agent (SSH login) run
   `scripts/host/install-service.sh --runtime-root <path> --start` in a
@@ -147,9 +149,12 @@ same session: it runs itself through `sg vopnsense-admin` until your next
 login.
 
 On an existing installation, [update the installed release](docs/operations.md#23-update-an-existing-installation)
-before making network changes. `./run.sh` alone does not update the GUI,
-controller or privileged helper. Configuration edits save automatically to a
-draft. Review the plan and confirm before applying changes.
+before making network changes. When releases differ, `./run.sh` warns you
+and offers an upgrade. Wait for operations to finish, quit the GUI from the
+tray and choose **Upgrade and restart** or run `./run.sh --upgrade-service`.
+The installer asks for administrator authentication. Configuration edits
+save automatically to a draft. Review the plan and confirm before applying
+changes.
 
 The full procedure, including installation, activation, day-2 operations,
 backups, updates and uninstallation, is in

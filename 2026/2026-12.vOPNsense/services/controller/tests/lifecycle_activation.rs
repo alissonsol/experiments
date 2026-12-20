@@ -210,6 +210,143 @@ async fn host_advisories_do_not_block_activation() {
 }
 
 #[tokio::test]
+async fn plan_samples_access_for_its_own_roles_without_freezing_host_facts() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    let cfg = valid_config();
+    let (id, hash) = h.planned_draft(cfg.clone()).await.expect("plan");
+    let mut newer = cfg.clone();
+    std::mem::swap(&mut newer.interfaces.wan, &mut newer.interfaces.lan);
+    h.planned_draft(newer).await.expect("newer draft");
+    h.fakes.host.set_advisories(
+        vec![
+            advisory("access.no_admin_path", HostAdvisoryLevel::Warning, true),
+            advisory(
+                "access.role_nic_default_route",
+                HostAdvisoryLevel::Warning,
+                false,
+            ),
+            advisory("access.oob_console", HostAdvisoryLevel::Note, false),
+            advisory("firewall.ufw", HostAdvisoryLevel::Warning, false),
+        ],
+        vec![],
+    );
+    let path = format!("/config/drafts/{}/plan", id.0);
+    let (status, plan) = h.call("POST", &path, None).await;
+    assert_eq!(status, 200, "{plan}");
+    assert_eq!(plan["plan_hash"], hash);
+    assert_eq!(plan["host_access"].as_array().map(Vec::len), Some(2));
+    assert_eq!(plan["host_access"][0]["ack_required"], true);
+    assert_eq!(
+        plan["host_access"][1]["id"],
+        "access.role_nic_default_route"
+    );
+    assert_eq!(
+        h.fakes.host.advisory_roles(),
+        Some(vopnsensed::areas::lifecycle::support::roles(Some(&cfg)))
+    );
+    h.fakes.host.set_advisories(vec![], vec![]);
+    let (_, refreshed) = h.call("POST", &path, None).await;
+    assert_eq!(refreshed["host_access"], serde_json::json!([]));
+    assert_eq!(refreshed["plan_hash"], hash);
+    h.ctx().areas.lifecycle.stop();
+}
+
+#[tokio::test]
+async fn dismissed_notice_leaves_the_exact_approval_pending_until_expiry_and_retry() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    h.runtime_root(&dir.path().join("root")).expect("root");
+    let (draft, plan_hash) = h.planned_draft(valid_config()).await.expect("draft");
+    // Conditions changed between review and activation.
+    h.fakes.host.set_advisories(
+        vec![advisory(
+            "access.no_admin_path",
+            HostAdvisoryLevel::Warning,
+            true,
+        )],
+        vec![],
+    );
+    let (status, accepted) = h
+        .call(
+            "POST",
+            "/setup/activate",
+            Some(serde_json::json!({
+                "draft": draft, "plan_hash": plan_hash, "confirmation": "ACTIVATE"
+            })),
+        )
+        .await;
+    assert_eq!(status, 202, "{accepted}");
+    let id = h.ctx().setup.read().activation.expect("activation");
+    assert!(
+        h.until(3, |h| h
+            .ctx()
+            .ops
+            .get(id)
+            .expect("read")
+            .is_some_and(|o| o.pending_approval_id.is_some()))
+            .await
+    );
+    let approval = h.ctx().approvals.pending().pop().expect("decision");
+    let notice = h
+        .ctx()
+        .attention
+        .unacknowledged()
+        .expect("notices")
+        .pop()
+        .expect("notice");
+    let (status, _) = h
+        .call("POST", &format!("/attention/{}/ack", notice.id), None)
+        .await;
+    assert_eq!(status, 200);
+    let (_, running) = h.call("GET", &format!("/operations/{id}"), None).await;
+    assert_eq!(running["pending_approval_id"], approval.id.to_string());
+    assert!(
+        running["message"]
+            .as_str()
+            .expect("message")
+            .contains("Waiting for approval")
+    );
+    assert_eq!(h.ctx().approvals.pending().len(), 1);
+    h.app.clock.advance_ms(301_000);
+    let op = h.wait_op(&accepted).await.expect("expired");
+    assert!(op.pending_approval_id.is_none());
+    assert!(
+        op.steps[1]
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("expired"))
+    );
+    assert!(!h.priv_ops().iter().any(|o| o == "capture_host_network"));
+    assert!(!h.vm_running());
+    assert!(
+        h.until(2, |h| h.ctx().open_draft().expect("draft").is_some())
+            .await
+    );
+    let retry = h.ctx().open_draft().expect("draft").expect("retry");
+    assert_ne!(retry, draft);
+    // Discard the volatile pointer just as a restart would.
+    h.ctx().setup.write().activation = None;
+    assert_eq!(
+        h.ctx().setup_status().expect("reopened").activation,
+        Some(id)
+    );
+    h.ctx().setup.write().activation = Some(id);
+    let (status, _) = h
+        .call("POST", &format!("/config/drafts/{}/discard", retry.0), None)
+        .await;
+    assert_eq!(status, 200);
+    let fresh = h.ctx().setup_status().expect("reset");
+    assert!(fresh.draft.is_none() && fresh.activation.is_none());
+    assert!(vopnsensed::areas::lifecycle::support::host_check_config(h.ctx()).is_none());
+    h.ctx().areas.lifecycle.stop();
+}
+
+#[tokio::test]
 async fn host_administration_path_is_acknowledged_before_the_host_changes() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path(), Mode::Normal)
@@ -229,6 +366,7 @@ async fn host_administration_path_is_acknowledged_before_the_host_changes() {
         .expect("activate");
     let seen = d.await.expect("join");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(op.pending_approval_id.is_none());
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0]["kind"], "activation");
     assert_eq!(seen[0]["disruptive"], true, "typed APPROVE");

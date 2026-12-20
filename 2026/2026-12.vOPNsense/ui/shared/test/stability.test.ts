@@ -2,7 +2,7 @@
 // COPYRIGHT (c) 2026 by Alisson Sol et al.
 // GUID 4266311f-ed07-40d7-9646-fd0772209c7c
 // DOM stability under the one-second clock and periodic reloads (design
-// 21.1, 21.3): the focused attention Acknowledge button survives clock
+// 21.1, 21.3): the focused Dismiss notification button survives clock
 // ticks and other items arriving (keyboard Enter stays usable); approval
 // buttons keep their pending state while a decision is in flight; loaded
 // content (e.g. update selection checkboxes) is not rebuilt by ticks or
@@ -52,7 +52,7 @@ describe('attention banner stability', () => {
     return { store, ctrl, transport, b };
   }
 
-  it('keeps the focused Acknowledge button across clock ticks and new items; Enter then acknowledges', async () => {
+  it('keeps the focused Dismiss notification button across clock ticks and new items; Enter then acknowledges', async () => {
     const { store, ctrl, transport, b } = banner();
     store.upsertAttention(attentionItem('1'));
     const btn = b.el.querySelector('button.ack[data-id="1"]') as HTMLButtonElement;

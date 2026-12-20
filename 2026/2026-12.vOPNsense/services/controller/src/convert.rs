@@ -248,6 +248,7 @@ pub fn operation_from_storage(r: &rec::Operation) -> Operation {
         started_at: Some(from_odt(r.started_at)),
         ended_at: r.ended_at.map(from_odt),
         message: r.message.clone(),
+        pending_approval_id: None,
         rollback: None,
         requested_by: parse_actor(&r.requested_by),
     }

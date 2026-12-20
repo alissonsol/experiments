@@ -43,6 +43,16 @@ is attributed to the operator's uid in the audit log.
 - All endpoints are under `/api/v1` and use JSON.
 - Long-running requests answer `202` with `{operation_id}`. Follow them with
   `GET /operations/{id}` or the SSE stream.
+- A running operation and its progress events can carry
+  `pending_approval_id`. Match this ID to `GET /approvals` for the decision,
+  impact and expiry. Dismissing an attention item leaves the decision open.
+- `POST /config/drafts/{id}/plan` returns `host_access` for that revision's
+  WAN and LAN roles. An empty array means the check returned no access
+  warnings. Older controllers omit this field. These live warnings remain
+  outside the stored plan and its hash. Activation checks the host again.
+- After a failed activation, `GET /setup/status` can return both the
+  replacement `draft` and the failed `activation` ID. Fetch the operation for
+  step details and obtain a fresh approval before retrying.
 - Errors use the contract error body: a code, a message and validation
   `issues` with field paths. Common statuses: `409` (conflict, with a
   three-way diff for stale drafts), `422` (validation), `428` (a separate

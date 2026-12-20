@@ -53,7 +53,15 @@ rel="$(vop_release_dir)" || vop_die "$VOP_EX_CONFIG" "No successful build. Run .
 # The physical release directory: its name is the release id.
 rel="$(cd -- "$rel" && pwd -P)"
 [[ -x "$rel/libexec/vopnsense-install" ]] || vop_die "$VOP_EX_CONFIG" "the current build has no libexec/vopnsense-install; run ./build.sh"
-if [[ -x "$VOP_INSTALLED_PREFIX/libexec/vopnsense-install" ]]; then
+if [[ -n "${VOP_UPGRADE_FROM:-}" ]]; then
+  # run.sh displayed both releases before the operator accepted the restart.
+  # Reject a concurrent build/upgrade or removal rather than changing the
+  # selected release or falling back to a first installation.
+  [[ "$rel" == "${VOPNSENSE_RELEASE_DIR:-}" && "$VOP_UPGRADE_FROM" -ef "$VOP_INSTALLED_PREFIX" ]] ||
+    vop_die "$VOP_EX_TEMPFAIL" "the selected releases changed; run ./run.sh again"
+  installer="$VOP_INSTALLED_PREFIX/libexec/vopnsense-install"
+  [[ -x "$installer" ]] || vop_die "$VOP_EX_CONFIG" "cannot run the installed installer"
+elif [[ -x "$VOP_INSTALLED_PREFIX/libexec/vopnsense-install" ]]; then
   installer="$VOP_INSTALLED_PREFIX/libexec/vopnsense-install"
 else
   installer="$rel/libexec/vopnsense-install"

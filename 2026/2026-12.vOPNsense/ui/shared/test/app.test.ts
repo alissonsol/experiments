@@ -257,7 +257,7 @@ describe('app shell', () => {
     const banner = s.root.querySelector('.attention') as HTMLElement | null;
     expect(banner).not.toBeNull();
     expect(s.audio.started).toBeGreaterThan(0);
-    await click(s.root, 'Acknowledge');
+    await click(s.root, 'Dismiss notification');
     expect(s.transport.callsTo('POST', '/attention/att1/ack')).toHaveLength(1);
   });
 });

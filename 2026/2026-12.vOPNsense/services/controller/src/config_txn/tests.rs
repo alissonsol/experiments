@@ -17,6 +17,7 @@ struct Fx {
     _dir: tempfile::TempDir,
     txn: ConfigTxn,
     ops: Arc<OpsEngine>,
+    clock: Arc<ManualClock>,
 }
 
 fn fx() -> Fx {
@@ -50,11 +51,12 @@ fn fx() -> Fx {
         attention,
         clock.clone(),
     ));
-    let txn = ConfigTxn::new(db, bus, clock, approvals, ops.clone());
+    let txn = ConfigTxn::new(db, bus, clock.clone(), approvals, ops.clone());
     Fx {
         _dir: dir,
         txn,
         ops,
+        clock,
     }
 }
 
@@ -547,7 +549,7 @@ async fn failed_activation_after_apply_keeps_one_editable_unapproved_retry() {
         );
 
         f.txn
-            .activation_failed(&operator(), first.id)
+            .activation_failed(&operator(), first.id, None)
             .expect("retry");
         let old = f.txn.draft(first.id).expect("original");
         assert_eq!(old.status, status);
@@ -563,7 +565,7 @@ async fn failed_activation_after_apply_keeps_one_editable_unapproved_retry() {
         assert!(f.txn.validate(retry.id).expect("editable").valid);
         f.txn.discard(retry.id).expect("discard");
         f.txn
-            .activation_failed(&operator(), first.id)
+            .activation_failed(&operator(), first.id, None)
             .expect("again");
         assert_eq!(f.txn.revisions().expect("list").revisions.len(), 2);
     }
@@ -577,7 +579,7 @@ async fn activation_retry_leaves_a_newer_approval_and_a_successful_apply_alone()
     let other = create_valid(&f);
     let plan = plan_and_approve(&f, other.id).await.expect("other");
     f.txn
-        .activation_failed(&operator(), first.id)
+        .activation_failed(&operator(), first.id, None)
         .expect("fail");
     assert!(f.txn.draft(first.id).expect("first").replaced_by.is_none());
     let op = start_apply(&f, other.id, &plan)
@@ -589,10 +591,10 @@ async fn activation_retry_leaves_a_newer_approval_and_a_successful_apply_alone()
     );
     // A later activation step can fail after the configuration was applied.
     f.txn
-        .activation_failed(&operator(), other.id)
+        .activation_failed(&operator(), other.id, None)
         .expect("late failure");
     f.txn
-        .activation_failed(&operator(), first.id)
+        .activation_failed(&operator(), first.id, None)
         .expect("stale base");
     assert_eq!(f.txn.view().expect("view").revision, Some(other.id));
     assert_eq!(f.txn.revisions().expect("list").revisions.len(), 2);
@@ -605,7 +607,7 @@ async fn failed_activation_revokes_approval_without_replacing_a_newer_proposal()
     let plan = plan_and_approve(&f, first.id).await.expect("approval");
     let other = create_valid(&f);
     f.txn
-        .activation_failed(&operator(), first.id)
+        .activation_failed(&operator(), first.id, None)
         .expect("fail");
     let old = f.txn.draft(first.id).expect("old");
     assert_eq!(old.status, RevisionStatus::Failed);
@@ -616,7 +618,7 @@ async fn failed_activation_revokes_approval_without_replacing_a_newer_proposal()
 
     plan_and_approve(&f, other.id).await.expect("approve other");
     f.txn
-        .activation_failed(&operator(), other.id)
+        .activation_failed(&operator(), other.id, None)
         .expect("fail");
     let next = f
         .txn
@@ -628,7 +630,7 @@ async fn failed_activation_revokes_approval_without_replacing_a_newer_proposal()
     assert_eq!(retry.status, RevisionStatus::Draft);
     assert_eq!(retry.config, other.config);
     f.txn
-        .activation_failed(&operator(), other.id)
+        .activation_failed(&operator(), other.id, None)
         .expect("idempotent");
     assert_eq!(f.txn.revisions().expect("list").revisions.len(), 3);
 }
@@ -715,6 +717,149 @@ async fn plan_and_approve(f: &Fx, id: RevisionId) -> Result<Plan, ApiError> {
         },
     )?;
     Ok(plan)
+}
+
+async fn approve_activation(f: &Fx, id: RevisionId) -> (Plan, ActivationApproval) {
+    let plan = f.txn.plan(id).await.expect("plan");
+    let approval = f
+        .txn
+        .approve_activation(
+            &operator(),
+            id,
+            &ApproveDraft {
+                plan_hash: plan.plan_hash.clone(),
+                confirmation: Some(confirm::APPLY.into()),
+            },
+        )
+        .expect("activate");
+    (plan, approval)
+}
+
+#[tokio::test]
+async fn activation_authorizes_once_before_long_provisioning() {
+    let f = fx();
+    let draft = create_valid(&f);
+    let (plan, approval) = approve_activation(&f, draft.id).await;
+    let op = OperationId::new();
+    // Even during the queue and the host access prompt, direct apply cannot
+    // take the activation's approval.
+    let direct = || start_apply(&f, draft.id, &plan);
+    assert_eq!(
+        direct().await.expect_err("queued").code,
+        ApiErrorCode::ApprovalInvalid
+    );
+    let token = approval.token.clone();
+    let grant = f.txn.begin_activation(op, approval).expect("start");
+    let subject = ApprovalSubject::ConfigPlan {
+        draft: draft.id,
+        plan_hash: plan.plan_hash.clone(),
+    };
+    let replay = f
+        .txn
+        .approvals
+        .verify(&token, &subject)
+        .expect_err("consumed");
+    assert_eq!(replay.code, ApiErrorCode::ApprovalInvalid);
+    assert_eq!(
+        direct().await.expect_err("running").code,
+        ApiErrorCode::ApprovalInvalid
+    );
+    f.clock.advance_ms(30 * 60 * 1000);
+    let apply = f
+        .txn
+        .apply_activation(&operator(), op, grant)
+        .await
+        .expect("apply");
+    assert_eq!(
+        f.ops.wait(apply).await.expect("op").state,
+        OperationState::Succeeded
+    );
+    assert_eq!(f.txn.applied_id().expect("applied"), Some(draft.id));
+    assert_eq!(
+        direct().await.expect_err("replay").code,
+        ApiErrorCode::ApprovalRequired
+    );
+}
+
+#[tokio::test]
+async fn approval_expiry_still_blocks_start_and_preserves_an_activation_retry() {
+    let f = fx();
+    let direct = create_valid(&f);
+    let plan = plan_and_approve(&f, direct.id).await.expect("approve");
+    let draft = create_valid(&f);
+    let (_, approval) = approve_activation(&f, draft.id).await;
+    f.clock.advance_ms(6 * 60 * 1000);
+    let err = start_apply(&f, direct.id, &plan)
+        .await
+        .expect_err("expired");
+    assert_eq!(err.code, ApiErrorCode::ApprovalInvalid);
+    let operation = OperationId::new();
+    let err = f
+        .txn
+        .begin_activation(operation, approval)
+        .expect_err("expired");
+    assert_eq!(err.code, ApiErrorCode::ApprovalInvalid);
+    f.txn
+        .activation_failed(&operator(), draft.id, Some(operation))
+        .expect("retry");
+    let old = f.txn.draft(draft.id).expect("old");
+    assert_eq!(old.status, RevisionStatus::Failed);
+    assert_eq!(stored_status(&f, draft.id), rec::RevisionStatus::Failed);
+    let retry = f
+        .txn
+        .draft(old.replaced_by.expect("replacement"))
+        .expect("retry");
+    assert_eq!(retry.status, RevisionStatus::Draft);
+    assert_eq!(retry.config, draft.config);
+    assert_eq!(
+        f.txn.retry_operation(retry.id).expect("retry link"),
+        Some(operation)
+    );
+    assert_eq!(f.txn.retry_operation(draft.id).expect("original"), None);
+}
+
+#[tokio::test]
+async fn activation_rechecks_operation_plan_and_base_after_provisioning() {
+    let f = fx();
+    let op = OperationId::new();
+    let draft = create_valid(&f);
+    let (_, approval) = approve_activation(&f, draft.id).await;
+    let grant = f.txn.begin_activation(op, approval).expect("start");
+    let err = f
+        .txn
+        .apply_activation(&operator(), OperationId::new(), grant)
+        .await
+        .expect_err("other activation");
+    assert_eq!(err.code, ApiErrorCode::ApprovalInvalid);
+
+    let draft = create_valid(&f);
+    let (_, approval) = approve_activation(&f, draft.id).await;
+    let grant = f.txn.begin_activation(op, approval).expect("start");
+    let mut meta = f.txn.load(draft.id).expect("draft").meta;
+    meta.plan.as_mut().expect("plan").plan_hash.push('0');
+    f.txn.store_meta(draft.id, &meta).expect("change plan");
+    let err = f
+        .txn
+        .apply_activation(&operator(), op, grant)
+        .await
+        .expect_err("changed plan");
+    assert_eq!(err.code, ApiErrorCode::Conflict);
+
+    let draft = create_valid(&f);
+    let (_, approval) = approve_activation(&f, draft.id).await;
+    let grant = f.txn.begin_activation(op, approval).expect("start");
+    let newer = create_valid(&f);
+    assert_eq!(
+        apply_draft(&f, newer.id, None).await.state,
+        OperationState::Succeeded
+    );
+    let err = f
+        .txn
+        .apply_activation(&operator(), op, grant)
+        .await
+        .expect_err("stale base");
+    assert_eq!(err.code, ApiErrorCode::Conflict);
+    assert_eq!(f.txn.applied_id().expect("applied"), Some(newer.id));
 }
 
 fn stored_status(f: &Fx, id: RevisionId) -> rec::RevisionStatus {

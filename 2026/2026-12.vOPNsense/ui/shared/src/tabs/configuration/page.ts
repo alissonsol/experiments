@@ -6,6 +6,7 @@
 // (impact) / Apply / Discard, the 409 three-way conflict, and the
 // revision history.
 import { actionButton } from '../../components/action';
+import { activationWarnings, advisoryList } from '../../components/advisories';
 import { confirmDialog } from '../../components/dialog';
 import { compareTable, diffTable, threeWayDiff } from '../../components/diff';
 import { planStepsTable } from '../../components/plan';
@@ -13,13 +14,28 @@ import { fieldInput, formatFieldValue, getPath, mapIssues, normalizePath, type F
 import { val } from '../../components/value';
 import { h, type Child } from '../../dom';
 import { fmtTs, humanize } from '../../format';
-import type { Plan, ValidationIssue } from '../../generated/index';
+import type { HostAdvisory, Plan, ValidationIssue } from '../../generated/index';
+import type { ReadonlySignal } from '../../store/signal';
 import { panel, reactive, reactiveForm, steady, toolbar, type ViewContext } from '../../view';
 import { APPLY_PHRASE } from './session';
 
-/** Plan steps with impact (CFG-001: impact before apply). */
-export function planView(plan: Plan): HTMLElement {
-  return h('div', { class: 'plan' }, planStepsTable(plan.steps), h('h3', null, 'Changes'), diffTable(plan.diff));
+/** A routine Apply only moves NICs when their stable identities change. */
+function roleChangeWarnings(plan: Plan): HTMLElement | null {
+  if (!plan.host_access?.length || !plan.diff.some((d) => /^interfaces\.(wan|lan)(\.(pci_path|perm_mac))?$/.test(d.path))) return null;
+  return h('div', { class: 'activation-advisories' },
+    h('h3', null, 'Host access after changing interfaces'),
+    advisoryList(plan.host_access, [], 'apply'),
+    plan.host_access.some((a) => a.ack_required)
+      ? h('p', { class: 'note' }, 'Use a local console or independent connection. After Apply, open Pending approvals to review the request and type APPROVE.')
+      : null,
+  );
+}
+
+/** Setup passes its prerequisites, even if empty, because activation takes
+ * over both NICs even when a reactivation has an empty configuration diff. */
+export function planView(plan: Plan, prerequisites?: readonly HostAdvisory[]): HTMLElement {
+  const warnings = prerequisites === undefined ? roleChangeWarnings(plan) : activationWarnings(plan.host_access, prerequisites);
+  return h('div', { class: 'plan' }, warnings, planStepsTable(plan.steps), h('h3', null, 'Changes'), diffTable(plan.diff));
 }
 
 /** Confirmation of a plan: typed for disruptive plans. */
@@ -30,7 +46,7 @@ export async function confirmPlan(plan: Plan, disruptive: boolean): Promise<stri
     .join('; ');
   const ok = await confirmDialog({
     title: disruptive ? 'Apply disruptive change' : 'Apply configuration',
-    message: h('div', null, h('p', null, summary || 'No interruption expected.'), diffTable(plan.diff)),
+    message: h('div', null, h('p', null, summary || 'No interruption expected.'), roleChangeWarnings(plan), diffTable(plan.diff)),
     ...(disruptive ? { phrase: APPLY_PHRASE, danger: true } : {}),
     okLabel: 'Apply',
   });
@@ -159,11 +175,13 @@ export function configEditor(ctx: ViewContext, fields: readonly FieldDef[], comp
 
 /** Shared by all setup steps and pages so a pending save or conflict
  * remains visible even if the operator navigates to another section. */
-export function editStatus(ctx: ViewContext): HTMLElement {
+export function editStatus(ctx: ViewContext, inSetup = false): HTMLElement {
   const cs = ctx.config;
   const status = steady(ctx.scope, (scope) => {
     const submitted = cs.submitted.get();
     if (submitted) {
+      // Setup follows the operation even after a reload and owns its poll.
+      if (inSetup && submitted.kind === 'setup.activate') return null;
       const note = h('p', { role: 'status' }, 'Applying settings…');
       let polling = false;
       const refresh = (): void => {
@@ -240,10 +258,10 @@ export function editStatus(ctx: ViewContext): HTMLElement {
 
 /** Prevent new input while an approved operation is running, without
  * blocking navigation, recovery or any of the operational panels. */
-export function editFields(ctx: ViewContext, ...children: Child[]): HTMLElement {
-  const fields = h('fieldset', { class: 'edit-fields' }, ...children);
+export function editFields(ctx: ViewContext, children: Child, activating?: ReadonlySignal<boolean>): HTMLElement {
+  const fields = h('fieldset', { class: 'edit-fields' }, children);
   ctx.scope.effect(() => {
-    fields.disabled = !!ctx.config.submitted.get() || !!ctx.config.editConflict.get() || ctx.config.saveFailed.get();
+    fields.disabled = !!activating?.get() || !!ctx.config.submitted.get() || !!ctx.config.editConflict.get() || ctx.config.saveFailed.get();
   });
   return fields;
 }
@@ -266,7 +284,7 @@ export function configPage(ctx: ViewContext, opts: ConfigPageOptions): HTMLEleme
     opts.intro ? h('p', null, opts.intro) : null,
     opts.fields.length || opts.forms ? [
       editStatus(ctx),
-      editFields(ctx, opts.forms?.(ctx), opts.fields.length ? configEditor(ctx, opts.fields, opts.compact, opts.shownElsewhere) : null),
+      editFields(ctx, [opts.forms?.(ctx), opts.fields.length ? configEditor(ctx, opts.fields, opts.compact, opts.shownElsewhere) : null]),
     ] : null,
     opts.extras ? opts.extras(ctx) : null,
   );

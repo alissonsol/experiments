@@ -105,9 +105,16 @@ scripts/host/install-service.sh --start
 ```
 
 Authenticate to polkit when prompted. The installer reuses the existing
-runtime root and restarts the service on the new release. `./run.sh`
-launches the last successful build and connects to the installed service.
-It does not upgrade either one. Check that **Restore Ubuntu networking**
+runtime root and restarts the service on the new release.
+
+You can also run `./run.sh --upgrade-service` after building. On an ordinary
+launch, `./run.sh` compares the installed release directory, build metadata
+and checksum manifest with the local build. When they differ it warns you.
+On desktops with Zenity, **Upgrade and restart** requests an authorized
+installation and **Open existing service** keeps recovery available.
+The upgrade requires a tested build and defers if the service reports
+pending operations or cannot be checked. Avoid starting another operation
+while the installer runs. Check that **Restore Ubuntu networking**
 appears in the header. On older installations, [check the backup dates](recovery.md#4-deactivate-and-restore)
 before relying on the default.
 
@@ -133,20 +140,17 @@ before relying on the default.
   wired NIC with carrier and a global address outside WAN and LAN
   (`access.no_admin_path`), the activation step "host administration
   path" stops before anything on the host changes and asks for an
-  approval with the typed `APPROVE` (Approvals, or `vopnsensectl approvals
-  approve <id> --confirm APPROVE`). Denying it, letting it expire, or
-  giving no decision within the approval wait ends the activation with
-  nothing changed. Approve only from the local console or another path that
-  stays up. The same approval is asked when an applied configuration moves
+  approval. **Waiting for approval** shows the impact and time left. Use
+  the local console or another connection that stays up. Choose **Approve**
+  and type `APPROVE`, or run `vopnsensectl approvals approve <id> --confirm
+  APPROVE`. **Deny** and expiry both stop activation at this step before
+  the host changes. The same approval is asked when an applied configuration moves
   the WAN or LAN role to another NIC (apply step `host-admin-path`). An
   activation asks once: its own configuration apply does not ask again for
   the roles the activation step checked, also on a re-activation after
   deactivate-and-restore, which keeps the previously applied revision.
-  Two limits: the configuration Apply dialog does not say in advance that
-  the apply will ask for this approval (the run stops at
-  `host-admin-path` and the approval appears under Approvals), and an
-  activation that waits for the approval cannot be cancelled; deny the
-  approval instead, which ends the activation with nothing changed.
+  For an interface change outside Setup, review the **Apply** dialog
+  and use **Pending approvals** to answer the request.
 - Check that each role NIC has one network manager. When both
   NetworkManager and systemd-networkd configure a NIC
   (`network.dual_managed`), it gets two DHCP clients and, with a lease
@@ -323,10 +327,19 @@ controller's wizard has the steps, in order:
    port of another bridge or bond, and an active NetworkManager connection
    on a role NIC (NET-001). They use the last collected host inventory, or
    a cheap NIC list when none was collected; validation never collects a
-   full inventory. The review step and the **Activate** dialog list the
-   host warnings activation will ask you to acknowledge, and the host
+   full inventory. The review step and the **Activate** dialog show which
+   NIC carries the host's default route, whether the host can lose its
+   only uplink, which access warnings need separate approval, and the host
    firewall warnings for the management network (`firewall.ufw`,
    `firewall.firewalld`, `firewall.nftables`).
+
+In the installed controller, typing `ACTIVATE` starts the operation.
+Stay in **Setup**. Each pending approval appears there with a countdown
+and **Approve** and **Deny** buttons. The controller checks the current
+network again before it moves any NIC. If the host would lose its only
+default route, arrange an independent uplink first if the host needs
+internet access. A local console keeps administration available but
+provides no route for updates or time synchronization.
 
 From setup mode, **Activate** only installs the system service through
 polkit (administrator authentication) and hands over: the installer queues
@@ -423,9 +436,14 @@ and credential requirements.
 
 If an older release rolled back with `network IDS rule set is still empty`,
 update the installation and review the draft from the local console.
-After a failed configuration apply, the controller keeps the failure in
-the revision history and prepares an editable draft for a fresh approval.
-Validate the draft and review the activation plan again before retrying.
+After a failed activation, Setup shows the failed step, reason and retry
+instructions alongside the recovered draft. The controller preserves the
+failed revision and prepares an editable replacement if the base is
+unchanged and no newer proposal exists. The replacement retains a link to
+the failure across controller restarts. Review the settings, re-enter
+any new passwords, then select **Validate**, **Plan** and **Activate**.
+Discarding the last recovery draft clears the old wizard run and leaves
+the history available in **Operations & events**.
 
 When the bootstrap fails, or `vop-guestd` does not answer after it, and
 the last prerequisites check found a host firewall warning on the input
@@ -602,12 +620,12 @@ restarts.
 
 - While any item is unacknowledged, every open GUI session plays a tone
   (one for success, another for failure or critical). It repeats every 10 s
-  (configurable 5–60 s per user), and a banner with **Acknowledge** stays
+  (configurable 5–60 s per user), and a banner with **Dismiss notification** stays
   visible. Enter works on the focused button.
-- Acknowledging in any GUI, or with `vopnsensectl attention ack <id>` or
-  `ack-all`, records who acknowledged and when, and stops the sound in every
-  session at once. Acknowledging does not resolve the underlying alarm or
-  approval.
+- **Dismiss notification** and **Dismiss all notifications** silence the
+  selected alerts across sessions. The controller records who dismissed
+  them and when. The CLI equivalents are `vopnsensectl attention ack <id>`
+  and `vopnsensectl attention ack-all`. The alarm or approval stays open.
 - You can mute repetition for 1 h. A mute never hides the banner, and
   critical items always sound.
 - Browsers block audio until you interact with the page. The login click
@@ -635,6 +653,13 @@ Approve in the GUI, or with
 is bound to the exact operation, valid for 5 minutes and single-use. The
 privileged helper checks it again. Approval requests left over from a
 previous controller run are expired at start.
+
+Activation consumes its configuration authorization when the operation
+starts. Provisioning can then take longer than five minutes. The final
+apply checks the operation, revision, plan hash and base again and uses
+the authorization once. A queued activation still has to start within the
+original deadline. Separate operator decisions, direct applies and
+privileged helper requests keep their own expiry checks.
 
 #### 4.4.1 Changing VM resources and the management network
 

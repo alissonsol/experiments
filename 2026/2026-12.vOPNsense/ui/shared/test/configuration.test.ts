@@ -10,8 +10,8 @@
 // deactivate) send the right requests with typed confirmations.
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiClient } from '../src/api/client';
-import { activationAdvisories, advisoryList } from '../src/components/advisories';
-import type { ConflictBody, HostInventory, Operation, PrerequisiteReport, SessionInfo, StateSnapshot } from '../src/generated/index';
+import { ACKNOWLEDGE_NOTE, activationAdvisories, advisoryList } from '../src/components/advisories';
+import type { ApprovalList, ConflictBody, HostAdvisory, HostInventory, Operation, PrerequisiteReport, SessionInfo, StateSnapshot } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { AppStore } from '../src/store/store';
 import { configurationTab } from '../src/tabs/configuration/index';
@@ -20,7 +20,7 @@ import { confirmPlan, planView } from '../src/tabs/configuration/page';
 import { nicLabel, unusableReason } from '../src/tabs/configuration/nic-roles';
 import { managedBy, PHRASES, SECTIONS, sectionView } from '../src/tabs/configuration/sections';
 import { APPLY_PHRASE, ConfigSession, isDisruptive } from '../src/tabs/configuration/session';
-import { ACKNOWLEDGE_NOTE, ACTIVATE_PHRASE, SETUP_MODE_STEPS, WIZARD_STEPS, wizardSteps } from '../src/tabs/configuration/setup';
+import { ACTIVATE_PHRASE, SETUP_MODE_STEPS, WIZARD_STEPS, wizardSteps } from '../src/tabs/configuration/setup';
 import { ApiError } from '../src/transport/Transport';
 import { liveDraft } from './backend';
 import { DESIRED, defaultResponses, draftView, FakeTransport, NOW, plan } from './fixtures';
@@ -47,6 +47,11 @@ const ACCESS_PREREQUISITES: PrerequisiteReport = {
     { id: 'service.networkd', level: 'note', req: 'PRE-002', subject: null, message: 'systemd-networkd is not active', remedy: null, ack_required: false },
   ],
   notes: [],
+};
+
+const ROUTE_LOSS: HostAdvisory = {
+  id: 'access.role_nic_default_route', level: 'warning', req: 'NET-010', subject: 'enp5s0',
+  message: 'the host loses its default route', remedy: 'configure an independent uplink', ack_required: false,
 };
 
 let m: Mounted | null = null;
@@ -332,7 +337,7 @@ describe('configuration session', () => {
     });
     await expect(cs.validate()).rejects.toThrow('validation report');
     let asked = false;
-    for (const invalid of [{ draft: 11 }, { base: 2 }, { plan_hash: '' }, { requires_approval: null },
+    for (const invalid of [{ draft: 11 }, { base: 2 }, { plan_hash: '' }, { requires_approval: null }, { host_access: 'unknown' }, { host_access: [null] },
       { diff: [null] }, { steps: null }, { diff: null }, { steps: [{ name: 'bad', description: 'unknown', impact: '???' }] }]) {
       t.responses['POST /config/drafts/10/plan'] = { ...plan(), ...invalid };
       await expect(cs.apply(async () => { asked = true; return APPLY_PHRASE; })).rejects.toThrow('verify the plan');
@@ -1494,7 +1499,7 @@ describe('configuration pages', () => {
     expect(adv).not.toBeNull();
     const items = Array.from(adv.querySelectorAll('li'));
     expect(items.map((li) => li.className)).toEqual(['warning', 'note', 'note']);
-    expect(items[0]?.textContent).toBe('Warning: ufw.service: ufw drops input on the host; allow input on vop-mgmt (activation asks for an acknowledgement)');
+    expect(items[0]?.textContent).toBe('Warning: ufw.service: ufw drops input on the host; allow input on vop-mgmt (separate approval required during activation)');
     expect(items[0]?.getAttribute('title')).toBe('firewall.ufw (PRE-001, NET-009)');
     expect(items[1]?.textContent).toBe('Note: systemd-networkd is not active');
     expect(items[2]?.textContent).toBe('Not checked: live ruleset not readable');
@@ -1521,6 +1526,160 @@ describe('setup wizard', () => {
     const s: Partial<StateSnapshot> = { state: 'configuration_required' };
     x.store.setSnapshot({ ...(x.store.snapshot.peek().value ?? ({} as StateSnapshot)), ...s } as StateSnapshot);
   };
+
+  const activating = { step: 'activate', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: null, activation: 'op-x', setup_mode: false, os_supported: true };
+  const waiting: Operation = {
+    ...operationResult('running'), progress_pct: 12, pending_approval_id: 'ap1', message: 'Check management access',
+    steps: [{ name: 'host administration path', state: 'running', message: null, started_at: NOW, ended_at: null }],
+  };
+  const expired: Operation = {
+    ...operationResult('rolled_back'), message: 'The approval expired.',
+    steps: [{ name: 'host administration path', state: 'failed', message: 'No decision received', started_at: NOW, ended_at: NOW + 60_000 }],
+  };
+
+  it('shows only the linked approval outside the disabled editor and requires a separate APPROVE', async () => {
+    m = await mountView('configuration', 'setup', { 'GET /operations/op-x': waiting }, unconfigured);
+    await click(m.el, 'Review plan & activate');
+    await click(m.el, 'Activate');
+    await answerDialog({ confirmation: ACTIVATE_PHRASE });
+    expect(m.el.querySelector<HTMLFieldSetElement>('.edit-fields')?.disabled).toBe(true);
+    const approve = button(m.el, 'Approve');
+    expect(approve.closest('fieldset[disabled]')).toBeNull();
+    expect(text(m.el)).toContain('Waiting for approval');
+    expect(text(m.el)).toContain('1:00 remaining');
+    expect(text(m.el)).toContain('WAN interruption');
+    expect(text(m.el)).not.toContain('Update squid');
+    m.store.clock.set(NOW + 1000);
+    expect(text(m.el)).toContain('0:59 remaining');
+    m.transport.responses['GET /operations/op-x'] = { ...waiting, progress_pct: 13 };
+    m.store.invalidate('operations');
+    await settle();
+    expect(button(m.el, 'Approve')).toBe(approve);
+    await click(m.el, 'Approve');
+    await answerDialog({ confirmation: 'ACTIVATE' });
+    expect(m.transport.callsTo('POST', '/approvals/ap1/approve')).toHaveLength(0);
+    m.transport.responses['GET /operations/op-x'] = { ...waiting, pending_approval_id: undefined };
+    await answerDialog({ confirmation: 'APPROVE' });
+    expect(m.transport.callsTo('POST', '/approvals/ap1/approve').map(c => c.body)).toEqual([{ confirmation: 'APPROVE', comment: null }]);
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(1);
+    expect(m.el.querySelector('.activation-approval')).toBeNull();
+  });
+
+  it('reconnects to an active setup and cancels or denies only its request', async () => {
+    m = await mountView('configuration', 'setup', { 'GET /setup/status': activating, 'GET /operations/op-x': waiting }, unconfigured);
+    await click(m.el, 'Review plan & activate');
+    expect(m.el.querySelector<HTMLFieldSetElement>('.edit-fields')?.disabled).toBe(true);
+    await click(m.el, 'Deny');
+    await answerDialog({}, false);
+    expect(m.transport.callsTo('POST', '/approvals/ap1/deny')).toHaveLength(0);
+    await click(m.el, 'Deny');
+    await answerDialog({ comment: 'need console access' });
+    expect(m.transport.callsTo('POST', '/approvals/ap1/deny').map(c => c.body)).toEqual([{ confirmation: null, comment: 'need console access' }]);
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(0);
+  });
+
+  it('withholds decisions for the wrong operation, missing links and expired requests, even across a dialog', async () => {
+    const { approvals } = defaultResponses()['GET /approvals'] as ApprovalList;
+    m = await mountView('configuration', 'setup', {
+      'GET /setup/status': activating,
+      'GET /approvals': { approvals: [{ ...approvals[0], expires_at: NOW + 2000 }] },
+      'GET /operations/op-x': { ...waiting, id: 'other' },
+    }, unconfigured);
+    for (const op of [{ ...waiting, kind: 'config.apply' }, { ...waiting, pending_approval_id: undefined }, { ...waiting, pending_approval_id: 'another' }]) {
+      expect(m.el.querySelector('.approval-actions')).toBeNull();
+      m.transport.responses['GET /operations/op-x'] = op;
+      m.store.invalidate('operations');
+      await settle();
+    }
+    expect(m.el.querySelector('.approval-actions')).toBeNull();
+    m.transport.responses['GET /operations/op-x'] = waiting;
+    m.store.invalidate('operations');
+    await settle();
+    await click(m.el, 'Approve');
+    m.store.clock.set(NOW + 2000);
+    expect(text(m.el)).toContain('Approval expired');
+    expect(m.el.querySelector<HTMLFieldSetElement>('.approval-actions')?.disabled).toBe(true);
+    await answerDialog({ confirmation: 'APPROVE' });
+    expect(m.transport.callsTo('POST', '/approvals/ap1/approve')).toHaveLength(0);
+  });
+
+  it('recovers a delayed successor and keeps the failed step, reason and retry directions on reload', async () => {
+    m = await mountView('configuration', 'setup', { 'GET /operations/op-x': waiting }, unconfigured);
+    await click(m.el, 'Review plan & activate');
+    await click(m.el, 'Activate');
+    await answerDialog({ confirmation: ACTIVATE_PHRASE });
+    m.transport.responses['GET /operations/op-x'] = expired;
+    m.transport.responses['GET /config/drafts/10'] = { ...draftView(10), status: 'failed' };
+    m.store.invalidate('operations');
+    await settle();
+    expect(m.ctx.config.submitted.peek()?.id).toBe('op-x');
+    expect(m.el.querySelector('.activation-approval')).toBeNull();
+    const recovered = {
+      'GET /setup/status': { ...activating, draft: 11 },
+      'GET /operations/op-x': expired,
+      'GET /config/drafts/10': { ...draftView(10), status: 'failed', replaced_by: 11 },
+    };
+    Object.assign(m.transport.responses, recovered);
+    m.store.invalidate('operations');
+    await settle();
+    expect(m.ctx.config.submitted.peek()).toBeNull();
+    expect(m.ctx.config.draft.peek()?.id).toBe(11);
+    expect(text(m.el)).toContain('Activation rolled back');
+    expect(text(m.el)).toContain('The approval expired.');
+    expect(m.el.querySelector<HTMLFieldSetElement>('.edit-fields')?.disabled).toBe(false);
+    m.dispose();
+    m = await mountView('configuration', 'setup', recovered, unconfigured);
+    expect(m.ctx.config.draft.peek()?.id).toBe(11);
+    expect(text(m.el)).toContain('host administration path');
+    expect(text(m.el)).toContain('No decision received');
+    expect(text(m.el)).toContain('The approval expired.');
+    expect(text(m.el)).toContain('Validate, Plan, then Activate');
+    expect(m.transport.calls.some(c => c.method === 'POST')).toBe(false);
+  });
+
+  it('recovers after a reconnected activation stops before the replacement is saved', async () => {
+    m = await mountView('configuration', 'setup', { 'GET /setup/status': activating, 'GET /operations/op-x': waiting }, unconfigured);
+    m.transport.responses['GET /operations/op-x'] = expired;
+    m.store.invalidate('operations');
+    await settle();
+    expect(m.ctx.config.draft.peek()).toBeNull();
+    m.transport.responses['GET /setup/status'] = { ...activating, draft: 15 };
+    m.store.invalidate('config');
+    await settle();
+    expect(m.ctx.config.draft.peek()?.id).toBe(15);
+    expect(text(m.el)).toContain('The approval expired.');
+  });
+
+  it('previews management and default route loss for the planned roles, retaining independent firewall warnings', async () => {
+    const management = { ...ROUTE_LOSS, id: 'access.no_admin_path', message: 'only console access remains', ack_required: true };
+    const exact = { ...plan(), host_access: [management, ROUTE_LOSS] };
+    expect(activationAdvisories([ROUTE_LOSS])).toEqual([ROUTE_LOSS]);
+    expect(text(planView(exact, []))).toContain('the host loses its default route');
+    expect(text(planView(exact))).not.toContain('Host access');
+    const moved = { ...exact, diff: [{ path: 'interfaces.wan.perm_mac', before: 'old', after: 'new' }] };
+    expect(text(planView(moved))).toContain('After Apply, open Pending approvals');
+    const confirm = confirmPlan(moved, true);
+    await settle();
+    expect(text(openDialog() as HTMLFormElement)).toContain('the host loses its default route');
+    await answerDialog({}, false);
+    expect(await confirm).toBe(false);
+    expect(text(planView({ ...plan(), host_access: [] }, ACCESS_PREREQUISITES.advisories))).not.toContain('enp4s0');
+    m = await mountView('configuration', 'setup', {
+      'GET /host/prerequisites': ACCESS_PREREQUISITES,
+      'POST /config/drafts/10/plan': exact,
+    }, unconfigured);
+    await click(m.el, 'Review plan & activate');
+    await click(m.el, 'Plan');
+    await click(m.el, 'Activate');
+    for (const box of [m.el, openDialog() as HTMLFormElement]) {
+      expect(text(box)).toContain('only console access remains');
+      expect(text(box)).toContain('the host loses its default route');
+      expect(text(box)).toContain('ufw drops input');
+      expect(text(box)).toContain(ACKNOWLEDGE_NOTE);
+      expect(text(box)).not.toContain('enp4s0');
+    }
+    await answerDialog({}, false);
+  });
 
   it('walks every step in the fixed order and activates with ACTIVATE', async () => {
     m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: false, draft: 10, activation: null, setup_mode: false, os_supported: true } }, unconfigured);
@@ -1719,7 +1878,7 @@ describe('setup wizard', () => {
     expect(preview).not.toBeNull();
     // Only what activation acknowledges or names on a failed bootstrap.
     expect(Array.from(preview.querySelectorAll('ul.advisories li')).map((li) => li.textContent)).toEqual([
-      'Warning: enp4s0: this session reaches the host over enp4s0; activate from the local console (activation asks for an acknowledgement)',
+      'Warning: enp4s0: this session reaches the host over enp4s0; activate from the local console (separate approval required during activation)',
       'Warning: ufw: ufw drops input on the host; sudo ufw allow in on vopmgmt0',
     ]);
     expect(text(preview)).toContain(ACKNOWLEDGE_NOTE);
@@ -1736,7 +1895,7 @@ describe('setup wizard', () => {
     prerequisites.current = { ...ACCESS_PREREQUISITES, advisories: [] };
     await click(m.el, 'Activate');
     await settle();
-    expect(text(openDialog() as HTMLFormElement)).not.toContain('Host warnings');
+    expect(text(openDialog() as HTMLFormElement)).not.toContain('Host access during activation');
     await answerDialog({ confirmation: ACTIVATE_PHRASE });
     expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(1);
   });

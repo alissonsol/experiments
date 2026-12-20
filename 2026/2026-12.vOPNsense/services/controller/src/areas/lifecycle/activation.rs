@@ -66,20 +66,20 @@ use super::support::{self, invalid_state, read_only, step, step_fn};
 use super::{admin_path, capabilities, exclusivity, host, network, recovery, startup, vm};
 use crate::api::{self, extract::Json as JsonBody, extract::Operator};
 use crate::app::AppState;
+use crate::config_txn::{ActivationApproval, ActivationGrant};
 use crate::confirm;
 use crate::error::{ApiFailure, ApiResult};
-use crate::ops::{FnStep, OpSpec, Origin, StepCx, StepError};
+use crate::ops::{FnStep, OpSpec, StepCx, StepError};
 use axum::extract::State;
 use axum::response::Response;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use vop_contracts::api::{ActivateRequest, ApplyDraft, ApproveDraft, RuntimeRootRequest};
+use vop_contracts::api::{ActivateRequest, ApproveDraft, RuntimeRootRequest};
 use vop_contracts::errors::ApiErrorCode;
 use vop_contracts::privileged::{PrivOp, PrivOutput};
 use vop_domain::approval::ApprovalKind;
 use vop_domain::config::DesiredConfig;
-use vop_domain::ids::RevisionId;
 use vop_domain::operation::{OperationState, ResourceDomain};
 use vop_recovery::policy::RecoveryPhase;
 use vop_storage::{RootPolicy, RuntimeRoot, StorageError};
@@ -262,29 +262,29 @@ pub async fn activate(
         )));
     }
     let draft = ctx.config_txn.draft(req.draft)?;
-    ctx.config_txn.approve(
+    let approval = ctx.config_txn.approve_activation(
         &op.actor,
         req.draft,
         &ApproveDraft {
-            plan_hash: req.plan_hash.clone(),
+            plan_hash: req.plan_hash,
             confirmation: Some(confirm::APPLY.to_owned()),
         },
     )?;
     let txn = ctx.config_txn.clone();
     let actor = op.actor.clone();
     let revision = req.draft;
-    let on_failure = move || {
-        if let Err(e) = txn.activation_failed(&actor, revision) {
+    let on_failure = move |operation| {
+        if let Err(e) = txn.activation_failed(&actor, revision, operation) {
             tracing::warn!(revision = %revision, error = %e, "could not preserve activation draft");
         }
     };
     let failed = on_failure.clone();
-    let spec = plan(&ctx, &op, draft.config, revision, req.plan_hash).on_finish(move |result| {
+    let spec = plan(&ctx, &op, draft.config, approval).on_finish(move |result| {
         if result.state != OperationState::Succeeded {
-            failed();
+            failed(Some(result.id));
         }
     });
-    let id = ctx.ops.submit(spec).inspect_err(|_| on_failure())?;
+    let id = ctx.ops.submit(spec).inspect_err(|_| on_failure(None))?;
     ctx.setup.write().activation = Some(id);
     Ok(api::accepted(id))
 }
@@ -381,6 +381,7 @@ fn submit_handover(
 /// Shared values between the activation steps.
 #[derive(Default)]
 struct Shared {
+    grant: Mutex<Option<ActivationGrant>>,
     image: Mutex<Option<PreparedImage>>,
     capture: Mutex<Option<String>>,
 }
@@ -493,23 +494,25 @@ fn with_firewall_hint(c: &AppState, msg: String) -> String {
 }
 
 /// The activation plan (D09).
-fn plan(
-    ctx: &AppState,
-    op: &Operator,
-    cfg: DesiredConfig,
-    draft: RevisionId,
-    plan_hash: String,
-) -> OpSpec {
+fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, approval: ActivationApproval) -> OpSpec {
     let sh = Arc::new(Shared::default());
     let cfg = Arc::new(cfg);
     let mut spec = OpSpec::new("setup.activate", ResourceDomain::Network)
         .by(Some(op.actor.clone()), op.origin)
         .not_cancellable();
 
-    let (c, cf) = (ctx.clone(), cfg.clone());
+    let approval = Mutex::new(Some(approval));
+    let (c, cf, s) = (ctx.clone(), cfg.clone(), sh.clone());
     spec = spec.step(read_only("check prerequisites", move |cx| {
-        let (c, cf) = (c.clone(), cf.clone());
+        let (c, cf, s) = (c.clone(), cf.clone(), s.clone());
+        let approval = approval.lock().take();
         async move {
+            let approval = approval.ok_or_else(|| StepError::new("missing activation approval"))?;
+            let grant = c
+                .config_txn
+                .begin_activation(cx.operation_id, approval)
+                .map_err(|e| StepError::new(e.message))?;
+            *s.grant.lock() = Some(grant);
             // The advisories for the roles being activated (also on a
             // re-activation after deactivate-and-restore, which keeps the
             // previously applied revision).
@@ -872,15 +875,16 @@ fn plan(
         }
     }));
 
-    let c = ctx.clone();
+    let (c, s) = (ctx.clone(), sh.clone());
     spec = spec.step(read_only("apply configuration", move |cx| {
         let c = c.clone();
-        let plan_hash = plan_hash.clone();
+        let grant = s.grant.lock().take();
         async move {
             let actor = support::actor_of(&cx)?;
+            let grant = grant.ok_or_else(|| StepError::new("missing activation grant"))?;
             let id = c
                 .config_txn
-                .apply(&actor, Origin::System, draft, &ApplyDraft { plan_hash })
+                .apply_activation(&actor, cx.operation_id, grant)
                 .await
                 .map_err(|e| StepError::new(e.message))?;
             match c.ops.wait(id).await {
@@ -982,6 +986,8 @@ mod tests {
     use super::*;
     use crate::app::{AppContext, Mode};
     use crate::areas::lifecycle::fakes;
+    use crate::ops::Origin;
+    use vop_domain::ids::RevisionId;
 
     fn op() -> Operator {
         Operator {

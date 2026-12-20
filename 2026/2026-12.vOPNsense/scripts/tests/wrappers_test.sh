@@ -129,6 +129,21 @@ test_install_service_upgrade_uses_installed_installer() {
   assert_eq "$(last_argv "$PK")" "$VOP_INSTALLED_PREFIX/libexec/vopnsense-install --release $(cd "$REL" && pwd -P)" "pkexec argv"
 }
 
+test_install_service_rechecks_the_releases_shown_by_run() {
+  setup_build
+  export VOP_UPGRADE_FROM="$TEST_TMP/older-release" VOPNSENSE_RELEASE_DIR="$REL"
+  fake_cmd "$VOP_UPGRADE_FROM/libexec/vopnsense-install"
+  fake_cmd "$VOP_INSTALLED_PREFIX/libexec/vopnsense-install"
+  # The installed release changed while the prompt was open.
+  assert_rc 75 "$T/scripts/host/install-service.sh" --start
+  export VOP_UPGRADE_FROM="$VOP_INSTALLED_PREFIX"
+  VOPNSENSE_RELEASE_DIR="$T/dist/other" assert_rc 75 "$T/scripts/host/install-service.sh" --start
+  # Disappearing installer must never trigger first-install fallback.
+  rm "$VOP_INSTALLED_PREFIX/libexec/vopnsense-install"
+  assert_rc 78 "$T/scripts/host/install-service.sh" --start
+  assert_no_path "$PK.log"
+}
+
 test_install_service_exit_codes() {
   setup_build
   fake_cmd "$PK" 126

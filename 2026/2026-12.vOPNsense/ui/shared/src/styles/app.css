@@ -141,7 +141,11 @@ tr.row td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-
 .field > input, .field > select { min-width: 0; max-width: 100%; }
 .field > input[type='checkbox'] { justify-self: start; margin: 3px 0; }
 .field-error { color: var(--bad); }
-fieldset.edit-fields { min-width: 0; border: 0; padding: 0; margin: 0; }
+fieldset.edit-fields, fieldset.approval-actions { min-width: 0; border: 0; padding: 0; margin: 0; }
+.activation-approval, .activation-advisories { padding: 12px; border-left: 4px solid var(--warn); background: var(--tint-warn); }
+.activation-approval { scroll-margin-top: 7rem; }
+.activation-failure { border-left: 4px solid var(--bad); }
+.approvals-list [role='timer'] { font-variant-numeric: tabular-nums; }
 .edit-status > div > p { margin: 8px 0; }
 .draft-note { color: var(--muted); }
 .held-note, .incomplete-edit { border-left: 3px solid var(--warn); padding-left: 10px; margin: 8px 0; }

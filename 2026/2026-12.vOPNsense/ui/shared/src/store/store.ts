@@ -102,6 +102,7 @@ function progress(o: Operation): OperationProgress {
     state: o.state,
     progress_pct: o.progress_pct,
     step: o.steps.find((s) => s.state === 'running')?.name ?? null,
+    ...(o.pending_approval_id ? { pending_approval_id: o.pending_approval_id } : {}),
     message: o.message,
     ts: o.ended_at ?? o.started_at ?? o.requested_at,
   };

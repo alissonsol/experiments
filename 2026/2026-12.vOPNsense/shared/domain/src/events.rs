@@ -409,6 +409,7 @@ mod tests {
                 state: OperationState::Running,
                 progress_pct: 10,
                 step: None,
+                pending_approval_id: None,
                 message: None,
                 ts: UtcTimestamp(2),
             }),

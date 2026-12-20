@@ -4,7 +4,7 @@
 // Audible attention alerts (design 21.3, D11). While any unacknowledged
 // attention item exists, every open GUI session plays a sound immediately
 // and repeats it every 10 s (configurable 5–60 s) and shows a persistent
-// banner with an Acknowledge button. Acknowledgement is shared: the
+// banner with a Dismiss notification button. Dismissal is shared: the
 // controller broadcasts it on the event stream (and sessions of the same
 // browser are told at once over a BroadcastChannel), so every GUI stops.
 // A 1 h mute silences repetition but never hides the banner, and critical
@@ -214,7 +214,7 @@ export function describeAttention(i: AttentionItem, store: AppStore): string {
       return `Critical alarm: ${alarm ? alarm.message : id}`;
     }
     case 'approval_required':
-      return `Approval required (${i.kind.approval_id})`;
+      return `Approval required (${i.kind.approval_id}). Decide in Pending approvals. Dismissing this notification leaves the request pending.`;
   }
 }
 
@@ -237,14 +237,14 @@ function mutedSignal(store: AppStore): { muted: Signal<boolean>; dispose: Cleanu
 
 /**
  * The persistent attention banner. Items are keyed by id and kept in place,
- * so the focused Acknowledge button survives updates of other items, clock
+ * so the focused Dismiss notification button survives updates of other items, clock
  * ticks and preference changes (keyboard Enter stays usable, and screen
  * readers announce only real changes).
  */
 export function attentionBanner(ctrl: AttentionController, store: AppStore): { el: HTMLElement; dispose: Cleanup } {
   const title = h('h2', null);
   const list = h('ul', null);
-  const ackAll = h('button', { type: 'button', class: 'ack-all', hidden: true, onclick: () => void ctrl.acknowledgeAll() }, 'Acknowledge all');
+  const ackAll = h('button', { type: 'button', class: 'ack-all', hidden: true, onclick: () => void ctrl.acknowledgeAll() }, 'Dismiss all notifications');
   const muteBtn = h('button', { type: 'button', class: 'mute', onclick: () => void ctrl.muteForHour() }, 'Mute repetition for 1 h');
   const muteText = h('span', { class: 'muted mute-state', hidden: true });
   const enable = h(
@@ -261,7 +261,7 @@ export function attentionBanner(ctrl: AttentionController, store: AppStore): { e
   );
   const rows = new Map<string, { li: HTMLElement; text: HTMLElement }>();
   const ackButton = (id: string): HTMLButtonElement => {
-    const b = h('button', { type: 'button', class: 'primary ack', dataset: { id } }, 'Acknowledge');
+    const b = h('button', { type: 'button', class: 'ack', dataset: { id } }, 'Dismiss notification');
     b.addEventListener('click', () => void ctrl.acknowledge(id));
     b.addEventListener('keydown', (ev: KeyboardEvent) => {
       if (ev.key === 'Enter') {

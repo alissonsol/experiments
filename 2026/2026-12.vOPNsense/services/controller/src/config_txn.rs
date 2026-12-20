@@ -16,7 +16,8 @@
 //! 4. `apply` re-checks the token (single use) and runs the pipeline steps
 //!    as one operation in the `guest-config` domain; success marks the
 //!    revision `applied`, failure marks it failed/rolled back and keeps the
-//!    previous revision applied.
+//!    previous revision applied. For setup the enclosing activation consumes
+//!    the token when it starts, before potentially lengthy provisioning.
 //!
 //! Applying (and planning/approving) requires the draft's base to be the
 //! currently applied revision; otherwise `409 Conflict` with a three-way
@@ -43,7 +44,7 @@ use async_trait::async_trait;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 use std::path::PathBuf;
 use std::sync::Arc;
 use vop_contracts::api::{
@@ -145,6 +146,8 @@ struct Meta {
     base_applied: Option<RevisionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced_by: Option<RevisionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_operation: Option<OperationId>,
     #[serde(default)]
     plan: Option<Plan>,
     #[serde(default)]
@@ -158,6 +161,22 @@ struct Meta {
 struct Loaded {
     meta: Meta,
     config: DesiredConfig,
+}
+
+/// Kept by the activation alone, never available to a direct config apply.
+pub(crate) struct ActivationApproval {
+    draft: RevisionId,
+    plan_hash: String,
+    token: ApprovalToken,
+}
+
+/// A running activation can finish the apply it already authorized. This
+/// cannot be cloned, serialized, or transferred to a different operation.
+#[derive(Debug)]
+pub(crate) struct ActivationGrant {
+    draft: RevisionId,
+    plan_hash: String,
+    operation: OperationId,
 }
 
 fn is_live(s: RevisionStatus) -> bool {
@@ -424,6 +443,7 @@ impl ConfigTxn {
                 status: revision_status_to_api(row.status),
                 base_applied: row.parent_id.map(rev_id),
                 replaced_by: None,
+                retry_operation: None,
                 plan: None,
                 issues: Vec::new(),
                 summary: String::new(),
@@ -637,11 +657,16 @@ impl ConfigTxn {
     /// `POST /config/drafts`.
     pub fn create_draft(&self, actor: &Actor, req: CreateDraft) -> Result<DraftView, ApiError> {
         let _edit = self.editing.lock();
-        self.create_draft_locked(actor, req)
+        self.create_draft_locked(actor, req, None)
     }
 
     // Keep the check for newer proposals and the retry insert under one edit lock.
-    fn create_draft_locked(&self, actor: &Actor, req: CreateDraft) -> Result<DraftView, ApiError> {
+    fn create_draft_locked(
+        &self,
+        actor: &Actor,
+        req: CreateDraft,
+        retry_operation: Option<OperationId>,
+    ) -> Result<DraftView, ApiError> {
         let applied = self.applied()?;
         let applied_id = applied.as_ref().map(|(id, ..)| *id);
         if let Some(b) = req.base
@@ -658,6 +683,7 @@ impl ConfigTxn {
             status: RevisionStatus::Draft,
             base_applied: applied_id,
             replaced_by: None,
+            retry_operation,
             plan: None,
             issues: Vec::new(),
             summary: format!("draft by {}", actor.user),
@@ -702,6 +728,7 @@ impl ConfigTxn {
             status: RevisionStatus::Draft,
             base_applied: l.meta.base_applied,
             replaced_by: None,
+            retry_operation: None,
             plan: None,
             issues: Vec::new(),
             summary: format!("draft by {} (from {id})", actor.user),
@@ -792,6 +819,7 @@ impl ConfigTxn {
             steps,
             plan_hash,
             requires_approval: true,
+            host_access: None,
         };
         // A patch, approval, discard or another apply can finish while the
         // pipeline computes impact. Never revive the old revision.
@@ -820,6 +848,34 @@ impl ConfigTxn {
         req: &ApproveDraft,
     ) -> Result<(), ApiError> {
         let _edit = self.editing.lock();
+        let token = self.approve_locked(actor, id, req)?;
+        self.tokens.lock().insert(id, token);
+        self.event(id, ConfigChange::Approved);
+        Ok(())
+    }
+
+    pub(crate) fn approve_activation(
+        &self,
+        actor: &Actor,
+        id: RevisionId,
+        req: &ApproveDraft,
+    ) -> Result<ActivationApproval, ApiError> {
+        let _edit = self.editing.lock();
+        let token = self.approve_locked(actor, id, req)?;
+        self.event(id, ConfigChange::Approved);
+        Ok(ActivationApproval {
+            draft: id,
+            plan_hash: req.plan_hash.clone(),
+            token,
+        })
+    }
+
+    fn approve_locked(
+        &self,
+        actor: &Actor,
+        id: RevisionId,
+        req: &ApproveDraft,
+    ) -> Result<ApprovalToken, ApiError> {
         let l = self.load(id)?;
         if l.meta.status != RevisionStatus::Planned {
             return Err(invalid_state(format!(
@@ -868,19 +924,10 @@ impl ConfigTxn {
         let mut meta = l.meta;
         meta.status = RevisionStatus::Approved;
         self.store_meta(id, &meta)?;
-        self.tokens.lock().insert(id, token);
-        self.event(id, ConfigChange::Approved);
-        Ok(())
+        Ok(token)
     }
 
-    /// `POST /config/drafts/{id}/apply`: starts the apply operation.
-    pub async fn apply(
-        &self,
-        actor: &Actor,
-        origin: Origin,
-        id: RevisionId,
-        req: &ApplyDraft,
-    ) -> Result<OperationId, ApiError> {
+    fn approved_plan(&self, id: RevisionId, plan_hash: &str) -> Result<(Loaded, Plan), ApiError> {
         let l = self.load(id)?;
         if l.meta.status != RevisionStatus::Approved {
             return Err(ApiError::new(
@@ -893,25 +940,95 @@ impl ConfigTxn {
             .plan
             .clone()
             .ok_or_else(|| invalid_state("no plan computed"))?;
-        if plan.plan_hash != req.plan_hash {
+        if plan.draft != id || plan.base != l.meta.base_applied || plan.plan_hash != plan_hash {
             return Err(ApiError::new(
                 ApiErrorCode::Conflict,
                 "the approved plan differs from the requested one",
             ));
         }
         self.check_base(&l)?;
-        let reservation = self.reserve(id)?;
-        let token = self.tokens.lock().remove(&id).ok_or_else(|| {
-            ApiError::new(
+        Ok((l, plan))
+    }
+
+    /// Consume the token while it is fresh, before any host changes. An
+    /// activation that waited too long in the queue must still fail.
+    pub(crate) fn begin_activation(
+        &self,
+        operation: OperationId,
+        approval: ActivationApproval,
+    ) -> Result<ActivationGrant, ApiError> {
+        let (_, plan) = self.approved_plan(approval.draft, &approval.plan_hash)?;
+        self.approvals.verify(
+            &approval.token,
+            &ApprovalSubject::ConfigPlan {
+                draft: plan.draft,
+                plan_hash: plan.plan_hash,
+            },
+        )?;
+        Ok(ActivationGrant {
+            draft: approval.draft,
+            plan_hash: approval.plan_hash,
+            operation,
+        })
+    }
+
+    pub(crate) async fn apply_activation(
+        &self,
+        actor: &Actor,
+        operation: OperationId,
+        grant: ActivationGrant,
+    ) -> Result<OperationId, ApiError> {
+        if grant.operation != operation {
+            return Err(ApiError::new(
                 ApiErrorCode::ApprovalInvalid,
-                "the approval was already used; approve again",
-            )
-        })?;
+                "the plan belongs to a different activation",
+            ));
+        }
+        let (l, plan) = self.approved_plan(grant.draft, &grant.plan_hash)?;
+        let reservation = self.reserve(grant.draft)?;
+        self.submit_apply(actor, Origin::System, l, plan, reservation)
+            .await
+    }
+
+    /// `POST /config/drafts/{id}/apply`: starts the apply operation.
+    pub async fn apply(
+        &self,
+        actor: &Actor,
+        origin: Origin,
+        id: RevisionId,
+        req: &ApplyDraft,
+    ) -> Result<OperationId, ApiError> {
+        let (l, plan) = self.approved_plan(id, &req.plan_hash)?;
+        let (token, reservation) = {
+            // An unrelated direct apply must not even briefly claim the
+            // activation's apply slot. Keep direct tokens on a busy slot.
+            let mut tokens = self.tokens.lock();
+            let Entry::Occupied(token) = tokens.entry(id) else {
+                return Err(ApiError::new(
+                    ApiErrorCode::ApprovalInvalid,
+                    "no direct apply approval is available for this revision",
+                ));
+            };
+            let reservation = self.reserve(id)?;
+            (token.remove(), reservation)
+        };
         let subject = ApprovalSubject::ConfigPlan {
             draft: id,
             plan_hash: plan.plan_hash.clone(),
         };
         self.approvals.verify(&token, &subject)?;
+        self.submit_apply(actor, origin, l, plan, reservation).await
+    }
+
+    async fn submit_apply(
+        &self,
+        actor: &Actor,
+        origin: Origin,
+        l: Loaded,
+        plan: Plan,
+        reservation: Reservation,
+    ) -> Result<OperationId, ApiError> {
+        let id = plan.draft;
         let previous = self.applied()?.map(|(rid, c, _)| (rid, c));
         let input = ApplyInput {
             draft: id,
@@ -990,10 +1107,20 @@ impl ConfigTxn {
         Ok(())
     }
 
+    /// The failed activation that produced this retry, including after restart.
+    pub(crate) fn retry_operation(&self, id: RevisionId) -> Result<Option<OperationId>, ApiError> {
+        Ok(self.load(id)?.meta.retry_operation)
+    }
+
     /// Preserve the operator's settings in a fresh, unapproved draft when
     /// provisioning or the nested apply fails. Keep the apply outcome on
     /// the original revision and leave any newer proposal alone.
-    pub(crate) fn activation_failed(&self, actor: &Actor, id: RevisionId) -> Result<(), ApiError> {
+    pub(crate) fn activation_failed(
+        &self,
+        actor: &Actor,
+        id: RevisionId,
+        operation: Option<OperationId>,
+    ) -> Result<(), ApiError> {
         let _edit = self.editing.lock();
         let l = self.load(id)?;
         let mut meta = l.meta;
@@ -1001,7 +1128,10 @@ impl ConfigTxn {
             return Ok(());
         }
         match meta.status {
-            RevisionStatus::Approved if self.tokens.lock().remove(&id).is_some() => {
+            // An activation owns its approval from submission, even if it
+            // already consumed the token or never reached its first step.
+            RevisionStatus::Approved if self.applying() != Some(id) => {
+                self.tokens.lock().remove(&id);
                 self.set_storage_status(
                     id,
                     rec::RevisionStatus::Approved,
@@ -1036,6 +1166,7 @@ impl ConfigTxn {
                 config: Some(l.config),
                 secrets,
             },
+            operation,
         )?;
         meta.replaced_by = Some(replacement.id);
         self.store_meta(id, &meta)

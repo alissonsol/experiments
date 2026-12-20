@@ -183,7 +183,7 @@ describe('attention sound', () => {
     banner.dispose();
   });
 
-  it('Enter on the focused Acknowledge button acknowledges; failures restore the item', async () => {
+  it('Enter on the focused Dismiss notification button acknowledges; failures restore the item', async () => {
     const srv = server();
     const a = session(srv);
     const banner = attentionBanner(a.ctrl, a.store);
@@ -191,7 +191,7 @@ describe('attention sound', () => {
     srv.broadcast({ type: 'attention', data: attentionItem('1') });
     srv.broadcast({ type: 'attention', data: attentionItem('2', { kind: { kind: 'approval_required', approval_id: 'ap1' } }) });
     expect(banner.el.getAttribute('role')).toBe('alert');
-    expect(banner.el.textContent).toContain('Acknowledge all');
+    expect(banner.el.textContent).toContain('Dismiss all notifications');
     const btn = banner.el.querySelector('button.ack') as HTMLButtonElement;
     btn.focus();
     btn.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));

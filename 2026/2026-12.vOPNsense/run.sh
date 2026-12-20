@@ -4,7 +4,8 @@
 # GUID 42d63f56-d43a-4c02-a3d6-fe8c450d7bad
 # Launch the most recent successful vOPNsense build (design 3.4).
 #
-# Never builds, never elevates, never changes network settings. Delegates to
+# Never builds or activates networking. An explicit service upgrade uses the
+# existing polkit installer. Normal launch delegates to
 # `dist/current/bin/vopnsensectl open-gui`, which
 #   * connects to the controller (/run/vopnsense/api.sock when the service is
 #     installed, else the abstract socket @vopnsense-controller of a
@@ -27,6 +28,7 @@
 set -euo pipefail
 
 readonly EX_USAGE=64
+readonly EX_TEMPFAIL=75
 readonly EX_CONFIG=78
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -35,7 +37,8 @@ readonly CURRENT="$ROOT/dist/current"
 
 usage() {
   cat <<'USAGE'
-Usage: run.sh [--native | --browser] [--skeleton] [--help] [-- EXTRA-ARGS...]
+Usage: run.sh [--native | --browser] [--upgrade-service] [-- EXTRA-ARGS...]
+       run.sh --skeleton | --help
 
 Launches the most recent successful build (dist/current) through
 `dist/current/bin/vopnsensectl open-gui`. It never rebuilds; run ./build.sh
@@ -47,11 +50,18 @@ installed service, the controller starts in setup mode for the current user.
   --browser    Open only the browser GUI (prints the one-time login URL).
                Default: the native GUI only in a graphical session (when
                the build has it); status and URL otherwise.
+  --upgrade-service
+               Install a differing tested build and restart the existing
+               service through polkit before opening the GUI. First wait
+               for operations to finish and quit the GUI from the tray.
+               Without this flag, only an explicit choice in the graphical
+               upgrade prompt can start installation.
   --skeleton   Structural check only (scripts/dev/check-tree.sh); launches
                nothing.
   -h, --help   Show this help.
 
-Exit codes: 0 ok, 64 usage, 78 no successful build; otherwise the
+Exit codes: 0 ok, 64 usage, 75 busy, 78 no successful build or upgrade
+unavailable. Other failures return the install-service.sh or
 vopnsensectl status (69 controller unreachable or unresponsive,
 77 not authorized).
 USAGE
@@ -60,6 +70,7 @@ USAGE
 orig_args=("$@")
 mode=""
 skeleton=0
+upgrade=0
 extra=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -71,6 +82,7 @@ while [[ $# -gt 0 ]]; do
       fi
       mode="$1" ;;
     --skeleton) skeleton=1 ;;
+    --upgrade-service) upgrade=1 ;;
     --) shift; extra=("$@"); break ;;
     *) printf 'Unknown option: %s. Use run.sh --help.\n' "$1" >&2; exit "$EX_USAGE" ;;
   esac
@@ -78,7 +90,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ $skeleton -eq 1 ]]; then
-  if [[ -n "$mode" || ${#extra[@]} -gt 0 ]]; then
+  if [[ -n "$mode" || ${#extra[@]} -gt 0 || $upgrade -eq 1 ]]; then
     printf '%s\n' 'Usage: run.sh --skeleton (no other options)' >&2
     exit "$EX_USAGE"
   fi
@@ -131,6 +143,116 @@ fi
 
 export VOPNSENSE_RELEASE_DIR="$release"
 export VOPNSENSE_PROJECT_DIR="$ROOT"
+
+# The installed controller and helper do not change when dist/current moves.
+# A version (or even a Git commit) can span many builds, including dirty ones.
+prefix="${VOP_INSTALLED_PREFIX:-/opt/vopnsense/current}"
+graphical="${WAYLAND_DISPLAY:-}${DISPLAY:-}"
+same_release() {
+  [[ "${1##*/}" == "${release##*/}" && -s "$release/SHA256SUMS" ]] &&
+    cmp -s -- "$release/BUILD_INFO" "$1/BUILD_INFO" &&
+    cmp -s -- "$release/SHA256SUMS" "$1/SHA256SUMS"
+}
+
+release_warning() {
+  printf 'run.sh: WARNING: %s\n' "$1" >&2
+  if [[ -n "$graphical" ]]; then
+    if command -v zenity >/dev/null 2>&1; then
+      zenity --warning --no-markup --title="vOPNsense service" --text="$1" || true
+    elif command -v notify-send >/dev/null 2>&1; then
+      notify-send "vOPNsense service" "$1" || true
+    fi
+  fi
+}
+
+# Check the installed controller, never a setup-mode fallback. The activity
+# overlay in status does not include every running or queued operation.
+check_operations() {
+  VOPNSENSE_API_SOCK=/run/vopnsense/api.sock "$ctl" operations list |
+    /usr/bin/python3 -I -c '
+import json, sys
+try:
+    ops = json.load(sys.stdin)["operations"]
+    terminal = {"succeeded", "failed", "rolled_back", "cancelled"}
+    sys.exit(0 if isinstance(ops, list) and all(op["state"] in terminal for op in ops) else 1)
+except (ValueError, KeyError, TypeError):
+    sys.exit(1)'
+}
+
+check_installed_release() {
+  local installed installed_id local_id="${release##*/}" message reason="" command_line rc
+  # Development sockets and first-run setup have no installed upgrade target.
+  if [[ "${VOPNSENSE_API_SOCK:-/run/vopnsense/api.sock}" != /run/vopnsense/api.sock ||
+        ( ! -e "$prefix" && ! -L "$prefix" ) ]]; then
+    if [[ $upgrade -eq 1 ]]; then
+      printf '%s\n' 'An upgrade requires an existing installation and the default service socket.' >&2
+      exit "$EX_CONFIG"
+    fi
+    return 0
+  fi
+  if ! installed="$(cd -- "$prefix" 2>/dev/null && pwd -P)"; then
+    release_warning "Cannot read the installed release at $prefix. Check the installation before changing networking."
+    if [[ $upgrade -eq 1 ]]; then exit "$EX_CONFIG"; fi
+    return 0
+  fi
+  if same_release "$installed"; then
+    if [[ $upgrade -eq 1 ]]; then printf 'Service release %s is already installed.\n' "$local_id" >&2; fi
+    return 0
+  fi
+
+  installed_id="${installed##*/}"
+  message="Installed service release: $installed_id
+Local build: $local_id
+The releases differ or could not be verified. Update the service before making network changes."
+  if [[ ! -x "$installed/libexec/vopnsense-install" ]]; then
+    reason="The service installer is missing or inaccessible. Check the installation before upgrading."
+  elif [[ ! -s "$release/SHA256SUMS" || ! -x "$release/libexec/vopnsense-install" ]] ||
+      ! grep -q '"tests":"run"' "$release/BUILD_INFO" 2>/dev/null; then
+    reason="A complete tested build is required. Run ./build.sh first."
+  elif [[ "$installed_id" =~ ^[0-9]{8}T[0-9]{6}Z- && "${local_id:0:16}" < "${installed_id:0:16}" ]]; then
+    reason="The installed build is newer. Rebuild from the current source before upgrading."
+  fi
+  if [[ -n "$reason" ]]; then
+    release_warning "$message
+$reason"
+    if [[ $upgrade -eq 1 ]]; then exit "$EX_CONFIG"; fi
+    return 0
+  fi
+
+  message="$message
+
+Wait for operations to finish and choose Quit GUI in the tray. Upgrading requires administrator authentication and restarts the controller."
+  printf -v command_line '%q --upgrade-service' "$ROOT/run.sh"
+  if [[ $upgrade -eq 1 ]]; then
+    printf '%s\n' "$message" >&2
+  elif [[ -n "$graphical" ]] && command -v zenity >/dev/null 2>&1; then
+    printf 'run.sh: WARNING: %s\nTo upgrade, run %s\n' "$message" "$command_line" >&2
+    if zenity --question --no-markup --default-cancel --title="vOPNsense service" \
+        --ok-label="Upgrade and restart" --cancel-label="Open existing service" --text="$message"; then
+      upgrade=1
+    fi
+  else
+    release_warning "$message
+To upgrade, run $command_line"
+  fi
+  if [[ $upgrade -eq 0 ]]; then return 0; fi
+  if ! check_operations; then
+    release_warning "Upgrade deferred. An operation is pending or the controller could not be checked. Review 'vopnsensectl operations list' and 'systemctl status vopnsensed' before retrying."
+    exit "$EX_TEMPFAIL"
+  fi
+  if VOP_UPGRADE_FROM="$installed" "$ROOT/scripts/host/install-service.sh" --start; then
+    if ! same_release "$(cd -- "$prefix" && pwd -P)"; then
+      release_warning "The installed release still differs after the upgrade. Check the installation before continuing."
+      exit "$EX_CONFIG"
+    fi
+  else
+    rc=$?
+    release_warning "The service upgrade failed (exit $rc). Check the installer output. Run without --upgrade-service for recovery."
+    exit "$rc"
+  fi
+}
+check_installed_release
+
 args=(open-gui)
 if [[ -n "$mode" ]]; then
   args+=("$mode")

@@ -34,7 +34,7 @@ use vop_host::hypervisors::{ExclusivityReport, ForeignVmEntry};
 /// Also used by the host administration path acknowledgement
 /// ([`super::admin_path`]).
 pub(super) struct Pending {
-    id: ApprovalId,
+    pub(super) id: ApprovalId,
     rx: oneshot::Receiver<ApprovalToken>,
 }
 
@@ -176,7 +176,10 @@ pub async fn ensure_exclusive(
                 report.limitations.join("; "),
                 false,
             )?;
-            cx.report("waiting for the acknowledgement of a scan-only exclusivity check");
+            cx.waiting_for_approval(
+                p.id,
+                "Waiting for approval of a scan-only exclusivity check",
+            );
             decided(ctx, &mut p, tuning.approval_wait, tuning.poll).await?;
         }
         return Ok(report.limitations);
@@ -201,12 +204,16 @@ pub async fn ensure_exclusive(
         )?;
         pending.push(p);
     }
-    cx.report(format!(
-        "waiting for {} foreign VM shutdown approval(s)",
-        pending.len()
-    ));
     let mut tokens = Vec::with_capacity(pending.len());
-    for p in &mut pending {
+    for (i, p) in pending.iter_mut().enumerate() {
+        cx.waiting_for_approval(
+            p.id,
+            format!(
+                "Waiting for approval to shut down foreign VM {} of {}",
+                i + 1,
+                plan.len()
+            ),
+        );
         tokens.push(decided(ctx, p, tuning.approval_wait, tuning.poll).await?);
     }
     for ((vm, op), token) in plan.into_iter().zip(tokens) {

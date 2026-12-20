@@ -7,7 +7,7 @@
 //! recorded rollback outcome. Progress events ([`OperationProgress`]) are
 //! published on the event bus.
 
-use crate::ids::{Actor, OperationId};
+use crate::ids::{Actor, ApprovalId, OperationId};
 use crate::units::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -189,6 +189,10 @@ pub struct Operation {
     pub ended_at: Option<UtcTimestamp>,
     /// Latest message.
     pub message: Option<String>,
+    /// Decision the current step is waiting for. Read impact and expiry from GET /approvals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_approval_id: Option<ApprovalId>,
     /// Rollback outcome on failure.
     pub rollback: Option<RollbackOutcome>,
     /// Who requested it.
@@ -215,6 +219,7 @@ impl Operation {
             started_at: None,
             ended_at: None,
             message: None,
+            pending_approval_id: None,
             rollback: None,
             requested_by: None,
         }
@@ -252,6 +257,7 @@ impl Operation {
                 .find(|s| s.state == StepState::Running)
                 .map(|s| s.name.clone()),
             message: self.message.clone(),
+            pending_approval_id: self.pending_approval_id,
             ts,
         }
     }
@@ -273,6 +279,10 @@ pub struct OperationProgress {
     pub step: Option<String>,
     /// Message.
     pub message: Option<String>,
+    /// Pending decision for this operation, absent when no decision is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pending_approval_id: Option<ApprovalId>,
     /// Event time.
     pub ts: UtcTimestamp,
 }
@@ -296,12 +306,15 @@ mod tests {
         op.steps[2].state = StepState::Running;
         assert_eq!(op.computed_progress(), 50);
         op.progress_pct = op.computed_progress();
+        op.pending_approval_id = Some(ApprovalId::new());
         let p = op.progress(UtcTimestamp(5));
+        assert_eq!(p.pending_approval_id, op.pending_approval_id);
         assert_eq!(p.step.as_deref(), Some("c"));
         assert_eq!(p.progress_pct, 50);
         json_round_trip(&p);
         assert_eq!(op.duration_ms(), None);
         op.ended_at = Some(UtcTimestamp(7_000));
+        op.pending_approval_id = None;
         assert_eq!(op.duration_ms(), Some(7_000));
         op.rollback = Some(RollbackOutcome::Partial {
             details: "x".into(),

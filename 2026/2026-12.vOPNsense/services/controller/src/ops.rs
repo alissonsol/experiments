@@ -44,7 +44,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_domain::events::DomainEvent;
-use vop_domain::ids::{Actor, OperationId};
+use vop_domain::ids::{Actor, ApprovalId, OperationId};
 use vop_domain::operation::{
     Operation, OperationState, ResourceDomain, RollbackOutcome, StepState,
 };
@@ -132,7 +132,7 @@ pub struct StepCx {
     /// Operator who requested it.
     pub actor: Option<Actor>,
     cancel: CancellationToken,
-    report: Arc<dyn Fn(String) + Send + Sync>,
+    report: Arc<dyn Fn(String, Option<ApprovalId>) + Send + Sync>,
     note: Arc<dyn Fn(String) + Send + Sync>,
 }
 
@@ -157,7 +157,13 @@ impl StepCx {
 
     /// Publishes a progress message for the running step.
     pub fn report(&self, message: impl Into<String>) {
-        (self.report)(message.into());
+        (self.report)(message.into(), None);
+    }
+
+    /// Identify the exact decision blocking this operation, even if other
+    /// operators or unrelated operations have approvals open.
+    pub fn waiting_for_approval(&self, id: ApprovalId, message: impl Into<String>) {
+        (self.report)(message.into(), Some(id));
     }
 
     /// Records a message on the running step and publishes it as progress.
@@ -174,7 +180,7 @@ impl StepCx {
             operation_id,
             actor: None,
             cancel: CancellationToken::new(),
-            report: Arc::new(|_| {}),
+            report: Arc::new(|_, _| {}),
             note: Arc::new(|_| {}),
         }
     }
@@ -436,6 +442,7 @@ impl OpsEngine {
         for r in rows.iter().filter(|r| !r.state.is_terminal()) {
             let mut op = operation_from_storage(r);
             op.state = OperationState::Failed;
+            op.pending_approval_id = None;
             op.message = Some("interrupted by a controller restart".to_owned());
             op.ended_at = Some(self.clock.now());
             let json = serde_json::to_string(&op).ok();
@@ -546,6 +553,9 @@ impl OpsEngine {
     fn set_step(&self, id: OperationId, i: usize, state: StepState, message: Option<String>) {
         let now = self.clock.now();
         self.modify(id, |op| {
+            if op.pending_approval_id.take().is_some() {
+                op.message = None;
+            }
             if let Some(s) = op.steps.get_mut(i) {
                 if state == StepState::Running {
                     s.started_at = Some(now);
@@ -592,8 +602,11 @@ impl OpsEngine {
             operation_id: id,
             actor: requested_by,
             cancel: cancel.clone(),
-            report: Arc::new(move |m| {
-                engine.modify(id, |op| op.message = Some(m));
+            report: Arc::new(move |m, approval| {
+                engine.modify(id, |op| {
+                    op.message = Some(m);
+                    op.pending_approval_id = approval;
+                });
             }),
             // Steps run one at a time, so the running step is the caller.
             note: Arc::new(move |m| {
@@ -602,6 +615,7 @@ impl OpsEngine {
                         s.message = Some(m.clone());
                     }
                     op.message = Some(m);
+                    op.pending_approval_id = None;
                 });
             }),
         };
@@ -716,6 +730,7 @@ impl OpsEngine {
         let now = self.clock.now();
         let Some(op) = self.modify(id, |op| {
             op.state = state;
+            op.pending_approval_id = None;
             op.ended_at = Some(now);
             // A successful operation keeps its last progress report (e.g.
             // the next step for the operator); otherwise the reason.

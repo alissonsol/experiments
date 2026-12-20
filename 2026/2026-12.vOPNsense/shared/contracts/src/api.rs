@@ -1711,6 +1711,11 @@ pub struct Plan {
     pub plan_hash: String,
     /// Approval required before apply.
     pub requires_approval: bool,
+    /// Current host access warnings for this draft's exact WAN and LAN roles.
+    /// Advisory only. Activation checks the live network again before changing it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_access: Option<Vec<HostAdvisory>>,
 }
 
 impl Plan {
@@ -3335,6 +3340,7 @@ mod tests {
             steps: vec![],
             plan_hash: "h".into(),
             requires_approval: true,
+            host_access: None,
         };
         assert_eq!(p.max_impact(), ImpactKind::None);
         p.steps = vec![

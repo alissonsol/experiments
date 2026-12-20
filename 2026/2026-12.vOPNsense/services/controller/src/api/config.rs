@@ -13,6 +13,7 @@
 use super::extract::{Json, Operator, Path, Query};
 use super::{accepted, ack};
 use crate::app::AppState;
+use crate::areas::lifecycle::{admin_path, support};
 use crate::error::ApiResult;
 use axum::Router;
 use axum::extract::State;
@@ -94,7 +95,20 @@ async fn plan(
     State(ctx): State<AppState>,
     Path(id): Path<RevisionId>,
 ) -> ApiResult<axum::Json<Plan>> {
-    Ok(axum::Json(ctx.config_txn.plan(id).await?))
+    // Use this immutable revision's roles even when another draft is newer.
+    // Host facts are advisory and volatile, so keep them out of the stored
+    // plan and its hash. Activation checks them again before changing a NIC.
+    let cfg = ctx.config_txn.draft(id)?.config;
+    let ports = ctx.areas.lifecycle.ports(&ctx);
+    let checks = ports.host.advisories(&support::roles(Some(&cfg))).await;
+    let mut plan = ctx.config_txn.plan(id).await?;
+    plan.host_access = Some(
+        admin_path::access_warnings(&checks.advisories)
+            .into_iter()
+            .cloned()
+            .collect(),
+    );
+    Ok(axum::Json(plan))
 }
 
 async fn approve(
@@ -118,7 +132,22 @@ async fn apply(
 }
 
 async fn discard(State(ctx): State<AppState>, Path(id): Path<RevisionId>) -> ApiResult<Response> {
+    let activation = ctx.setup.read().activation;
     ctx.config_txn.discard(id)?;
+    // Closing the last recovery draft also closes its failed wizard run.
+    // Never detach a running or newly submitted activation.
+    if let Some(operation) = activation
+        && ctx
+            .ops
+            .get(operation)?
+            .is_some_and(|op| op.state.is_terminal())
+        && ctx.open_draft()?.is_none()
+    {
+        let mut setup = ctx.setup.write();
+        if !setup.activated && setup.activation == activation {
+            setup.activation = None;
+        }
+    }
     Ok(ack())
 }
 

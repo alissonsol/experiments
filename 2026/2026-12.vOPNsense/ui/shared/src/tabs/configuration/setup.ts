@@ -13,14 +13,16 @@
 // creation → cache/AV → telemetry → startup → review plan → activate.
 // Configuration steps edit one setup draft; activation runs its plan.
 import { actionButton } from '../../components/action';
-import { activationAdvisories, advisoryList } from '../../components/advisories';
+import { activationWarnings, advisoryList } from '../../components/advisories';
+import { approvalsPanel } from '../../components/approvals';
 import { confirmDialog } from '../../components/dialog';
 import type { FieldDef } from '../../components/form';
 import { val } from '../../components/value';
 import { h } from '../../dom';
-import type { HostAdvisory, IdsRuleDecision, OperationId, SetupStatus } from '../../generated/index';
+import type { IdsRuleDecision, Operation, OperationId, SetupStatus } from '../../generated/index';
 import { resource, sameData, type Resource } from '../../store/resource';
-import { signal } from '../../store/signal';
+import { signal, type Signal } from '../../store/signal';
+import { validOperation } from '../../store/store';
 import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '../../view';
 import { configEditor, editFields, editStatus, planView } from './page';
 import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
@@ -204,22 +206,6 @@ function idsStep(ctx: ViewContext): HTMLElement {
   );
 }
 
-/** Text under the host warnings of the review step and the Activate dialog. */
-export const ACKNOWLEDGE_NOTE =
-  'Activation asks for an approval (type APPROVE in Approvals) before it changes the host when a warning above needs an acknowledgement; denying it stops the activation with nothing changed.';
-
-/** The host warnings to read before Activate, or `null` when there are none. */
-function activationWarnings(list: readonly HostAdvisory[]): HTMLElement | null {
-  if (list.length === 0) return null;
-  return h(
-    'div',
-    { class: 'activation-advisories' },
-    h('p', null, 'Host warnings for this configuration:'),
-    advisoryList(list),
-    list.some((a) => a.ack_required) ? h('p', { class: 'note' }, ACKNOWLEDGE_NOTE) : null,
-  );
-}
-
 function reviewStep(ctx: ViewContext): HTMLElement {
   const cs = ctx.config;
   // Until vOPNsense is activated (also after deactivate-and-restore, which
@@ -239,11 +225,10 @@ function reviewStep(ctx: ViewContext): HTMLElement {
           // Fresh host facts for the draft's roles; activation does not
           // depend on them (it checks again itself).
           const current = await ctx.api.prerequisites().catch(() => null);
-          const before = activationWarnings(activationAdvisories(current?.advisories));
           const what = 'Activation saves the Ubuntu network settings before changing the host and provisioning the VM. Forwarding is interrupted during activation. Use Restore Ubuntu networking in the header to recover offline.';
           return confirmDialog({
             title: 'Activate vOPNsense',
-            message: h('div', null, h('p', null, what), before, planView(plan)),
+            message: h('div', null, h('p', null, what), planView(plan, current?.advisories ?? [])),
             phrase: ACTIVATE_PHRASE,
             danger: true,
             okLabel: 'Activate',
@@ -251,21 +236,111 @@ function reviewStep(ctx: ViewContext): HTMLElement {
         }),
       }),
     ),
-    loaded(ctx, pre, (p) => activationWarnings(activationAdvisories(p.advisories))),
     reactive(ctx.scope, () => {
       const issues = cs.issues.get();
       const plan = cs.plan.get();
+      const preflight = pre.data.get();
       return [
         issues.length ? h('ul', { class: 'issues', role: 'alert' }, issues.map((i) => h('li', { class: `issue issue-${i.severity}` }, `${i.path}: ${i.message}`))) : null,
-        plan ? planView(plan) : h('p', { class: 'muted' }, 'Create the plan to see the impact before activation.'),
+        preflight ? null : val(null, pre.state.get().error ?? 'loading host warnings'),
+        plan ? planView(plan, preflight?.advisories ?? []) : [
+          activationWarnings(undefined, preflight?.advisories),
+          h('p', { class: 'muted' }, 'Create the plan to see the impact before activation.'),
+        ],
       ];
     }),
   );
 }
 
+function activationFailure(op: Operation): HTMLElement {
+  const step = op.steps.find((s) => s.state === 'failed');
+  return h(
+    'section', { class: 'panel activation-failure', role: 'alert' },
+    h('h2', null, op.state === 'rolled_back' ? 'Activation rolled back' : op.state === 'cancelled' ? 'Activation cancelled' : 'Activation failed'),
+    kv([['Operation', op.id], ['Failed step', step?.name ?? 'See Operations & events']]),
+    step?.message ? h('p', null, step.message) : null,
+    op.message && op.message !== step?.message ? h('p', null, op.message) : null,
+    op.rollback && op.rollback.kind !== 'complete' ? h('p', { class: 'error-text' }, 'Check the host before retrying. ', op.rollback.details) : null,
+    h('p', null, 'Review the saved settings and re-enter any new passwords. In Review plan & activate, select Validate, Plan, then Activate. Stay here to answer any new approval request before it expires.'),
+  );
+}
+
+/** Follow the submitted operation immediately. On reconnect the setup
+ * status identifies it, including a failed activation with a new draft. */
+function activationStatus(ctx: ViewContext, status: Resource<SetupStatus>, busy: Signal<boolean>): HTMLElement {
+  const target = signal<OperationId | null>(null);
+  const cs = ctx.config;
+  ctx.scope.effect(() => {
+    const st = status.data.get();
+    if (cs.submitted.peek()?.kind !== 'setup.activate') {
+      target.set(st && !st.setup_mode && st.step !== 'complete' ? st.activation : null);
+    }
+  });
+  ctx.scope.effect(() => {
+    const sent = cs.submitted.get();
+    if (sent?.kind === 'setup.activate') target.set(sent.id);
+  });
+  return reactive(ctx.scope, (scope) => {
+    const id = target.get();
+    busy.set(!!id);
+    if (!id) return null;
+    let finished: Operation | null = null;
+    const operation = resource(scope, ctx.store, async () => {
+      if (finished) return finished;
+      const op = await ctx.api.operation(id);
+      if (!validOperation(op) || op.id !== id || op.kind !== 'setup.activate') {
+        throw new Error('Could not verify the activation. Check Operations & events.');
+      }
+      if (!scope.disposed && op.state !== 'running' && op.state !== 'queued') {
+        if (cs.submitted.peek()?.id === id) await cs.refreshSubmission(op);
+        finished = op;
+        if (!scope.disposed) {
+          busy.set(false);
+          void status.reload();
+          // The operation may finish just before the controller saves
+          // its replacement draft. Check again if we missed that event.
+          scope.timeout(() => void status.reload(), 2_000);
+        }
+      }
+      return op;
+    }, { topics: ['operations', 'approvals'] });
+    scope.interval(() => {
+      if (!finished && !operation.loading.peek()) void operation.reload();
+    }, 2_000);
+    // Keep a decision in progress mounted across unrelated progress updates.
+    const request = signal<string | null>(null);
+    scope.effect(() => {
+      const op = operation.data.get();
+      request.set(op?.state === 'running' && operation.status.get() === 'fresh' ? op.pending_approval_id ?? null : null);
+    });
+    return [
+      reactive(scope, (child) => {
+        const pending = request.get();
+        if (!pending) return null;
+        const panel = approvalsPanel({ ...ctx, scope: child }, pending);
+        panel.classList.add('activation-approval');
+        queueMicrotask(() => { if (panel.isConnected) panel.scrollIntoView?.({ block: 'nearest' }); });
+        return panel;
+      }),
+      reactive(scope, () => {
+        const op = operation.data.get();
+        if (!op || (!finished && operation.status.get() !== 'fresh')) {
+          return h('p', { role: 'status' }, operation.state.get().error ?? 'Checking activation progress…');
+        }
+        if (op.state === 'succeeded') return null;
+        if (op.state !== 'running' && op.state !== 'queued') return activationFailure(op);
+        const step = op.steps.find((s) => s.state === 'running');
+        return h('p', { role: 'status' }, `Activation ${op.progress_pct}% · ${step?.name ?? op.state} `, op.message ?? step?.message);
+      }),
+    ];
+  });
+}
+
 /** The setup wizard view. */
 export function setupView(ctx: ViewContext): HTMLElement {
-  const status = resource(ctx.scope, ctx.store, () => ctx.api.setupStatus(), { topics: ['operations', 'state'] });
+  const status = resource(ctx.scope, ctx.store, () => ctx.api.setupStatus(), { topics: ['operations', 'state', 'config'] });
+  const busy = signal(false);
+  const activation = activationStatus(ctx, status, busy);
   const index = signal(0);
   void ctx.config.load();
   // Every saved field can advance the server draft number. Keep that
@@ -275,7 +350,8 @@ export function setupView(ctx: ViewContext): HTMLElement {
   ctx.scope.effect(() => {
     const st = status.data.get();
     layout.set(st && { ...st, draft: null });
-    if (!st || checkedDraft) return;
+    if (!st || checkedDraft || busy.get()) return;
+    if (st.activation && st.draft === null) return;
     checkedDraft = true;
     // Setup-mode drafts are not carried over the handover: nothing to resume.
     if (st.setup_mode || st.step === 'complete') return;
@@ -360,7 +436,7 @@ export function setupView(ctx: ViewContext): HTMLElement {
             ? kv([['Mode', 'setup mode (before the service is installed)'], ['Setup step', st.value.step]])
             : kv([['Setup step', st.value.step], ['Prerequisites satisfied', st.value.prerequisites_ok ? 'yes' : 'no']])
           : val(null, st.error ?? 'loading'),
-        ['interfaces', 'form', 'fields', 'failure', 'ids', 'exclusions', 'review'].includes(step.kind) ? editFields(c, content) : content,
+        ['interfaces', 'form', 'fields', 'failure', 'ids', 'exclusions', 'review'].includes(step.kind) ? editFields(c, content, busy) : content,
         toolbar(
           h('button', { type: 'button', disabled: i === 0, onclick: () => index.set(Math.max(0, i - 1)) }, 'Back'),
           h('button', { type: 'button', class: 'primary', disabled: i === steps.length - 1, onclick: () => index.set(Math.min(steps.length - 1, i + 1)) }, 'Next'),
@@ -368,5 +444,5 @@ export function setupView(ctx: ViewContext): HTMLElement {
       ),
     );
   });
-  return h('div', { class: 'setup' }, h('h1', null, 'Setup'), editStatus(ctx), body);
+  return h('div', { class: 'setup' }, h('h1', null, 'Setup'), activation, editStatus(ctx, true), body);
 }

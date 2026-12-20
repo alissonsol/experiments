@@ -1582,6 +1582,7 @@ async fn soak_history_paging_and_operation_events() {
             state,
             progress_pct: 100,
             step: None,
+            pending_approval_id: None,
             message: None,
             ts: UtcTimestamp::now(),
         })

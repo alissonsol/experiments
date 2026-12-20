@@ -148,7 +148,7 @@ pub async fn ensure_admin_path(
                 .collect::<Vec<_>>(),
         }),
     };
-    let impact = format!(
+    let mut impact = format!(
         "{}. Approve only with another way to reach the host (a wired NIC outside WAN and LAN, \
          or the local console); a session over a WAN or LAN NIC drops when {change} proceeds.",
         ack.iter()
@@ -156,6 +156,10 @@ pub async fn ensure_admin_path(
             .collect::<Vec<_>>()
             .join("; ")
     );
+    if !rest.is_empty() {
+        impact.push(' ');
+        impact.push_str(&joined(&rest));
+    }
     let mut p = exclusivity::request(
         ctx,
         actor,
@@ -165,7 +169,10 @@ pub async fn ensure_admin_path(
         impact,
         true,
     )?;
-    cx.report("waiting for the acknowledgement of the host administration path (type APPROVE)");
+    cx.waiting_for_approval(
+        p.id,
+        "Waiting for approval of the host administration path (type APPROVE)",
+    );
     let tuning = ctx.areas.lifecycle.tuning();
     exclusivity::decided(ctx, &mut p, tuning.approval_wait, tuning.poll).await?;
     let mut note = format!("acknowledged: {}", joined(&ack));
@@ -371,6 +378,7 @@ mod tests {
                 .impact
                 .as_deref()
                 .is_some_and(|i| i.contains("access.role_nic_session message")
+                    && i.contains("access.role_nic_default_route message")
                     && i.contains("drops when activation proceeds")),
             "{:?}",
             asked[0].impact

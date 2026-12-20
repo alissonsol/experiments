@@ -6329,6 +6329,16 @@
             "description": "Draft.",
             "minimum": 0
           },
+          "host_access": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/HostAdvisory"
+            },
+            "description": "Current host access warnings for this draft's exact WAN and LAN roles.\nAdvisory only. Activation checks the live network again before changing it."
+          },
           "plan_hash": {
             "type": "string",
             "description": "Plan hash bound into the approval."

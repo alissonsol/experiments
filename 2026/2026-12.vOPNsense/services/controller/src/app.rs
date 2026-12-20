@@ -429,9 +429,17 @@ impl AppContext {
 
     /// `GET /setup/status`.
     pub fn setup_status(&self) -> Result<SetupStatus, ApiError> {
-        let progress = self.setup.read().clone();
+        let mut progress = self.setup.read().clone();
         let root = self.runtime_root();
         let draft = self.open_draft()?;
+        // A controller restart loses the live operation pointer. The
+        // recovery draft identifies its own failed run in durable metadata.
+        if !progress.activated
+            && progress.activation.is_none()
+            && let Some(id) = draft
+        {
+            progress.activation = self.config_txn.retry_operation(id)?;
+        }
         let applied = self.config_txn.applied()?.is_some();
         let root_path = root
             .as_ref()

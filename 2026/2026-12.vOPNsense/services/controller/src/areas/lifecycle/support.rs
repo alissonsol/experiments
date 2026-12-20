@@ -15,6 +15,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
+use vop_contracts::api::RevisionStatus;
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_contracts::privileged::{ApprovalRequirement, PrivOp, PrivOutput, PrivRequest};
 use vop_domain::approval::ApprovalKind;
@@ -70,13 +71,18 @@ pub fn applied(ctx: &AppState) -> Option<(RevisionId, DesiredConfig)> {
     }
 }
 
-/// The applied configuration, or the newest revision (setup).
+/// The applied configuration, or the current proposal during setup.
+/// A discarded or failed revision is history, not a choice of role NICs.
 pub fn current_config(ctx: &AppState) -> Option<DesiredConfig> {
     if let Some((_, c)) = applied(ctx) {
         return Some(c);
     }
     let list = ctx.config_txn.revisions().ok()?;
-    let id = list.revisions.iter().map(|r| r.id).max()?;
+    let latest = list.revisions.iter().max_by_key(|r| r.id)?;
+    let id = match latest.status {
+        RevisionStatus::Approved | RevisionStatus::Applying => latest.id,
+        _ => ctx.open_draft().ok()??,
+    };
     ctx.config_txn.draft(id).ok().map(|d| d.config)
 }
 
