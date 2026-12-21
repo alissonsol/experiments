@@ -53,6 +53,13 @@ is attributed to the operator's uid in the audit log.
 - After a failed activation, `GET /setup/status` can return both the
   replacement `draft` and the failed `activation` ID. Fetch the operation for
   step details and obtain a fresh approval before retrying.
+- `GET /av/limits` reports current antivirus settings and verification.
+  For a read-only recommendation, use `?draft=<revision>` for an exact
+  draft or `?setup=true` for the values in `GET /config` before editing.
+  A preview returns the proposed limits in `configured`, the VM memory in
+  bytes in `proposal_memory`, and no verification. Check that the memory
+  matches the draft before offering approval. A controller that ignores
+  the query omits `proposal_memory`.
 - Errors use the contract error body: a code, a message and validation
   `issues` with field paths. Common statuses: `409` (conflict, with a
   three-way diff for stale drafts), `422` (validation), `428` (a separate

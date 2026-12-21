@@ -103,10 +103,10 @@ export const FIELDS = {
   ],
   updates: [f('updates.phased', 'Phased updates', 'bool'), f('updates.check_interval_hours', 'Check interval (h)', 'number')],
   vm: [
-    f('resources.vcpus', 'vCPUs', 'number'),
-    f('resources.memory', 'Memory', 'bytes'),
-    f('resources.system_disk', 'System disk', 'bytes'),
-    f('resources.cache_disk', 'Cache disk', 'bytes'),
+    f('resources.vcpus', 'vCPUs', 'number', { help: 'New installations start with the physical core count minus two, between 4 and 12 vCPUs.' }),
+    f('resources.memory', 'Memory', 'bytes', { byteUnit: 'GiB', help: 'Setup reserves 6 GiB for Ubuntu, limits the proposal to 8–32 GiB and rounds down to the nearest 0.5 GiB. Review antivirus limits after changing memory.' }),
+    f('resources.system_disk', 'System disk', 'bytes', { byteUnit: 'GiB', help: 'The initial system disk is 40 GiB. Existing disks can only grow.' }),
+    f('resources.cache_disk', 'Cache disk', 'bytes', { byteUnit: 'GiB', help: 'At 0 GiB the cache can use up to a quarter of the system disk. A separate disk reserves its full size on the host at VM startup.' }),
     f('resources.cpu_pinning', 'CPU pinning', 'json'),
     f('resources.hugepages', 'Huge pages', 'bool'),
   ],
@@ -397,6 +397,56 @@ function proxyCacheExtras(ctx: ViewContext): HTMLElement {
       run: () => ctx.api.purgeCache({ confirmation: PHRASES.purge }),
     }),
   );
+}
+
+/** The scanner budget depends on the proposed VM, which may differ from
+ * the running one. A proposal alone never constitutes operator approval. */
+export function setupAntivirus(ctx: ViewContext): HTMLElement {
+  return reactive(ctx.scope, (scope) => {
+    const draft = ctx.config.draft.get();
+    const cfg = ctx.config.proposed();
+    if (!cfg) return null;
+    const approved = cfg.av.approved_limits;
+    const proposal = resource(scope, ctx.store, () => ctx.api.proposedAvLimits(draft?.id));
+    return panel(
+      'Antivirus scan limits',
+      h('p', { class: approved ? 'note' : 'warnings', role: 'status' }, approved
+        ? 'The proposed configuration contains approved limits. Compare them with the recommendation after changing VM memory.'
+        : 'Approve limits to configure ClamAV and c-icap. Without them, inspection can fail closed for enrolled clients.'),
+      loaded({ ...ctx, scope }, proposal, (report) => {
+        const limits = report.configured;
+        if (!LIMIT_KEYS.every((key) => Number.isSafeInteger(limits?.[key]) && limits[key] > 0)) {
+          return h('p', { class: 'warnings' }, 'The controller did not return a complete antivirus proposal.');
+        }
+        if (report.proposal_memory !== cfg.resources.memory) {
+          return h('p', { class: 'warnings' }, 'The controller could not confirm the proposed VM memory. Update the installed service and review the limits again.');
+        }
+        const current = approved && limitsRows(approved);
+        const matches = approved && LIMIT_KEYS.every((key) => approved[key] === limits[key]);
+        return [
+          kv([['VM memory', val(fmtBytes(cfg.resources.memory))], ['Memory budget per scan', val(fmtBytes(report.budget))]]),
+          grid(
+            ['Limit', 'Recommended', 'Approved'],
+            limitsRows(limits).map(([name, value], i) => [name, val(value), val(current?.[i]?.[1] ?? null, 'pending')]),
+            'Recommended antivirus limits',
+          ),
+          matches ? h('p', { class: 'note' }, 'The recommended limits are approved.') :
+            actionButton({
+              label: 'Approve recommended limits',
+              kind: 'primary',
+              notify: ctx.notify,
+              run: () => {
+                if (scope.disposed || draft !== ctx.config.draft.peek() || proposal.status.peek() !== 'fresh') {
+                  throw new Error('The proposal changed. Review the current limits before approving.');
+                }
+                return ctx.config.edit('av.approved_limits', limits);
+              },
+              onDone: () => ctx.notify.success('Antivirus limits approved in the draft. Activate to apply them.'),
+            }),
+        ];
+      }),
+    );
+  });
 }
 
 function antivirusExtras(ctx: ViewContext): HTMLElement {

@@ -46,6 +46,7 @@ export type { AuthorizeClientRequest } from "./AuthorizeClientRequest";
 export type { AvCfg } from "./AvCfg";
 export type { AvLimits } from "./AvLimits";
 export type { AvLimitsProvenance } from "./AvLimitsProvenance";
+export type { AvLimitsQuery } from "./AvLimitsQuery";
 export type { AvLimitsReport } from "./AvLimitsReport";
 export type { Availability } from "./Availability";
 export type { BackupInfo } from "./BackupInfo";

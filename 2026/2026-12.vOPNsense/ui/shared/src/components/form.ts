@@ -20,7 +20,11 @@ export interface FieldDef {
   readonly options?: readonly string[];
   readonly help?: string;
   readonly readonly?: boolean;
+  /** Edit byte counts in this unit while preserving whole bytes on the wire. */
+  readonly byteUnit?: 'GiB';
 }
+
+const GIB = 2 ** 30;
 
 /** Splits a field or issue path into keys (`a[1].b` → `a`, `1`, `b`). */
 export function splitPath(path: string): string[] {
@@ -118,6 +122,7 @@ export function formatFieldValue(def: FieldDef, v: unknown): string | null {
 /** Raw input text of a value for editing. */
 export function inputText(def: FieldDef, v: unknown): string {
   if (v === undefined || v === null) return '';
+  if (def.byteUnit === 'GiB' && typeof v === 'number') return String(v / GIB);
   if (def.kind === 'list') return Array.isArray(v) ? v.join('\n') : '';
   if (def.kind === 'json') return JSON.stringify(v, null, 2);
   return String(v);
@@ -141,10 +146,11 @@ export function parseFieldInput(def: FieldDef, raw: string | boolean): Parsed {
     case 'optional-number':
     case 'optional-bytes': {
       if (s === '' && def.kind.startsWith('optional')) return { ok: true, value: null };
-      const n = Number(s);
+      const n = Number(s) * (def.byteUnit === 'GiB' ? GIB : 1);
       if (s === '' || !Number.isFinite(n)) return { ok: false, error: 'a number is required' };
       // Every number of `DesiredConfig` is an unsigned integer.
       if (!Number.isSafeInteger(n) || n < 0) {
+        if (def.byteUnit === 'GiB') return { ok: false, error: 'Use a nonnegative GiB value that converts to a whole number of bytes.' };
         return { ok: false, error: def.kind.endsWith('bytes') ? 'a whole number of bytes is required' : 'a whole number, 0 or more, is required' };
       }
       return { ok: true, value: n };
@@ -209,6 +215,7 @@ export function fieldInput(
     const inp = h('input', {
       ...common,
       type: def.kind.includes('number') || def.kind.includes('bytes') ? 'number' : 'text',
+      step: def.byteUnit === 'GiB' ? 'any' : undefined,
       onchange: (e: Event) => commit((e.target as HTMLInputElement).value),
     });
     inp.value = inputText(def, value);
@@ -218,7 +225,7 @@ export function fieldInput(
   return h(
     'div',
     { class: `field${issues.length ? ' has-issues' : ''}` },
-    h('label', { for: id }, def.label),
+    h('label', { for: id }, def.byteUnit ? `${def.label} (${def.byteUnit})` : def.label),
     input,
     def.help ? h('div', { class: 'help' }, def.help) : null,
     error,

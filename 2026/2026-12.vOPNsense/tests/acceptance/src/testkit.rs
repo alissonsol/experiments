@@ -667,6 +667,7 @@ pub fn healthy() -> Vec<(&'static str, &'static str, Value)> {
             "GET",
             paths::AV_LIMITS,
             v(&AvLimitsReport {
+                proposal_memory: None,
                 configured: limits.clone(),
                 effective: Some(limits),
                 verified_at: Some(now),

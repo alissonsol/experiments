@@ -41,10 +41,12 @@ use crate::error::{internal, storage_error};
 use crate::events::EventBus;
 use crate::ops::{OpSpec, OpStep, OpsEngine, Origin, StepCx, StepError};
 use async_trait::async_trait;
+use ipnet::Ipv4Net;
 use parking_lot::{Mutex, RwLock};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, hash_map::Entry};
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use vop_contracts::api::{
@@ -56,7 +58,7 @@ use vop_contracts::errors::{ApiError, ApiErrorCode, ConflictBody, DiffEntry};
 use vop_contracts::privileged::{ApprovalToken, canonical_hash};
 use vop_domain::UtcTimestamp;
 use vop_domain::approval::ApprovalKind;
-use vop_domain::config::DesiredConfig;
+use vop_domain::config::{DesiredConfig, VmResources, Wan6};
 use vop_domain::events::{ConfigChange, ConfigEvent, DomainEvent};
 use vop_domain::ids::{Actor, OperationId, RevisionId};
 use vop_domain::operation::{Operation, OperationState, ResourceDomain};
@@ -247,6 +249,26 @@ pub fn three_way_diff(
     out.into_values().collect()
 }
 
+/// Proposal for a new installation behind an IPv4 router. Keep these
+/// choices separate from the serde defaults used to read older revisions.
+fn initial_configuration(resources: VmResources) -> DesiredConfig {
+    let mut cfg = DesiredConfig {
+        resources,
+        ..DesiredConfig::default()
+    };
+    cfg.wan.v6 = Wan6::None;
+    if let Some(lan) = &mut cfg.lan.untagged {
+        lan.v4 = Some(Ipv4Net::new_assert(Ipv4Addr::new(10, 10, 10, 0), 24));
+        lan.gw4 = Some(Ipv4Addr::new(10, 10, 10, 1));
+        lan.v6 = None;
+        if let Some(pool) = &mut lan.dhcp4 {
+            pool.pool_start = Ipv4Addr::new(10, 10, 10, 100);
+            pool.pool_end = Ipv4Addr::new(10, 10, 10, 199);
+        }
+    }
+    cfg
+}
+
 /// Configuration transaction service.
 pub struct ConfigTxn {
     db: Db,
@@ -254,6 +276,7 @@ pub struct ConfigTxn {
     clock: Arc<dyn Clock>,
     approvals: Arc<Approvals>,
     ops: Arc<OpsEngine>,
+    initial_config: DesiredConfig,
     pipeline: RwLock<Arc<dyn ApplyPipeline>>,
     secrets: Mutex<HashMap<RevisionId, SecretInputs>>,
     tokens: Mutex<HashMap<RevisionId, ApprovalToken>>,
@@ -345,6 +368,7 @@ impl ConfigTxn {
         clock: Arc<dyn Clock>,
         approvals: Arc<Approvals>,
         ops: Arc<OpsEngine>,
+        resources: VmResources,
     ) -> Self {
         ConfigTxn {
             db,
@@ -352,6 +376,7 @@ impl ConfigTxn {
             clock,
             approvals,
             ops,
+            initial_config: initial_configuration(resources),
             pipeline: RwLock::new(Arc::new(RecordOnlyPipeline)),
             secrets: Mutex::new(HashMap::new()),
             tokens: Mutex::new(HashMap::new()),
@@ -515,7 +540,7 @@ impl ConfigTxn {
             },
             None => ConfigView {
                 revision: None,
-                config: DesiredConfig::default(),
+                config: self.initial_config.clone(),
                 applied_at: None,
             },
         })
@@ -678,7 +703,7 @@ impl ConfigTxn {
         let config = req
             .config
             .or_else(|| applied.map(|(_, c, _)| c))
-            .unwrap_or_default();
+            .unwrap_or_else(|| self.initial_config.clone());
         let meta = Meta {
             status: RevisionStatus::Draft,
             base_applied: applied_id,

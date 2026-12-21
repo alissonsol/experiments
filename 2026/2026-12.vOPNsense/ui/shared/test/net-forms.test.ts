@@ -93,6 +93,14 @@ describe('network form helpers', () => {
     expect(nextVlan([], { kind: 'none' }).net.v4).toBe('10.0.10.0/24');
     expect(nextVlan([{ id: 300, net: v.net }], { kind: 'none' }).id).toBe(10);
   });
+
+  it('skips overlapping VLAN suggestions, including the address range for VLAN 2570', () => {
+    const wan = { kind: 'none' } as const;
+    const v = newNet('Existing', '10.0.20.128/25', wan, 0);
+    expect(nextVlan([{ id: 40, net: v }], wan, ['10.0.8.0/21']).net.v4).toBe('10.0.30.0/24');
+    const occupied = Array.from({ length: 256 }, (_, i) => ({ id: (i + 1) * 10, net: v }));
+    expect(nextVlan(occupied, wan).net.v4).toBe('10.10.20.0/24');
+  });
 });
 
 describe('WAN form', () => {
@@ -189,7 +197,13 @@ describe('LAN and VLAN form', () => {
     m = await wizardAt('LAN/VLANs', live.responders);
     expect(m.el.querySelector('textarea[data-path="lan.untagged"]')).toBeNull();
     await toggle(inp(m.el, 'lan.untagged'), true);
-    expect(live.cfg().lan.untagged).toMatchObject({ name: 'LAN', v4: '192.168.1.0/24', gw4: '192.168.1.1', v6: { addressing: { kind: 'track', pd_subnet_id: 0 } } });
+    expect(live.cfg().lan.untagged).toMatchObject({
+      name: 'LAN', v4: '10.10.10.0/24', gw4: '10.10.10.1',
+      dhcp4: { enabled: true, pool_start: '10.10.10.100', pool_end: '10.10.10.199' },
+      dns_servers: [], v6: { addressing: { kind: 'track', pd_subnet_id: 0 } },
+    });
+    expect(inp(m.el, 'lan.untagged.v4').placeholder).toBe('10.10.10.0/24');
+    expect(inp(m.el, 'lan.untagged.gw4').placeholder).toBe('10.10.10.1');
     await change(inp(m.el, 'lan.untagged.name'), 'Home');
     await change(inp(m.el, 'lan.untagged.v4'), '192.168.50.0/24');
     await change(inp(m.el, 'lan.untagged.gw4'), '192.168.50.1');
@@ -259,6 +273,23 @@ describe('LAN and VLAN form', () => {
     expect(inp(m.el, 'lan.untagged.dhcp4.pool_start')).toBeNull();
     await toggle(inp(m.el, 'lan.untagged.dhcp4.enabled'), true);
     expect(live.cfg().lan.untagged?.dhcp4).toMatchObject({ enabled: true, pool_start: '192.168.9.100', pool_end: '192.168.9.199' });
+  });
+
+  it('uses the selected LAN, WAN and management networks when suggesting a VLAN', async () => {
+    const live = liveDraft({
+      ...DESIRED,
+      lan: { untagged: newNet('Existing', '10.0.10.0/24', DESIRED.wan.v6, 0), preserve_existing: true },
+      wan: { ...DESIRED.wan, mode4: { kind: 'static4', addr: '10.0.20.7/24', gw: '10.0.20.1' } },
+      mgmt: { ...DESIRED.mgmt, v4: '10.0.30.0/30', host4: '10.0.30.1', guest4: '10.0.30.2' },
+    });
+    m = await wizardAt('LAN/VLANs', live.responders);
+    await click(m.el, 'Add VLAN');
+    expect(live.cfg().lan.untagged?.v4).toBe('10.0.10.0/24');
+    expect(live.cfg().vlans[0]?.net.v4).toBe('10.0.40.0/24');
+    await change(inp(m.el, 'lan.untagged.v4'), '10.0.0.0/8');
+    await click(m.el, 'Add VLAN');
+    expect(text(m.ctx.notify.el)).toContain('No free VLAN');
+    expect(live.cfg().vlans).toHaveLength(1);
   });
 
   it('adds, edits and removes VLANs, and maps their issues', async () => {

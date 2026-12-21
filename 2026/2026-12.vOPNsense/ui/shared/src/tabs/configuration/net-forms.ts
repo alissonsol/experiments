@@ -19,7 +19,7 @@ import { h } from '../../dom';
 import type { DesiredConfig, Dhcp4Cfg, DhcpOption, MgmtCfg, NetCfg, RaMode, Reservation, StaticRoute, ValidationIssue, VlanCfg, Wan6, WanCfg, WanMode } from '../../generated/index';
 import { resource, sameData } from '../../store/resource';
 import { kv, loaded, panel, reactiveForm, toolbar, type ViewContext } from '../../view';
-import { ip, ip4, ip6, mac, net4, net6, net as netCheck, type Check } from './addresses';
+import { DEFAULT_LAN_GATEWAY, DEFAULT_LAN_V4, ip, ip4, ip6, mac, net4, net6, net as netCheck, type Check } from './addresses';
 
 /** The secret store key of the PPPoE password. */
 export const PPPOE_SECRET = 'pppoe-wan';
@@ -570,12 +570,28 @@ export function newNet(name: string, v4: string, wan6: Wan6, subnetId: number): 
   };
 }
 
-/** The next VLAN: the lowest unused multiple of 10, network 10.<id/256>.<id%256>.0/24. */
-export function nextVlan(vlans: readonly VlanCfg[], wan6: Wan6): VlanCfg {
+/** Inclusive IPv4 bounds for detecting overlap with a proposed /24. */
+function v4Range(cidr: string | null): [number, number][] {
+  const p = v4Parts(cidr);
+  if (!p) return [];
+  const size = 2 ** (32 - p[4]!);
+  const address = p.slice(0, 4).reduce((n, octet) => n * 256 + octet, 0);
+  const start = Math.floor(address / size) * size;
+  return [[start, start + size - 1]];
+}
+
+/** Suggest a free VLAN ID and subnet together. In particular VLAN 2570's
+ * usual network would overlap the default untagged LAN. */
+export function nextVlan(vlans: readonly VlanCfg[], wan6: Wan6, reserved: readonly (string | null)[] = [DEFAULT_LAN_V4]): VlanCfg {
   const used = new Set(vlans.map((v) => v.id));
-  let id = 10;
-  while (used.has(id) && id < 4090) id += 10;
-  return { id, net: newNet(`VLAN${id}`, `10.${id >> 8}.${id & 255}.0/24`, wan6, id & 255) };
+  const networks = [...reserved, ...vlans.map((v) => v.net.v4)].flatMap(v4Range);
+  for (let id = 10; id <= 4090; id += 10) {
+    if (used.has(id)) continue;
+    const start = 10 * 2 ** 24 + id * 256;
+    if (networks.some(([lo, hi]) => start <= hi && start + 255 >= lo)) continue;
+    return { id, net: newNet(`VLAN${id}`, `10.${id >> 8}.${id & 255}.0/24`, wan6, id & 255) };
+  }
+  throw new Error('No free VLAN and subnet combination is available in the automatic range.');
 }
 
 const V6_KINDS = [
@@ -654,8 +670,8 @@ function netFields(ctx: ViewContext, sink: IssueSink, path: string, net: NetCfg,
     textField(sink, 'Name', `${path}.name`, net.name, (v) => set({ name: v ?? '' })),
     group(
       'IPv4',
-      textField(sink, 'Network', `${path}.v4`, net.v4, (v) => set({ v4: v }), { optional: true, check: net4, placeholder: '192.168.1.0/24', help: 'Address and prefix length. Empty: no IPv4 on this network.' }),
-      textField(sink, 'Appliance address (gateway)', `${path}.gw4`, net.gw4, (v) => set({ gw4: v }), { optional: true, check: ip4, placeholder: '192.168.1.1' }),
+      textField(sink, 'Network', `${path}.v4`, net.v4, (v) => set({ v4: v }), { optional: true, check: net4, placeholder: DEFAULT_LAN_V4, help: 'Address and prefix length. Empty: no IPv4 on this network.' }),
+      textField(sink, 'Appliance address (gateway)', `${path}.gw4`, net.gw4, (v) => set({ gw4: v }), { optional: true, check: ip4, placeholder: DEFAULT_LAN_GATEWAY }),
       dhcp.note(),
       boolField(sink, 'DHCP server', `${path}.dhcp4.enabled`, d4?.enabled === true, (on) => (on ? setD4({ enabled: true }) : dhcp.set(saved4 ? { ...saved4, enabled: false } : null)), 'Hands out IPv4 addresses on this network.'),
       ...(d4?.enabled
@@ -715,7 +731,7 @@ function lanBody(ctx: ViewContext, cfg: DesiredConfig, sink: IssueSink): (HTMLEl
   return [
     group(
       'Untagged LAN',
-      boolField(sink, 'Untagged network on the LAN port', 'lan.untagged', u !== null, (on) => saveLan({ ...lan, untagged: on ? newNet('LAN', '192.168.1.0/24', cfg.wan.v6, 0) : null }, () => ctx.config.dropIncomplete('lan.untagged.')), 'Off: the LAN port carries only the VLANs below.'),
+      boolField(sink, 'Untagged network on the LAN port', 'lan.untagged', u !== null, (on) => saveLan({ ...lan, untagged: on ? newNet('LAN', DEFAULT_LAN_V4, cfg.wan.v6, 0) : null }, () => ctx.config.dropIncomplete('lan.untagged.')), 'Off: the LAN port carries only the VLANs below.'),
       ...(u ? netFields(ctx, sink, 'lan.untagged', u, (n) => lanPatch({ ...lan, untagged: n })) : []),
       boolField(sink, 'Preserve existing LAN settings', 'lan.preserve_existing', lan.preserve_existing, (v) => saveLan({ ...lan, preserve_existing: v }), 'The values above were taken over from the router this appliance replaces.'),
     ),
@@ -729,7 +745,14 @@ function lanBody(ctx: ViewContext, cfg: DesiredConfig, sink: IssueSink): (HTMLEl
         h('button', { type: 'button', class: 'danger', onclick: () => saveVlans(vlans.filter((_, n) => n !== i), () => ctx.config.removeIncompleteIndex('vlans', i)) }, `Remove VLAN ${v.id}`),
       ),
     ),
-    toolbar(h('button', { type: 'button', onclick: () => saveVlans([...vlans, nextVlan(vlans, cfg.wan.v6)]) }, 'Add VLAN')),
+    toolbar(h('button', { type: 'button', onclick: () => {
+      const reserved = [u?.v4 ?? DEFAULT_LAN_V4, cfg.mgmt.v4, cfg.wan.mode4.kind === 'static4' ? cfg.wan.mode4.addr : null];
+      try {
+        saveVlans([...vlans, nextVlan(vlans, cfg.wan.v6, reserved)]);
+      } catch (e) {
+        ctx.notify.error(e);
+      }
+    } }, 'Add VLAN')),
   ];
 }
 

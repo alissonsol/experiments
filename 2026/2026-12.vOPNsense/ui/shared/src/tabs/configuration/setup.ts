@@ -19,6 +19,7 @@ import { confirmDialog } from '../../components/dialog';
 import type { FieldDef } from '../../components/form';
 import { val } from '../../components/value';
 import { h } from '../../dom';
+import { humanize } from '../../format';
 import type { IdsRuleDecision, Operation, OperationId, SetupStatus } from '../../generated/index';
 import { resource, sameData, type Resource } from '../../store/resource';
 import { signal, type Signal } from '../../store/signal';
@@ -28,7 +29,7 @@ import { configEditor, editFields, editStatus, planView } from './page';
 import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
 import { lanForm, mgmtForm, wanForm } from './net-forms';
 import { nicRoles } from './nic-roles';
-import { exclusionsApproval, failurePolicyChoice, FIELDS } from './sections';
+import { exclusionsApproval, failurePolicyChoice, FIELDS, setupAntivirus } from './sections';
 
 /** Typed confirmation of activation. */
 export const ACTIVATE_PHRASE = CONFIRM.activate;
@@ -206,6 +207,24 @@ function idsStep(ctx: ViewContext): HTMLElement {
   );
 }
 
+/** A valid network plan can omit inspection services until the operator
+ * has made the two separate decisions required by the guest renderer. */
+function inspectionWarnings(ctx: ViewContext): HTMLElement | null {
+  const cfg = ctx.config.proposed();
+  if (!cfg) return null;
+  const missingPolicy = cfg.exclusions.approved_at == null;
+  const missingLimits = !cfg.av.approved_limits;
+  if (!missingPolicy && !missingLimits) return null;
+  return h('section', { class: 'warnings', role: 'alert' },
+    h('h3', null, 'Inspection setup is incomplete'),
+    missingPolicy ? h('p', null, 'In Exclusions approval, review the list and select Approve exclusions. Otherwise this plan skips Squid and the interception rules.') : null,
+    missingLimits ? h('p', null, 'In Cache/AV, review and approve the antivirus limits. Otherwise this plan skips ClamAV and c-icap.') : null,
+    h('p', null, cfg.failure.policy === 'fail_closed'
+      ? 'With fail-closed protection, enrolled clients can lose access when inspection is unavailable.'
+      : 'Inspection may be unavailable even if routing works.'),
+  );
+}
+
 function reviewStep(ctx: ViewContext): HTMLElement {
   const cs = ctx.config;
   // Until vOPNsense is activated (also after deactivate-and-restore, which
@@ -228,7 +247,7 @@ function reviewStep(ctx: ViewContext): HTMLElement {
           const what = 'Activation saves the Ubuntu network settings before changing the host and provisioning the VM. Forwarding is interrupted during activation. Use Restore Ubuntu networking in the header to recover offline.';
           return confirmDialog({
             title: 'Activate vOPNsense',
-            message: h('div', null, h('p', null, what), planView(plan, current?.advisories ?? [])),
+            message: h('div', null, h('p', null, what), inspectionWarnings(ctx), planView(plan, current?.advisories ?? [])),
             phrase: ACTIVATE_PHRASE,
             danger: true,
             okLabel: 'Activate',
@@ -241,6 +260,7 @@ function reviewStep(ctx: ViewContext): HTMLElement {
       const plan = cs.plan.get();
       const preflight = pre.data.get();
       return [
+        inspectionWarnings(ctx),
         issues.length ? h('ul', { class: 'issues', role: 'alert' }, issues.map((i) => h('li', { class: `issue issue-${i.severity}` }, `${i.path}: ${i.message}`))) : null,
         preflight ? null : val(null, pre.state.get().error ?? 'loading host warnings'),
         plan ? planView(plan, preflight?.advisories ?? []) : [
@@ -364,7 +384,20 @@ export function setupView(ctx: ViewContext): HTMLElement {
     const value = layout.get();
     const st = value ? { value, error: undefined } : status.state.get();
     if (st.value?.step === 'complete') {
-      return panel('Setup complete', h('p', null, 'The appliance is configured. Use the sections of this tab to change settings.'), h('a', { href: '#/configuration/network' }, 'Network settings'));
+      // A completed configuration can still be enforcing an outage policy.
+      const snapshot = ctx.store.snapshot.get();
+      const live = snapshot.status === 'fresh' ? snapshot.value : null;
+      const healthy = live?.state === 'operational' && live.forwarding === 'available' && live.protection === 'available';
+      return panel(
+        'Setup complete',
+        h('p', { role: healthy ? 'status' : 'alert', class: healthy ? 'note' : 'warnings' },
+          live ? `${humanize(live.state)}. Forwarding is ${live.forwarding}. Protection is ${live.protection}. ${live.reason}`
+            : 'The configuration is saved. Current forwarding and inspection status are unavailable.'),
+        toolbar(
+          h('a', { href: '#/monitoring/overview' }, 'Check service health in Monitoring'),
+          h('a', { href: '#/configuration/network' }, 'Network settings'),
+        ),
+      );
     }
     const steps = wizardSteps(st.value);
     const i = Math.min(index.get(), steps.length - 1);
@@ -414,7 +447,7 @@ export function setupView(ctx: ViewContext): HTMLElement {
         content = reviewStep(c);
         break;
       case 'fields':
-        content = h('div', null, configEditor(c, step.fields ?? [], true));
+        content = h('div', null, step.id === 'cache-av' ? setupAntivirus(c) : null, configEditor(c, step.fields ?? [], true));
         break;
     }
     return h(

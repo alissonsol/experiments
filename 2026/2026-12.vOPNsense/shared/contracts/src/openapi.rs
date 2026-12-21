@@ -157,6 +157,7 @@ fn contract_schemas() -> Schemas {
         CacheInventoryResponse,
         PurgeCacheRequest,
         QuarantineView,
+        AvLimitsQuery,
         AvLimitsReport,
         UpdateItem,
         UpdatesReport,

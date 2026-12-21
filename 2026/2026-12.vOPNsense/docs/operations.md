@@ -279,6 +279,24 @@ controller's wizard has the steps, in order:
 
    WAN, LAN/VLANs and Management are forms; Configuration › Network uses the
    same forms.
+   A fresh installation proposes DHCPv4 on WAN, IPv6 off, and an untagged
+   LAN of `10.10.10.0/24`. Its gateway and DNS resolver are `10.10.10.1`.
+   DHCP leases run from `10.10.10.100` to `10.10.10.199`. Check that the
+   subnet is distinct from your upstream, management and VPN networks.
+   On a private upstream such as `192.168.7.0/24`, the VM can receive a
+   different lease from Ubuntu. To keep a specific address, arrange a
+   reservation for the VM's WAN MAC at the upstream router.
+
+   **Resources** uses physical cores minus two, with a range of 4 to 12
+   vCPUs. It subtracts 6 GiB from host memory, limits the result to 8–32 GiB
+   and rounds down to a half GiB. A 16-core machine with 28.5 GiB gets
+   12 vCPUs and 22.5 GiB. Review available memory on a busy desktop.
+   The system disk starts at 40 GiB. A separate cache disk is optional
+   and reserves its full size on the host. See [disk sizing](#441-changing-vm-resources-and-the-management-network).
+   Restoring Ubuntu networking preserves the applied revision. Setup
+   resumes an open draft or starts from that revision. Changing the
+   installation defaults leaves saved values intact.
+
    - **WAN:** choose the IPv4 connection (DHCP, static address or PPPoE) and
      IPv6 (none, DHCPv6 prefix delegation or static). The fields of the
      chosen mode appear; the PPPoE password is set with **Set PPPoE
@@ -317,6 +335,15 @@ controller's wizard has the steps, in order:
    listed entries and the approval in the draft; they take effect with
    **Activate**.
 6. **CA creation, Cache/AV, Telemetry, Startup.**
+   In **Cache/AV**, review the per-scan budget and proposed values for
+   the VM memory in this draft. Choose **Approve recommended limits** or
+   supply custom limits. Revisit the recommendation if you change memory.
+   Approval takes effect when you activate the draft.
+   Squid configuration needs both an approved exclusions policy and the
+   inspection CA in the guest. ClamAV and c-icap configuration needs
+   approved antivirus limits. Setup warns about missing approvals before
+   activation. Without these services, the fail-closed policy can block
+   enrolled clients while other clients still reach the internet.
 7. **Review plan & activate.** Validate, Plan, then **Activate** with
    `ACTIVATE`. **Validate** also lists host warnings for the draft's role
    NICs (severity `warning`; they never make a draft invalid): host
@@ -340,6 +367,15 @@ network again before it moves any NIC. If the host would lose its only
 default route, arrange an independent uplink first if the host needs
 internet access. A local console keeps administration available but
 provides no route for updates or time synchronization.
+
+Once Setup completes, check **Monitoring › Overview** for forwarding,
+protection and the active policy. The **check recovery status** step in
+**Monitoring › Operations & events** records the outcome at activation.
+An applied configuration can enter an inspection outage. Check **Monitoring
+› OPNsense** for service health, then use **Configuration › Antivirus
+limits › Verify limits** to check the running scanner. After renumbering
+the LAN, renew a test client's lease and check its address, default route
+and DNS before testing internet access and inspection.
 
 From setup mode, **Activate** only installs the system service through
 polkit (administrator authentication) and hands over: the installer queues

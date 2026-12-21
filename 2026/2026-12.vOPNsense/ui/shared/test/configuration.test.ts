@@ -11,7 +11,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiClient } from '../src/api/client';
 import { ACKNOWLEDGE_NOTE, activationAdvisories, advisoryList } from '../src/components/advisories';
-import type { ApprovalList, ConflictBody, HostAdvisory, HostInventory, Operation, PrerequisiteReport, SessionInfo, StateSnapshot } from '../src/generated/index';
+import type { ApprovalList, AvLimitsReport, ConflictBody, HostAdvisory, HostInventory, Operation, PrerequisiteReport, SessionInfo, StateSnapshot } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { AppStore } from '../src/store/store';
 import { configurationTab } from '../src/tabs/configuration/index';
@@ -23,7 +23,7 @@ import { APPLY_PHRASE, ConfigSession, isDisruptive } from '../src/tabs/configura
 import { ACTIVATE_PHRASE, SETUP_MODE_STEPS, WIZARD_STEPS, wizardSteps } from '../src/tabs/configuration/setup';
 import { ApiError } from '../src/transport/Transport';
 import { liveDraft } from './backend';
-import { DESIRED, defaultResponses, draftView, FakeTransport, NOW, plan } from './fixtures';
+import { DESIRED, defaultResponses, draftView, FakeTransport, NOW, plan, snapshot } from './fixtures';
 import { answerDialog, button, click, makeCtx, mountView, openDialog, settle, text, type Mounted } from './harness';
 
 const ADVISED_PREREQUISITES: PrerequisiteReport = {
@@ -1537,6 +1537,50 @@ describe('setup wizard', () => {
     steps: [{ name: 'host administration path', state: 'failed', message: 'No decision received', started_at: NOW, ended_at: NOW + 60_000 }],
   };
 
+  it('shows the controller resource proposal and saves fractional GiB as exact bytes', async () => {
+    const resources = { ...DESIRED.resources, vcpus: 12, memory: 22.5 * 2 ** 30, system_disk: 40 * 2 ** 30, cache_disk: 0 };
+    const config = { ...DESIRED, resources };
+    const live = liveDraft(config);
+    m = await mountView('configuration', 'setup', {
+      ...live.responders,
+      'GET /config': { revision: null, applied_at: null, config },
+    }, unconfigured);
+    await click(m.el, 'Resources');
+    const input = (field: string) => m!.el.querySelector<HTMLInputElement>(`input[data-path="resources.${field}"]`)!;
+    expect(input('vcpus').value).toBe('12');
+    expect(input('memory').value).toBe('22.5');
+    expect(input('system_disk').value).toBe('40');
+    expect(input('cache_disk').value).toBe('0');
+    expect(text(m.el)).toContain('Memory (GiB)');
+    expect(text(m.el)).toContain('22.5 GiB (24159191040 B)');
+    expect(m.transport.calls.some(c => c.method !== 'GET')).toBe(false);
+    for (const gib of [16, 22.5]) {
+      input('memory').value = String(gib);
+      input('memory').dispatchEvent(new Event('change'));
+      await settle();
+      expect(live.cfg().resources).toEqual({ ...resources, memory: gib * 2 ** 30 });
+    }
+  });
+
+  it('resumes the unapproved proposal after Ubuntu networking was restored without replacing applied settings', async () => {
+    const draft = draftView(24, {
+      resources: { ...DESIRED.resources, vcpus: 9, memory: 14.5 * 2 ** 30 },
+      lan: { untagged: newNet('LAN', '10.10.10.0/24', DESIRED.wan.v6, 0), preserve_existing: false },
+    });
+    m = await mountView('configuration', 'setup', {
+      'GET /setup/status': { ...activating, activation: null, draft: draft.id },
+      'GET /config/drafts/24': draft,
+    }, unconfigured);
+    await click(m.el, 'Resources');
+    expect(m.el.querySelector<HTMLInputElement>('input[data-path="resources.vcpus"]')?.value).toBe('9');
+    expect(m.el.querySelector<HTMLInputElement>('input[data-path="resources.memory"]')?.value).toBe('14.5');
+    expect(m.ctx.config.applied.peek().value?.config.resources).toEqual(DESIRED.resources);
+    await click(m.el, 'LAN/VLANs');
+    expect(m.el.querySelector<HTMLInputElement>('input[data-path="lan.untagged.v4"]')?.value).toBe('10.10.10.0/24');
+    expect(m.ctx.config.draft.peek()?.id).toBe(24);
+    expect(m.transport.calls.some(c => c.method !== 'GET')).toBe(false);
+  });
+
   it('shows only the linked approval outside the disabled editor and requires a separate APPROVE', async () => {
     m = await mountView('configuration', 'setup', { 'GET /operations/op-x': waiting }, unconfigured);
     await click(m.el, 'Review plan & activate');
@@ -1748,6 +1792,55 @@ describe('setup wizard', () => {
     expect(text(m.el)).toContain('Step 4 of 17: WAN');
   });
 
+  it('shows omitted services before activation and offers explicit approvals sized to the current draft', async () => {
+    const live = liveDraft(DESIRED);
+    m = await mountView('configuration', 'setup', {
+      'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: null, activation: null, setup_mode: false, os_supported: true },
+      'GET /av/limits': () => ({
+        ...(defaultResponses()['GET /av/limits'] as AvLimitsReport),
+        proposal_memory: live.cfg().resources.memory,
+      }),
+      ...live.responders,
+    }, unconfigured);
+    const step = (label: string): Promise<void> => click((m as Mounted).el.querySelector('.wizard-steps') as HTMLElement, label);
+    await step('Cache/AV');
+    expect(m.transport.callsTo('GET', '/av/limits').at(-1)?.path).toBe('/av/limits?setup=true');
+    expect(live.cfg().av.approved_limits).toBeNull();
+    await step('Review plan & activate');
+    expect(text(m.el)).toContain('skips Squid');
+    expect(text(m.el)).toContain('skips ClamAV and c-icap');
+    await click(m.el, 'Activate');
+    expect(text(openDialog() as HTMLFormElement)).toContain('Inspection setup is incomplete');
+    await answerDialog({}, false);
+    await step('Exclusions approval');
+    await click(m.el, 'Approve exclusions');
+    await step('Cache/AV');
+    expect(m.transport.callsTo('GET', '/av/limits').at(-1)?.path).toBe('/av/limits?draft=11');
+    await m.ctx.config.edit('resources.memory', 22.5 * 2 ** 30);
+    await settle();
+    expect(m.transport.callsTo('GET', '/av/limits').at(-1)?.path).toBe('/av/limits?draft=12');
+    await click(m.el, 'Approve recommended limits');
+    expect(live.cfg().av.approved_limits?.max_scan_size).toBe(2 ** 30);
+    expect(text(m.el)).toContain('The recommended limits are approved');
+    await step('Review plan & activate');
+    expect(text(m.el)).not.toContain('Inspection setup is incomplete');
+    expect(m.transport.callsTo('POST', '/setup/activate')).toHaveLength(0);
+  });
+
+  it('rejects a live report from a controller that ignores the preview query', async () => {
+    m = await mountView('configuration', 'setup', {}, unconfigured);
+    await click(m.el, 'Cache/AV');
+    expect(text(m.el)).toContain('could not confirm the proposed VM memory');
+    expect(text(m.el)).not.toContain('Approve recommended limits');
+  });
+
+  it('does not offer to approve a malformed antivirus proposal', async () => {
+    m = await mountView('configuration', 'setup', { 'GET /av/limits': { configured: {} } }, unconfigured);
+    await click(m.el, 'Cache/AV');
+    expect(text(m.el)).toContain('did not return a complete antivirus proposal');
+    expect(text(m.el)).not.toContain('Approve recommended limits');
+  });
+
   it('fail-open needs the disclosures and the typed phrase; the exclusions are approved in the same draft', async () => {
     const live = liveDraft(DESIRED);
     m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'configure', runtime_root: '/srv/vopnsense', prerequisites_ok: true, draft: null, activation: null, setup_mode: false, os_supported: true }, ...live.responders }, unconfigured);
@@ -1924,9 +2017,18 @@ describe('setup wizard', () => {
     expect(m.el.querySelectorAll('ul.advisories li')).toHaveLength(3);
   });
 
-  it('shows completion once setup is complete', async () => {
+  it('distinguishes setup completion from live forwarding and inspection health', async () => {
     m = await mountView('configuration', 'setup', { 'GET /setup/status': { step: 'complete', runtime_root: '/srv', prerequisites_ok: true, draft: null, activation: null, setup_mode: false, os_supported: true } });
     expect(text(m.el)).toContain('Setup complete');
+    expect(text(m.el)).toContain('status are unavailable');
+    expect(m.el.querySelector('a[href="#/monitoring/overview"]')).not.toBeNull();
+    m.store.setSnapshot(snapshot({ state: 'fail_closed', forwarding: 'reduced', protection: 'unavailable', reason: 'Squid is down' }));
+    await settle();
+    expect(text(m.el)).toContain('Fail closed. Forwarding is reduced. Protection is unavailable. Squid is down');
+    m.store.setSnapshot(snapshot({ protection: 'available' }));
+    await settle();
+    expect(text(m.el)).toContain('Operational. Forwarding is available. Protection is available.');
+    expect(text(m.el)).not.toContain('Squid is down');
   });
 
   it('reports resume failures and unavailable status', async () => {

@@ -335,6 +335,7 @@ pub fn render_bindings() -> Result<Vec<Rendered>, ExportError> {
         crate::api::CacheInventoryResponse,
         crate::api::PurgeCacheRequest,
         crate::api::QuarantineView,
+        crate::api::AvLimitsQuery,
         crate::api::AvLimitsReport,
         crate::api::UpdateItem,
         crate::api::UpdatesReport,

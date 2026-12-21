@@ -178,6 +178,10 @@ export class ApiClient {
 
   // antivirus
   avLimits(): Promise<T.AvLimitsReport> { return this.get('/av/limits'); }
+  proposedAvLimits(draft?: T.RevisionId): Promise<T.AvLimitsReport> {
+    const query: T.AvLimitsQuery = draft === undefined ? { setup: true } : { draft };
+    return this.get(`/av/limits${qs(query)}`);
+  }
   verifyAvLimits(): Promise<T.OperationAccepted> { return this.post('/av/limits/verify'); }
 
   // maintenance (CFG-002, UPD)

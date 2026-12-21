@@ -79,6 +79,76 @@ fn approved_exclusions() -> vop_domain::config::ExclusionPolicy {
     }
 }
 
+/// Exercise Setup's recommendations together. A valid plan can configure
+/// networking even when missing approvals omit the inspection daemons.
+#[tokio::test]
+async fn reviewed_ipv4_setup_delivers_the_scanner_and_proxy_chain() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    let txn = &h.ctx().config_txn;
+    let mut cfg = txn.view().expect("fresh setup").config;
+    let host = valid_config();
+    cfg.interfaces = host.interfaces;
+    cfg.storage = host.storage;
+    cfg.resources.vcpus = 12;
+    cfg.resources.memory = Bytes::from_mib(23_040);
+    let draft = txn
+        .create_draft(
+            &vopnsensed::testkit::operator(),
+            vop_contracts::api::CreateDraft {
+                config: Some(cfg),
+                ..Default::default()
+            },
+        )
+        .expect("draft");
+    let preview = h
+        .call("GET", &format!("/av/limits?draft={}", draft.id.0), None)
+        .await;
+    let exclusions = h.call("GET", "/proxy/exclusions", None).await;
+    let mut cfg = draft.config;
+    cfg.exclusions = serde_json::from_value(exclusions.body["policy"].clone()).expect("catalogue");
+    cfg.exclusions.approved_by = Some("operator".into());
+    cfg.exclusions.approved_at = Some(h.ctx().clock.now());
+    cfg.av.approved_limits =
+        Some(serde_json::from_value(preview.body["configured"].clone()).expect("limits"));
+    h.ctx()
+        .areas
+        .config_security
+        .set_ca_refid(Some("5f0000000001".into()));
+    h.ports.set_health(Ok(healthy(&[
+        GuestServiceName::Unbound,
+        GuestServiceName::Dhcp,
+        GuestServiceName::SuricataNetwork,
+        GuestServiceName::SuricataPayload,
+        GuestServiceName::Clamd,
+        GuestServiceName::CIcap,
+        GuestServiceName::Icapd,
+        GuestServiceName::Squid,
+    ])));
+    let (_, op) = h.apply(cfg).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let rec = h.ports.rec.lock();
+    let services: Vec<_> = rec
+        .applies
+        .iter()
+        .flat_map(|a| &a.reloads)
+        .filter(|r| {
+            r.action == "restart" && matches!(r.service.as_str(), "clamav" | "cicap" | "proxy")
+        })
+        .map(|r| r.service.as_str())
+        .collect();
+    assert_eq!(services, ["clamav", "cicap", "proxy"]);
+    let file = rec
+        .files
+        .iter()
+        .flat_map(|f| &f.files)
+        .find(|f| f.target == GuestFileTarget::IcapdConfig)
+        .expect("icapd.toml");
+    let icapd = String::from_utf8_lossy(&file.content);
+    assert!(icapd.contains("10.10.10.0/24"), "{icapd}");
+    assert!(icapd.contains("stream_max_length = 993211187"), "{icapd}");
+}
+
 #[tokio::test]
 async fn proxy_cache_and_ids_producers_write_their_files() {
     let dir = tempfile::tempdir().expect("tmp");

@@ -9,7 +9,11 @@ import type { UtcTimestamp } from "./UtcTimestamp";
  */
 export type AvLimitsReport = { 
 /**
- * Configured.
+ * VM memory used for a proposal. Absent from live reports and older services.
+ */
+proposal_memory?: Bytes, 
+/**
+ * Configured limits, or proposed values for a preview.
  */
 configured: AvLimits, 
 /**

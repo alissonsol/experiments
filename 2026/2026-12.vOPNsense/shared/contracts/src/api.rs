@@ -898,7 +898,7 @@ pub const ENDPOINTS: &[Endpoint] = &[
         Get,
         paths::AV_LIMITS,
         false,
-        Payload::None,
+        Payload::Query("AvLimitsQuery"),
         Payload::Json("AvLimitsReport"),
     ),
     ep(
@@ -2757,11 +2757,32 @@ pub struct QuarantineView {
 
 // -------------------------------------------------------------------- AV
 
+/// Optional preview selector for `GET /av/limits`. Omit both for live status.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+#[serde(deny_unknown_fields)]
+pub struct AvLimitsQuery {
+    /// Calculate a proposal for this exact draft.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schema(value_type = Option<u64>)]
+    pub draft: Option<RevisionId>,
+    /// Before the first edit, use the wizard's `GET /config` values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub setup: Option<bool>,
+}
+
 /// `GET /av/limits` response.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct AvLimitsReport {
-    /// Configured.
+    /// VM memory used for a proposal. Absent from live reports and older services.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schema(value_type = Option<u64>)]
+    pub proposal_memory: Option<Bytes>,
+    /// Configured limits, or proposed values for a preview.
     #[schema(value_type = Object)]
     pub configured: AvLimits,
     /// Verified effective limits.
@@ -3784,6 +3805,7 @@ mod tests {
             (TrafficCounters::default(), 0)
         );
         let report = AvLimitsReport {
+            proposal_memory: None,
             configured: vop_domain::config::AvLimits::proposal(Bytes::from_mib(64)),
             effective: None,
             verified_at: None,

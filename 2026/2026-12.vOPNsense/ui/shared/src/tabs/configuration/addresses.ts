@@ -9,6 +9,10 @@
 /** A check of one typed value: an error message, or `null` when it is well formed. */
 export type Check = (s: string) => string | null;
 
+/** Used when the operator adds an untagged LAN to a VLAN-only configuration. */
+export const DEFAULT_LAN_V4 = '10.10.10.0/24';
+export const DEFAULT_LAN_GATEWAY = '10.10.10.1';
+
 export function isIpv4(s: string): boolean {
   const p = s.split('.');
   return p.length === 4 && p.every((x) => /^(0|[1-9]\d{0,2})$/.test(x) && Number(x) <= 255);
@@ -47,10 +51,10 @@ export const isMac = (s: string): boolean => /^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$/
 
 const check = (ok: (s: string) => boolean, message: string): Check => (s) => (ok(s) ? null : message);
 
-export const ip4: Check = check(isIpv4, 'not an IPv4 address (example: 192.168.1.1)');
+export const ip4: Check = check(isIpv4, `not an IPv4 address (example: ${DEFAULT_LAN_GATEWAY})`);
 export const ip6: Check = check(isIpv6, 'not an IPv6 address (example: fd00:1::1)');
 export const ip: Check = check((s) => isIpv4(s) || isIpv6(s), 'not an IP address');
-export const net4: Check = check(isNet4, 'not an IPv4 address with prefix length (example: 192.168.1.0/24)');
+export const net4: Check = check(isNet4, `not an IPv4 address with prefix length (example: ${DEFAULT_LAN_V4})`);
 export const net6: Check = check(isNet6, 'not an IPv6 address with prefix length (example: fd00:1::/64)');
 export const net: Check = check((s) => isNet4(s) || isNet6(s), 'not a network with prefix length (example: 10.20.0.0/16)');
 export const mac: Check = check(isMac, 'not a MAC address (example: 00:11:22:33:44:55)');

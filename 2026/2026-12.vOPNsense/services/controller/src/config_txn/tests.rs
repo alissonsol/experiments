@@ -21,6 +21,10 @@ struct Fx {
 }
 
 fn fx() -> Fx {
+    fx_with_resources(VmResources::default())
+}
+
+fn fx_with_resources(resources: VmResources) -> Fx {
     let dir = tempfile::tempdir().expect("tmp");
     let db = Db::open(&dir.path().join("c.db"), dir.path()).expect("db");
     let clock = Arc::new(ManualClock::new(UtcTimestamp::from_millis(
@@ -51,7 +55,7 @@ fn fx() -> Fx {
         attention,
         clock.clone(),
     ));
-    let txn = ConfigTxn::new(db, bus, clock.clone(), approvals, ops.clone());
+    let txn = ConfigTxn::new(db, bus, clock.clone(), approvals, ops.clone(), resources);
     Fx {
         _dir: dir,
         txn,
@@ -105,7 +109,7 @@ async fn defaults_export_and_import() {
     let f = fx();
     let v = f.txn.view().expect("view");
     assert_eq!(v.revision, None);
-    assert_eq!(v.config, DesiredConfig::default());
+    assert_eq!(v.config.resources, VmResources::default());
     let toml_text = f.txn.export(ConfigFormat::Toml).expect("toml");
     let json_text = f.txn.export(ConfigFormat::Json).expect("json");
     let imported = f
@@ -119,6 +123,7 @@ async fn defaults_export_and_import() {
         )
         .expect("import toml");
     assert_eq!(imported.status, RevisionStatus::Draft);
+    assert_eq!(imported.config, v.config);
     assert!(
         !imported.issues.is_empty(),
         "the default configuration lacks NIC roles"
@@ -148,6 +153,101 @@ async fn defaults_export_and_import() {
     assert_eq!(
         f.txn.draft(RevisionId(99)).expect_err("missing").code,
         ApiErrorCode::NotFound
+    );
+}
+
+#[tokio::test]
+async fn fresh_setup_only_needs_nic_choices_for_a_valid_ipv4_plan() {
+    use vop_domain::Bytes;
+    use vop_domain::config::WanMode;
+    let resources = VmResources::recommended(16, Bytes::from_mib(29_184));
+    let f = fx_with_resources(resources.clone());
+    let preview = f.txn.view().expect("preview").config;
+    let first = f
+        .txn
+        .create_draft(&operator(), CreateDraft::default())
+        .expect("draft");
+    assert_eq!(preview, first.config);
+    assert_eq!(preview.resources, resources);
+    assert_eq!(preview.resources.vcpus, 12);
+    assert_eq!(preview.resources.memory, Bytes::from_mib(23_040));
+    assert!(preview.interfaces.wan.is_none() && preview.interfaces.lan.is_none());
+    assert!(matches!(preview.wan.mode4, WanMode::Dhcp4 { .. }));
+    assert_eq!(preview.wan.v6, Wan6::None);
+    let lan = preview.lan.untagged.as_ref().expect("LAN");
+    assert_eq!(lan.v4.expect("subnet").to_string(), "10.10.10.0/24");
+    assert_eq!(lan.gw4, Some(Ipv4Addr::new(10, 10, 10, 1)));
+    assert!(lan.v6.is_none());
+    let dhcp = lan.dhcp4.as_ref().expect("DHCP");
+    assert!(dhcp.enabled);
+    assert_eq!(dhcp.pool_start, Ipv4Addr::new(10, 10, 10, 100));
+    assert_eq!(dhcp.pool_end, Ipv4Addr::new(10, 10, 10, 199));
+    f.txn.set_runtime_root(Some(PathBuf::from("/srv/opnsense")));
+    let edited = f
+        .txn
+        .patch_draft(
+            &operator(),
+            first.id,
+            PatchDraft {
+                expected: first.id,
+                patch: serde_json::json!({"interfaces": valid_config().interfaces}),
+                secrets: BTreeMap::new(),
+            },
+        )
+        .expect("assign WAN and LAN");
+    let report = f.txn.validate(edited.id).expect("validate");
+    assert!(report.valid, "{:?}", report.issues);
+    let plan = f.txn.plan(edited.id).await.expect("plan");
+    assert!(
+        plan.diff
+            .iter()
+            .any(|change| change.path == "resources.vcpus")
+    );
+    assert!(
+        plan.diff
+            .iter()
+            .any(|change| change.path == "lan.untagged.v4")
+    );
+}
+
+#[tokio::test]
+async fn fresh_defaults_leave_explicit_imported_and_applied_settings_alone() {
+    let f = fx_with_resources(VmResources::recommended(
+        16,
+        vop_domain::Bytes::from_gib(32),
+    ));
+    let explicit = create_valid(&f);
+    assert_eq!(explicit.config, valid_config());
+    let imported = f
+        .txn
+        .import(
+            &operator(),
+            &ImportConfig {
+                content: "{}".to_owned(),
+                format: ConfigFormat::Json,
+            },
+        )
+        .expect("legacy import");
+    assert_eq!(imported.config.resources, VmResources::default());
+    assert_eq!(imported.config.lan, DesiredConfig::default().lan);
+    assert_eq!(imported.config.wan, DesiredConfig::default().wan);
+    assert_eq!(
+        apply_draft(&f, explicit.id, None).await.state,
+        OperationState::Succeeded
+    );
+    let applied = f.txn.view().expect("applied").config;
+    assert_eq!(applied.resources, explicit.config.resources);
+    assert_eq!(applied.lan, explicit.config.lan);
+    let next = f
+        .txn
+        .create_draft(&operator(), CreateDraft::default())
+        .expect("next");
+    assert_eq!(
+        next.config,
+        DesiredConfig {
+            revision: explicit.id,
+            ..applied
+        }
     );
 }
 

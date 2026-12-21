@@ -15,10 +15,12 @@
 
 use std::time::Duration;
 use vop_contracts::api::{HostAdvisory, HostAdvisoryLevel};
+use vop_contracts::guest::GuestServiceName;
 use vop_domain::operation::OperationState;
 use vop_domain::state::AppState as Shown;
 use vopnsensed::app::Mode;
 use vopnsensed::areas::lifecycle::fakes::Harness;
+use vopnsensed::areas::lifecycle::startup;
 use vopnsensed::testkit::valid_config;
 
 fn advisory(id: &str, level: HostAdvisoryLevel, ack_required: bool) -> HostAdvisory {
@@ -77,6 +79,8 @@ async fn activation_happy_path() {
     let h = Harness::new(dir.path(), Mode::Normal)
         .await
         .expect("harness");
+    startup::run(h.ctx().clone()).await;
+    assert_eq!(h.ctx().state.snapshot().state, Shown::ConfigurationRequired);
     let (s, _) = h
         .call(
             "POST",
@@ -90,6 +94,7 @@ async fn activation_happy_path() {
         .await
         .expect("activate");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert_eq!(op.message.as_deref(), Some("links up, boot guard released"));
     let ops = h.priv_ops();
     let capture = pos(&ops, "capture_host_network");
     let topo = pos(&ops, "apply_host_topology");
@@ -114,6 +119,7 @@ async fn activation_happy_path() {
     );
     let ctx = h.ctx();
     assert!(ctx.setup.read().activated);
+    assert_ne!(ctx.state.snapshot().state, Shown::ConfigurationRequired);
     assert!(ctx.config_txn.applied().expect("applied").is_some());
     let (s, caps) = h.call("GET", "/network/host-captures", None).await;
     assert_eq!(s, 200);
@@ -130,6 +136,52 @@ async fn activation_happy_path() {
     assert_eq!(f["policy"], "fail_closed");
     assert!(f["active"].is_null());
     ctx.areas.lifecycle.stop();
+}
+
+#[tokio::test]
+async fn activation_reports_a_squid_outage_without_rolling_back_the_failure_policy() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path(), Mode::Normal)
+        .await
+        .expect("harness");
+    h.fakes.guest.set_service(GuestServiceName::Squid, false);
+    let op = h
+        .activate(&dir.path().join("root"), valid_config())
+        .await
+        .expect("activate");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let note = op.message.as_deref().expect("activation warning");
+    assert!(
+        note.contains("inspection outage") && note.contains("fail-closed"),
+        "{note}"
+    );
+    assert!(note.contains("proxy (Squid)"), "{note}");
+    assert!(note.contains("no-inspection exclusions"), "{note}");
+    assert!(note.contains("antivirus limits"), "{note}");
+    assert!(!note.contains("links up") && !note.contains("boot guard released"));
+    let step = op
+        .steps
+        .iter()
+        .find(|s| s.name == "check recovery status")
+        .expect("recovery step");
+    assert_eq!(step.message.as_deref(), Some(note));
+    assert!(h.ctx().setup.read().activated);
+    assert!(
+        h.ctx()
+            .config_txn
+            .applied()
+            .expect("configuration")
+            .is_some()
+    );
+    assert!(h.vm_running());
+    assert!(!h.priv_ops().iter().any(|o| o == "restore_host_network"));
+    assert!(
+        h.until(3, |h| h.ctx().state.inputs().failure.is_some_and(|f| f
+            .policy
+            == vop_domain::policy::FailurePolicy::FailClosed))
+            .await
+    );
+    h.ctx().areas.lifecycle.stop();
 }
 
 #[tokio::test]
@@ -698,6 +750,7 @@ async fn reactivation_with_new_roles_checks_the_administration_path_once() {
     let op = h.wait_op(&body).await.expect("deactivate");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
     assert!(!h.ctx().setup.read().activated);
+    assert!(h.ctx().state.inputs().operator_stopped.is_some());
     assert!(
         h.ctx().config_txn.applied().expect("applied").is_some(),
         "the revision stays applied"
@@ -737,6 +790,7 @@ async fn reactivation_with_new_roles_checks_the_administration_path_once() {
     let op = h.wait_op(&body).await.expect("re-activation");
     let seen = d.await.expect("join");
     assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    assert!(h.ctx().state.inputs().operator_stopped.is_none());
     assert_eq!(seen.len(), 1, "{seen:?}");
     assert_eq!(seen[0]["kind"], "activation");
     let (_, approvals) = h.call("GET", "/approvals", None).await;
@@ -815,6 +869,7 @@ async fn activation_rollback_on_bootstrap_failure() {
     let h = Harness::new(dir.path(), Mode::Normal)
         .await
         .expect("harness");
+    startup::run(h.ctx().clone()).await;
     h.fakes.provisioner.fail("bootstrap");
     let op = h
         .activate(&dir.path().join("root"), valid_config())
@@ -852,6 +907,7 @@ async fn activation_rollback_on_bootstrap_failure() {
     assert!(!h.vm_running(), "VM stopped by the rollback");
     assert!(!h.links_up());
     assert!(!h.ctx().setup.read().activated);
+    assert_eq!(h.ctx().state.snapshot().state, Shown::ConfigurationRequired);
     let ctx = h.ctx();
     let retry = ctx
         .setup_status()

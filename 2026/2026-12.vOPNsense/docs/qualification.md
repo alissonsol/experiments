@@ -255,6 +255,37 @@ Checked afterwards:
      the original cables. Check that an unreadable backup stops recovery
      before the VM shuts down.
 
+### Ubuntu connectivity and inspection after activation (2026-12-20)
+
+These observations concern activation `42d51afb-c17d-46d7-8356-266f77f1f83d`
+and revision 32 on the MS-A2. Times are UTC. The evidence comes from
+the Ubuntu journal, controller operation history, saved revision and
+filtering events.
+
+| Time | Observation |
+|---|---|
+| 23:11:31 | The operator acknowledged the lack of an independent wired administration path. |
+| 23:13:05 | NetworkManager marked LAN `enp3s0` and WAN `enp4s0` unmanaged. Networkd recorded the WAN lease loss. The two bridges had no host address and no independent uplink remained. |
+| 23:13:47 | The configuration apply completed. Revision 32 lacked both approved exclusions and antivirus limits. The renderer omitted Squid, ClamAV and c-icap configuration, along with the required `icapd.toml`. Verification covered only the services included in the plan. |
+| 23:14:49–52 | Recovery recorded Squid down and entered fail-closed for a service-wide inspection outage. The older activation step treated leaving the boot phase as success. Payload IDS, TLS inspection, antivirus and caching were unavailable. |
+| 23:22:14 and 23:27:14 | A client at `10.10.1.183` reached the Ubuntu connectivity check and received HTTP 204. The matching upstream traffic used `192.168.7.107` on the VM WAN. Routing worked for this traffic during the outage. |
+| 23:28:04–21 | Deactivate-and-restore stopped the VM. Ubuntu recovered `192.168.7.204/24` on `enp4s0` with gateway `192.168.7.1` and DNS. |
+
+The host lost its route before recovery detected Squid down. The private
+management link reaches only the VM. To retain Ubuntu internet access,
+connect an independent host interface and verify a usable default route
+and DNS through it before assigning both wired ports. The console alone
+provides no internet access. The guest's own process logs were unavailable
+after shutdown, so the controller evidence establishes the omitted
+configuration and failed health check without establishing an exit code.
+
+For the next test, keep WAN on DHCPv4, use `10.10.10.0/24` on LAN and
+review the VM-004 proposal of 12 vCPUs and 22.5 GiB. Review exclusions
+and antivirus limits before activating. Follow the [operations guide](operations.md)
+to verify forwarding and inspection separately. The regression test
+`reviewed_ipv4_setup_delivers_the_scanner_and_proxy_chain` checks the
+rendered LAN, scanner budget and restart order using a simulated guest.
+
 ## Live VM pre-validation (2026-12-14, stage 4 early)
 
 This is not a qualification run. It is a developer pre-validation of the guest side on a real

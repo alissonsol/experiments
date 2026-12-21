@@ -28,7 +28,7 @@
 //! | VM start, links down         | VM stopped                             |
 //! | unattended bootstrap         | guest link dropped                     |
 //! | configuration apply          | – (revision stays applied)             |
-//! | links up once healthy        | recovery stopped                       |
+//! | check recovery status        | recovery stopped                       |
 //!
 //! The boot guard step also loads the route guard `inet
 //! vopnsense_failclosed` (HW-04): with libvirt's `default` NAT network
@@ -79,9 +79,12 @@ use vop_contracts::api::{ActivateRequest, ApproveDraft, RuntimeRootRequest};
 use vop_contracts::errors::ApiErrorCode;
 use vop_contracts::privileged::{PrivOp, PrivOutput};
 use vop_domain::approval::ApprovalKind;
+use vop_domain::capability::{CapStatus, CapabilityId};
 use vop_domain::config::DesiredConfig;
 use vop_domain::operation::{OperationState, ResourceDomain};
-use vop_recovery::policy::RecoveryPhase;
+use vop_domain::policy::FailurePolicy;
+use vop_domain::state::LifecyclePhase;
+use vop_recovery::policy::{RecoveryPhase, RecoveryStatus};
 use vop_storage::{RootPolicy, RuntimeRoot, StorageError};
 use vop_virt::domain_xml::{DomainIdentity, MgmtNetworkSpec};
 use vop_virt::{ConfirmableAction, OperatorConfirmation, ShutdownOutcome, StopAuthorization};
@@ -493,6 +496,70 @@ fn with_firewall_hint(c: &AppState, msg: String) -> String {
     }
 }
 
+/// Leaving Boot may mean recovery has just begun enforcing an outage
+/// policy. The revision is already applied and recovery owns the links.
+/// Keep the policy in force and record what it has actually verified.
+fn recovery_outcome(
+    ctx: &AppState,
+    cfg: &DesiredConfig,
+    status: &RecoveryStatus,
+) -> Option<String> {
+    let problem = match status.phase {
+        RecoveryPhase::Boot => return None,
+        RecoveryPhase::Normal => return Some("links up, boot guard released".into()),
+        RecoveryPhase::InspectionOutage => "an inspection outage",
+        RecoveryPhase::EnforcementLoss => "a VM, firewall or routing failure",
+    };
+    let policy = match status
+        .active_failure
+        .as_ref()
+        .map_or(status.selected_policy, |f| f.policy)
+    {
+        FailurePolicy::FailClosed => "fail-closed",
+        FailurePolicy::FailOpen => "fail-open",
+    };
+    let mut note = format!("Warning. Configuration applied with {problem}.");
+    if status.phase == RecoveryPhase::InspectionOutage {
+        let failed: Vec<_> = ctx
+            .state
+            .snapshot()
+            .capabilities
+            .into_iter()
+            .filter(|c| {
+                c.enabled
+                    && c.status == CapStatus::Failed
+                    && (c.id.is_inspection() || c.id == CapabilityId::IdsNetwork)
+            })
+            .map(|c| match c.id {
+                CapabilityId::Proxy => "proxy (Squid)",
+                id => id.as_str(),
+            })
+            .collect();
+        if !failed.is_empty() {
+            note.push_str(&format!(" Health checks failed for {}.", failed.join(", ")));
+        }
+    }
+    if status.entered_at.is_some() {
+        note.push_str(&format!(
+            " Recovery confirmed the {policy} policy is in effect."
+        ));
+    } else {
+        note.push_str(&format!(" Recovery is applying the {policy} policy."));
+    }
+    // The renderer skips these models until their approvals are present.
+    // An applied revision alone therefore cannot confirm service startup.
+    if !cfg.exclusions.is_approved() {
+        note.push_str(" Squid configuration requires approval of the no-inspection exclusions.");
+    }
+    if cfg.av.approved_limits.is_none() {
+        note.push_str(
+            " ClamAV and c-icap configuration requires approval of the antivirus limits.",
+        );
+    }
+    note.push_str(" Check Monitoring › Overview before relying on forwarding or inspection.");
+    Some(note)
+}
+
 /// The activation plan (D09).
 fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, approval: ActivationApproval) -> OpSpec {
     let sh = Arc::new(Shared::default());
@@ -901,7 +968,7 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, approval: ActivationA
 
     let (c, cf, c2) = (ctx.clone(), cfg.clone(), ctx.clone());
     spec = spec.step(
-        step("links up once healthy", move |cx| {
+        step("check recovery status", move |cx| {
             let (c, cf) = (c.clone(), cf.clone());
             async move {
                 capabilities::register(&c, &cf);
@@ -910,23 +977,25 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, approval: ActivationA
                     .await
                     .map_err(StepError::new)?;
                 let t = c.areas.lifecycle.tuning();
-                let l = c.clone();
                 let ok = support::wait_until(t.activation_health_timeout, t.poll, || {
-                    let l = l.clone();
-                    async move {
-                        l.areas
-                            .lifecycle
-                            .recovery_status()
-                            .is_some_and(|s| s.phase != RecoveryPhase::Boot)
+                    let outcome = c
+                        .areas
+                        .lifecycle
+                        .recovery_status()
+                        .and_then(|s| recovery_outcome(&c, &cf, &s));
+                    if let Some(note) = outcome {
+                        cx.note_step(note);
+                        std::future::ready(true)
+                    } else {
+                        std::future::ready(false)
                     }
                 })
                 .await;
                 if !ok {
                     return Err(StepError::new(
-                        "the guest was not verified healthy; links stay down",
+                        "timed out waiting for recovery to verify guest startup",
                     ));
                 }
-                cx.report("links up, boot guard released");
                 Ok(())
             }
         })
@@ -950,9 +1019,18 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, approval: ActivationA
                     .store(&c)
                     .update(|p| p.activated = true)
                     .map_err(|e| StepError::new(e.message))?;
-                let mut s = c.setup.write();
-                s.activated = true;
-                s.prerequisites_ok = true;
+                {
+                    let mut s = c.setup.write();
+                    s.activated = true;
+                    s.prerequisites_ok = true;
+                }
+                // A restored host may still carry the operator stop, or
+                // the next controller startup may have required setup.
+                // Retire these only after committing activation. Recovery
+                // still owns any active failure or recovery state.
+                c.state.set_operator_stopped(None);
+                c.state
+                    .set_phase(LifecyclePhase::ConfigurationRequired, None);
                 Ok(())
             }
         }),
@@ -995,6 +1073,51 @@ mod tests {
             via: crate::auth::Via::Socket,
             origin: Origin::Gui,
         }
+    }
+
+    #[test]
+    fn recovery_warning_distinguishes_pending_and_effective_policy() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let now = app.ctx.clock.now();
+        let mut cfg = crate::testkit::valid_config();
+        cfg.exclusions.approved_at = Some(now);
+        cfg.av.approved_limits = Some(vop_domain::config::AvLimits::proposal(
+            vop_domain::units::Bytes(64 << 20),
+        ));
+        let mut status = vop_recovery::RecoveryEngine::new(
+            vop_recovery::RecoveryConfig::default(),
+            vop_recovery::Stamp {
+                mono_ms: 0,
+                utc: now,
+            },
+        )
+        .status();
+        status.phase = RecoveryPhase::Boot;
+        assert!(recovery_outcome(&app.ctx, &cfg, &status).is_none());
+        status.phase = RecoveryPhase::InspectionOutage;
+        status.selected_policy = FailurePolicy::FailOpen;
+        let pending = recovery_outcome(&app.ctx, &cfg, &status).expect("warning");
+        assert!(
+            pending.contains("applying the fail-open policy"),
+            "{pending}"
+        );
+        assert!(!pending.contains("boot guard released"));
+        assert!(!pending.contains("requires approval"));
+        // A failed fallback may leave the host fail-closed despite an
+        // operator's fail-open selection. Report the effective policy.
+        status.phase = RecoveryPhase::EnforcementLoss;
+        status.entered_at = Some(now);
+        status.active_failure = Some(vop_domain::state::ActiveFailure {
+            policy: FailurePolicy::FailClosed,
+            reason: "VM failure".into(),
+        });
+        let entered = recovery_outcome(&app.ctx, &cfg, &status).expect("warning");
+        assert!(
+            entered.contains("confirmed the fail-closed policy"),
+            "{entered}"
+        );
+        assert!(!entered.contains("links up"));
     }
 
     #[tokio::test]

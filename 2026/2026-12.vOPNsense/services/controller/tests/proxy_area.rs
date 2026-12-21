@@ -1284,6 +1284,83 @@ async fn configured_limits(fx: &Fx) -> AvLimits {
 }
 
 #[tokio::test]
+async fn av_setup_preview_uses_the_initial_values_without_creating_a_draft() {
+    let fx = fx_bare().await;
+    let txn = &fx.ctx().config_txn;
+    let initial = txn.view().expect("initial settings").config;
+    let (expected, budget) = proxy_ca_cache::av::configured(&initial).expect("limits");
+    let r = fx.call("GET", "/av/limits?setup=true", None).await;
+    assert_eq!(r.body["proposal_memory"], json!(initial.resources.memory));
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.body["configured"], json!(expected));
+    assert_eq!(r.body["budget"], json!(budget));
+    assert!(r.body["verified_at"].is_null());
+    assert!(txn.revisions().expect("revisions").revisions.is_empty());
+    for (query, status) in [
+        ("draft=999", 404),
+        ("draft=bad", 400),
+        ("draft=1&setup=true", 400),
+    ] {
+        let r = fx.call("GET", &format!("/av/limits?{query}"), None).await;
+        assert_eq!(r.status, status, "{query}: {}", r.body);
+    }
+}
+
+#[tokio::test]
+async fn av_preview_uses_the_named_drafts_memory_and_never_claims_verification() {
+    let fx = fx().await;
+    let txn = &fx.ctx().config_txn;
+    let current = configured_limits(&fx).await;
+    proxy_ca_cache::av::record(fx.ctx(), &current, effective(&current, &current, vec![]));
+    let active = fx.call("GET", "/av/limits", None).await;
+    assert_eq!(active.body["effective"], json!(current));
+    assert!(active.body.get("proposal_memory").is_none());
+
+    let mut cfg = config();
+    cfg.resources.memory = Bytes::from_mib(23_040);
+    let (proposed, budget) = proxy_ca_cache::av::configured(&cfg).expect("new limits");
+    assert_ne!(proposed, current);
+    // A copied approval belongs to the earlier, smaller memory allocation.
+    cfg.av.approved_limits = Some(current.clone());
+    let draft = txn
+        .create_draft(
+            &operator(),
+            CreateDraft {
+                config: Some(cfg),
+                ..CreateDraft::default()
+            },
+        )
+        .expect("draft");
+    let other = txn
+        .create_draft(&operator(), CreateDraft::default())
+        .expect("newer draft");
+    let preview = fx
+        .call("GET", &format!("/av/limits?draft={}", draft.id.0), None)
+        .await;
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(preview.body["configured"], json!(proposed));
+    assert_eq!(preview.body["budget"], json!(budget));
+    assert_eq!(
+        preview.body["proposal_memory"],
+        json!(draft.config.resources.memory)
+    );
+    assert!(preview.body["effective"].is_null());
+    // Even a matching suggestion is not a live verification.
+    for query in ["setup=true".to_string(), format!("draft={}", other.id.0)] {
+        let r = fx.call("GET", &format!("/av/limits?{query}"), None).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.body["configured"], json!(current));
+        assert!(r.body["verified_at"].is_null());
+        assert!(r.body["effective"].is_null());
+        assert!(r.body["provenance"].is_null());
+        assert_eq!(r.body["supported_formats"], json!([]));
+    }
+    assert_eq!(txn.draft(draft.id).expect("unchanged"), draft);
+    assert_eq!(fx.call("GET", "/av/limits", None).await.body, active.body);
+    assert!(fx.requests("GET", "/v1/limits").await.is_empty());
+}
+
+#[tokio::test]
 async fn quarantine_reinspection_only_within_verified_limits() {
     let fx = fx().await;
     let small = qitem(Bytes::from_mib(1));

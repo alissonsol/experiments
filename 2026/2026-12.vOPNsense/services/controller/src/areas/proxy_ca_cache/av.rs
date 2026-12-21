@@ -17,13 +17,13 @@
 
 use super::{applied_or_default, step};
 use crate::api::accepted;
-use crate::api::extract::Operator;
+use crate::api::extract::{Operator, Query};
 use crate::app::AppState;
 use crate::error::{ApiFailure, ApiResult};
 use crate::ops::{OpSpec, StepError};
 use axum::extract::State;
 use axum::response::Response;
-use vop_contracts::api::AvLimitsReport;
+use vop_contracts::api::{AvLimitsQuery, AvLimitsReport};
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_contracts::guest::{EffectiveLimits, LimitMismatch};
 use vop_domain::Bytes;
@@ -75,16 +75,21 @@ pub fn current_verification(
     Ok(ctx.areas.proxy_ca_cache.av.lock().verified_for(&limits))
 }
 
-/// The configured limits and the resource budget.
-pub fn configured(cfg: &DesiredConfig) -> Result<(AvLimits, Bytes), ApiError> {
+/// What the scanner can support with this configuration's VM memory.
+fn proposal(cfg: &DesiredConfig) -> Result<(AvLimits, Bytes), ApiError> {
     let children = vop_malware::cicap_conf::CicapSettings::default().icap_children();
     let d = derive_limits(
         &ResourceInputs::from_config(cfg, children),
         &ComponentMaxima::stock(),
     )
     .map_err(|e| ApiError::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
-    let limits = cfg.av.approved_limits.clone().unwrap_or(d.proposal);
-    Ok((limits, d.budget))
+    Ok((d.proposal, d.budget))
+}
+
+/// The configured limits and the resource budget.
+pub fn configured(cfg: &DesiredConfig) -> Result<(AvLimits, Bytes), ApiError> {
+    let (suggested, budget) = proposal(cfg)?;
+    Ok((cfg.av.approved_limits.clone().unwrap_or(suggested), budget))
 }
 
 /// Adds a mismatch when the guest runs with other configured limits than
@@ -100,8 +105,29 @@ pub fn check_configured(expected: &AvLimits, mut got: EffectiveLimits) -> Effect
     got
 }
 
-/// `GET /av/limits`.
-pub async fn limits(State(ctx): State<AppState>) -> ApiResult<axum::Json<AvLimitsReport>> {
+/// `GET /av/limits` reports current settings. A proposal carries no
+/// verification, even if it happens to match previously verified limits.
+pub async fn limits(
+    State(ctx): State<AppState>,
+    Query(q): Query<AvLimitsQuery>,
+) -> ApiResult<axum::Json<AvLimitsReport>> {
+    let preview = match (q.draft, q.setup.unwrap_or(false)) {
+        (Some(_), true) => {
+            return Err(ApiFailure::new(
+                ApiErrorCode::BadRequest,
+                "choose either draft or setup for an antivirus limits preview",
+            ));
+        }
+        (Some(id), false) => Some(ctx.config_txn.draft(id)?.config),
+        (None, true) => Some(ctx.config_txn.view()?.config),
+        (None, false) => None,
+    };
+    if let Some(cfg) = preview {
+        let (suggested, budget) = proposal(&cfg)?;
+        let mut report = vop_malware::limits::limits_report(&suggested, None, budget);
+        report.proposal_memory = Some(cfg.resources.memory);
+        return Ok(axum::Json(report));
+    }
     let cfg = applied_or_default(&ctx)?;
     let (limits, budget) = configured(&cfg).map_err(ApiFailure)?;
     let verified = ctx.areas.proxy_ca_cache.av.lock().verified_for(&limits);

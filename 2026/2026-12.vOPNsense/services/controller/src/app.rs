@@ -34,10 +34,11 @@ use vop_contracts::api::RevisionStatus;
 use vop_contracts::api::{ADMIN_GROUP, SetupStatus, SetupStep};
 use vop_contracts::errors::ApiError;
 use vop_contracts::privileged::ApprovalKey;
-use vop_domain::UtcTimestamp;
 use vop_domain::capability::{Capability, CapabilityId};
+use vop_domain::config::VmResources;
 use vop_domain::ids::{OperationId, RevisionId};
-use vop_host::HostDeps;
+use vop_domain::{Bytes, UtcTimestamp};
+use vop_host::{HostDeps, HostDiscovery};
 use vop_storage::bootstrap::InstallToml;
 use vop_storage::runtime_root::RuntimeRoot;
 use vop_virt::Hypervisor;
@@ -228,6 +229,20 @@ pub struct FakeApp {
     pub accounts: Arc<FakeAccounts>,
 }
 
+/// Size a new appliance from physical cores and total memory (VM-004).
+/// Read only cpuinfo and meminfo, once at startup. A missing measurement
+/// falls back to the corresponding design floor in `recommended`.
+fn setup_resources(deps: &HostDeps) -> VmResources {
+    let host = HostDiscovery::new(deps.clone());
+    let cores = host.cpu().map_or(0, |cpu| cpu.cores);
+    let memory = host.memory().map_or(Bytes::ZERO, |mem| mem.total);
+    let mut resources = VmResources::recommended(cores, memory);
+    // Round down, keeping at least the formula's host headroom.
+    let step = Bytes::from_mib(512).get();
+    resources.memory = Bytes::new(resources.memory.get() / step * step);
+    resources
+}
+
 impl AppContext {
     /// Wires the core.
     pub fn build(
@@ -282,6 +297,7 @@ impl AppContext {
             clock.clone(),
             approvals.clone(),
             ops.clone(),
+            setup_resources(&ports.host),
         ));
         config_txn.set_runtime_root(runtime_root.as_ref().map(|r| r.path().to_path_buf()));
         let auth = Arc::new(AuthService::new(
@@ -481,6 +497,31 @@ impl AppContext {
 mod tests {
     use super::*;
     use vop_contracts::api::CreateDraft;
+
+    #[test]
+    fn setup_sizing_uses_physical_cores_and_rounds_memory_down() {
+        use vop_host::source::FakeFiles;
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let mut host = app.ctx.ports.host.clone();
+        assert_eq!(setup_resources(&host), VmResources::default());
+        let files = FakeFiles::new().file("/proc/meminfo", "MemTotal: 29919776 kB\n");
+        host.files = Arc::new(files.clone());
+        let ram = Bytes::from_mib(23_040);
+        assert_eq!(setup_resources(&host).memory, ram);
+        assert_eq!(setup_resources(&host).vcpus, 4);
+        for (cores, expected) in [(8, 6), (16, 12)] {
+            let cpuinfo = (0..cores * 2)
+                .map(|i| format!("processor: {i}\nphysical id: 0\ncore id: {}\n\n", i / 2))
+                .collect::<String>();
+            host.files = Arc::new(files.clone().file("/proc/cpuinfo", cpuinfo));
+            let resources = setup_resources(&host);
+            assert_eq!(resources.vcpus, expected);
+            assert_eq!(resources.memory, ram);
+            assert_eq!(resources.system_disk, Bytes::from_gib(40));
+            assert!(!resources.hugepages && resources.cpu_pinning.is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn fake_app_wires_the_core() {

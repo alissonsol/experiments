@@ -410,6 +410,18 @@
           "av"
         ],
         "operationId": "get_av_limits",
+        "parameters": [
+          {
+            "name": "query",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/AvLimitsQuery"
+            },
+            "style": "form",
+            "explode": true
+          }
+        ],
         "responses": {
           "200": {
             "description": "OK",
@@ -4154,6 +4166,29 @@
           }
         }
       },
+      "AvLimitsQuery": {
+        "type": "object",
+        "description": "Optional preview selector for `GET /av/limits`. Omit both for live status.",
+        "properties": {
+          "draft": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Calculate a proposal for this exact draft.",
+            "minimum": 0
+          },
+          "setup": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Before the first edit, use the wizard's `GET /config` values."
+          }
+        },
+        "additionalProperties": false
+      },
       "AvLimitsReport": {
         "type": "object",
         "description": "`GET /av/limits` response.",
@@ -4171,7 +4206,7 @@
           },
           "configured": {
             "type": "object",
-            "description": "Configured."
+            "description": "Configured limits, or proposed values for a preview."
           },
           "effective": {
             "type": [
@@ -4186,6 +4221,15 @@
               "type": "string"
             },
             "description": "Mismatches."
+          },
+          "proposal_memory": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "VM memory used for a proposal. Absent from live reports and older services.",
+            "minimum": 0
           },
           "provenance": {
             "oneOf": [
