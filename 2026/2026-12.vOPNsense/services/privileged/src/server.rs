@@ -270,6 +270,54 @@ impl Helper {
         &self.ctx
     }
 
+    // Reconcile only the client in the last approved host topology.
+    // Serialize mutations with apply, guard changes and restore, but
+    // release the network lock while waiting on packets from the VM.
+    async fn monitor_host_client(&self, mut stop: tokio::sync::watch::Receiver<bool>) {
+        use crate::ops::host_client::{Monitor, probe};
+        let mut monitor = Monitor::default();
+        let mut previous_error = None;
+        loop {
+            tokio::select! {
+                _ = stop.changed() => break,
+                () = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+            let prepared = {
+                let Ok(_guard) = self.network_lock.try_lock() else {
+                    continue;
+                };
+                monitor.prepare(&self.ctx).await
+            };
+            let result = match prepared {
+                Ok(Some(client)) => {
+                    let healthy = probe(&client).await;
+                    let _guard = self.network_lock.lock().await;
+                    monitor.finish(&self.ctx, client, healthy).await
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(()) => previous_error = None,
+                Err(e) => {
+                    let message = e.to_string();
+                    if previous_error.as_ref() != Some(&message) {
+                        tracing::warn!(error = %e, "Ubuntu LAN client unavailable, retaining independent host routes");
+                        self.journal_event(
+                            "host-client",
+                            "host_client",
+                            JournalOutcome::Failed,
+                            &message,
+                        );
+                        previous_error = Some(message);
+                    }
+                    let _guard = self.network_lock.lock().await;
+                    monitor.reset(&self.ctx).await;
+                }
+            }
+        }
+    }
+
     /// Re-applies the persisted boot guard table (design 4.2), unless the
     /// controller released it since this boot; returns whether it was
     /// loaded. The result is kept ([`Helper::boot_guard_status`]) and journaled as op
@@ -578,6 +626,9 @@ where
 {
     let mut tasks = tokio::task::JoinSet::new();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let client_helper = helper.clone();
+    let client_stop = stop_rx.clone();
+    tasks.spawn(async move { client_helper.monitor_host_client(client_stop).await });
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     tokio::pin!(shutdown);
     loop {

@@ -124,6 +124,15 @@ These items come from the hardware itself. They are in addition to the open item
 - **HW-11: lab peers.** The current upstream gives DHCPv4 and ULA router advertisements from several routers: no PPPoE, and no delegated prefix seen. FG-02's PPPoE and tracked IPv6 prefixes, FG-06's WAN reacquisition over PPPoE, and FG-07's 1 Gbps need lab equipment: a PPPoE server, a DHCPv6-PD upstream, a switch with VLANs, LAN clients for enrollment (Windows plus at least one of macOS/Linux/iOS/Android), and traffic endpoints on both sides with links of at least 2.5 GbE. The LAN segment must be isolated from the current network, or the NET-004 check finds its DHCP server and refuses activation (as designed).
 - **HW-12: first real setup-mode handover.** This host has a graphical session with a polkit agent, so the open "Setup-mode handover" item can be run here for the first time: a full `./build.sh --locked` promoted `dist/current` on 2026-12-16 (rebuild first for the `vopnsensectl host check` fix, see above). The installer now sets the guest VM directory up itself: `<root>/vm` (and `cache`, `images`) is `vopnsense:vopnsense` 0750 with setgid cleared, on every install and upgrade; nothing has to be done by hand. Before activation, check all three directories with `sudo stat -c '%n %U:%G %a' <root>/{vm,cache,images}` (expected `vopnsense:vopnsense 750`). The installed controller keeps the runtime root of `install.toml`; choosing another root in its wizard is refused with the reinstall remedy. Still live: the handover itself, and a guest snapshot create, commit and revert on this host.
 
+**HW-01 and HW-10 update (2026-12-21).** The operator approved an exception
+to the original guidance to use the console and leave Wi-Fi off. Keep
+`wlp6s0` under Ubuntu NetworkManager for independent local administration
+and recovery. The optional Ubuntu LAN client uses `lan.host_ipv4 = "10.10.10.2"`
+on the proposed `10.10.10.0/24` LAN. For the next run, record the changed
+Wi-Fi inventory, verify the VM route appears only after DNS and internet
+checks, and check that losing the VM restores Wi-Fi access outside
+inspection. See the [operations guide](operations.md#31-before-you-start).
+
 ### Appliance host preparation (2026-12-16)
 
 This records the state before the first install on the target host, so that testing can continue from here. Nothing in this subsection is QUAL-001 evidence.

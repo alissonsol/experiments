@@ -245,7 +245,11 @@ impl ResetHost<'_> {
         if !links.metadata()?.is_dir() {
             return Ok(false);
         }
-        for name in [BR_WAN, BR_LAN].into_iter().chain(VM_TAPS) {
+        use vop_contracts::names::{HOST_CLIENT, HOST_CLIENT_PEER};
+        for name in [BR_WAN, BR_LAN, HOST_CLIENT, HOST_CLIENT_PEER]
+            .into_iter()
+            .chain(VM_TAPS)
+        {
             if links.join(name).try_exists()? {
                 return Ok(false);
             }

@@ -16,6 +16,8 @@ mod apt;
 mod dhcp;
 mod fallback;
 mod foreign_vm;
+pub(crate) mod host_client;
+mod host_client_link;
 mod hostnet;
 mod networkd;
 mod nft;

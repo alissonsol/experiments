@@ -25,6 +25,7 @@ fn topo() -> HostTopologySpec {
         lan_nic: "enp2s0".into(),
         vlan_ids: vec![20],
         lan_untagged: true,
+        host_client: None,
         wan_mac: None,
         wan_identity: None,
         lan_identity: None,

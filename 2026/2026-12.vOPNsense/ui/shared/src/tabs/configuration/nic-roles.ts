@@ -11,9 +11,10 @@ import { actionButton } from '../../components/action';
 import { val } from '../../components/value';
 import { h } from '../../dom';
 import { fmtMbps } from '../../format';
-import type { HostInventory, NicIdentity, NicInfo, ValidationIssue } from '../../generated/index';
+import type { DesiredConfig, HostInventory, NicIdentity, NicInfo, ValidationIssue } from '../../generated/index';
 import { resource, type Resource } from '../../store/resource';
 import { grid, loaded, panel, reactiveForm, toolbar, type ViewContext } from '../../view';
+import { hostLanFields } from './net-forms';
 
 /**
  * Which host network manager configures a NIC (HW-05): the NetworkManager
@@ -115,6 +116,32 @@ function roleSelect(
   );
 }
 
+const WIFI_BYPASS = 'Wi-Fi traffic can bypass the VM and its inspection during outages.';
+
+/** Review the proposed route, separately from the links observed on Ubuntu. */
+export function hostConnectivitySummary(cfg: DesiredConfig | undefined, inventory?: HostInventory): HTMLElement | null {
+  if (!cfg) return null;
+  const ip = cfg.lan.host_ipv4;
+  const gateway = cfg.lan.untagged?.gw4;
+  const route = !ip ? 'Ubuntu will stay off the LAN. Keep an independent connection or use the local console.' :
+    !gateway || !cfg.lan.untagged?.v4 ? 'Configure the untagged LAN and its IPv4 gateway or turn off the Ubuntu LAN client.' :
+      `Ubuntu will use ${ip} on the LAN and prefer the VM at ${gateway} for IPv4 internet access when reachable.`;
+  return h('div', null,
+    h('p', { class: 'note' }, h('strong', null, 'Ubuntu connectivity. '), route, ' The WAN stays isolated from Ubuntu.'),
+    inventory ? wifiRecovery(inventory) : h('p', { class: 'warnings' }, WIFI_BYPASS));
+}
+
+function wifiRecovery(inv: HostInventory): HTMLElement {
+  const radios = inv.nics.filter((n) => n.identity.kind === 'wireless');
+  const connected = radios.find((n) => n.default_route && n.carrier !== false)
+    ?? radios.find((n) => n.carrier ?? n.nm_state?.startsWith('connected'));
+  const status = connected
+    ? `Wi-Fi on ${connected.identity.name} ${connected.default_route ? 'carries a default route' : 'has a link but no reported default route'}. `
+    : radios.length ? 'No active Wi-Fi link detected. ' : 'No Wi-Fi adapter detected. ';
+  return h('p', { class: 'warnings', role: 'status' }, status,
+    'For recovery, connect to an independent network in Ubuntu Settings → Wi-Fi (NetworkManager). Verify it works before activation. ', WIFI_BYPASS);
+}
+
 /**
  * The role selection panel: one list per role filled from discovery, and
  * what activation does with the chosen ports.
@@ -126,13 +153,12 @@ export function nicRolePanel(ctx: ViewContext, inv: Resource<HostInventory>): HT
     h(
       'p',
       null,
-      'vOPNsense needs two Ethernet ports of this host: one toward the upstream network (WAN) and one toward the network it protects (LAN). ',
-      'Activation hands both ports to the OPNsense VM and the host keeps no address on them, so a port that carries the host’s own network today ',
-      '(its default route or your remote session) stops serving the host. Keep a third port for host administration, or administer the host from its local console.',
+      'Choose two Ethernet ports for the OPNsense VM. Activation removes Ubuntu’s current addresses from both ports and can disconnect remote sessions.',
     ),
     loaded(ctx, inv, (v) =>
       reactiveForm(ctx, () => {
-        const roles = cs.proposed()?.interfaces;
+        const cfg = cs.proposed();
+        const roles = cfg?.interfaces;
         const issues = cs.issues.get();
         const wan = roles?.wan ?? null;
         const lan = roles?.lan ?? null;
@@ -144,6 +170,8 @@ export function nicRolePanel(ctx: ViewContext, inv: Resource<HostInventory>): HT
           roleSelect(ctx, v, ROLES[0] as (typeof ROLES)[number], wan, lan, of('wan')),
           roleSelect(ctx, v, ROLES[1] as (typeof ROLES)[number], lan, wan, of('lan')),
           general.length ? h('div', { class: 'issues', role: 'alert' }, general.map((i) => h('div', { class: `issue issue-${i.severity}` }, `${i.message} (${i.req})`))) : null,
+          cfg ? hostLanFields(ctx, cfg) : null,
+          hostConnectivitySummary(cfg, v),
         );
       }),
     ),

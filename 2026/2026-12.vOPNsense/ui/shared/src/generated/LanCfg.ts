@@ -12,4 +12,8 @@ untagged: NetCfg | null,
 /**
  * Preserve-existing mode: values were entered from the existing LAN.
  */
-preserve_existing: boolean, };
+preserve_existing: boolean, 
+/**
+ * Optional static address for Ubuntu as a client of the untagged LAN.
+ */
+host_ipv4?: string, };

@@ -15,6 +15,61 @@ fn d(path: &str, before: Option<&str>, after: Option<&str>) -> ConfigDiff {
 }
 
 #[test]
+fn only_the_opted_in_host_depends_on_the_untagged_lan_prefix_and_gateway() {
+    let mut cfg = crate::testkit::valid_config();
+    let client = d("lan.host_ipv4", None, Some("192.168.1.2"));
+    assert!(stages_for_target(&[client], &cfg).host);
+    for field in ["lan.untagged.v4", "lan.untagged.gw4"] {
+        let diff = [d(field, Some("a"), Some("b"))];
+        cfg.lan.host_ipv4 = None;
+        assert!(!stages_for_target(&diff, &cfg).host);
+        cfg.lan.host_ipv4 = Some("192.168.1.2".parse().expect("address"));
+        assert!(stages_for_target(&diff, &cfg).host);
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_ubuntu_lan_client_change_restores_the_previous_topology() {
+    use crate::areas::config_security::testing::Harness;
+    use vop_domain::operation::OperationState;
+
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    let mut cfg = crate::testkit::valid_config();
+    let (_, initial) = h.apply(cfg.clone()).await;
+    assert_eq!(initial.state, OperationState::Succeeded, "{initial:?}");
+    h.ports.reset();
+
+    let address = "192.168.1.2".parse().expect("address");
+    cfg.lan.host_ipv4 = Some(address);
+    let (revision, op) = h.apply(cfg.clone()).await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let prev = h.ports.rec.lock().topologies.clone();
+    assert_eq!(prev.len(), 1);
+    assert_eq!(prev[0].host_client.expect("client").address, address);
+
+    h.ports.reset();
+    h.ports.fail_once("host-topology");
+    cfg.lan.host_ipv4 = None;
+    let (_, failed) = h.apply(cfg).await;
+    assert_ne!(failed.state, OperationState::Succeeded, "{failed:?}");
+    assert_eq!(
+        h.ports.calls(),
+        ["capture-host-network", "host-topology", "host-topology"]
+    );
+    assert_eq!(h.ports.rec.lock().topologies, prev);
+    assert_eq!(
+        h.ctx()
+            .config_txn
+            .applied()
+            .expect("lookup")
+            .expect("revision")
+            .0,
+        revision
+    );
+}
+
+#[test]
 fn diffs_map_to_stages() {
     assert_eq!(stages(&[]), Stages::default());
     let s = stages(&[d("dns.local_domain", Some("a"), Some("b"))]);

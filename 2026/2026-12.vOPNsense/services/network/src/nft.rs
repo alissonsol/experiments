@@ -224,6 +224,16 @@ fn comment(prefix: &str, id: &str) -> String {
 /// 13.1); it may exchange only ARP and IPv6 neighbor discovery with the VM
 /// LAN tap.
 pub fn bridge_table(nics: &HostNics, probe_port: Option<&str>) -> Result<NftTable> {
+    bridge_table_with_client(nics, probe_port, false)
+}
+
+/// The fallback must restore the same isolation as normal operation. The
+/// client may exchange untagged IPv4 and ARP only with the guest LAN tap.
+pub(crate) fn bridge_table_with_client(
+    nics: &HostNics,
+    probe_port: Option<&str>,
+    client: bool,
+) -> Result<NftTable> {
     let bridges = [BR_WAN, BR_LAN];
     let mut t = Text::new();
     t.open(format!("table bridge {TABLE_BRIDGE}"));
@@ -233,6 +243,16 @@ pub fn bridge_table(nics: &HostNics, probe_port: Option<&str>) -> Result<NftTabl
     for (phys, tap) in [(&nics.wan, TAP_WAN), (&nics.lan, TAP_LAN)] {
         t.line(format!("iifname {} oifname {} accept", q(phys), q(tap)));
         t.line(format!("iifname {} oifname {} accept", q(tap), q(phys)));
+    }
+    if client {
+        let peer = vop_contracts::names::HOST_CLIENT_PEER;
+        for (a, b) in [(peer, TAP_LAN), (TAP_LAN, peer)] {
+            t.line(format!(
+                "iifname {} oifname {} ether type {{ ip, arp }} accept",
+                q(a),
+                q(b)
+            ));
+        }
     }
     if let Some(p) = probe_port {
         validate_bridge_port(p).map_err(|_| NetworkError::InvalidInterface(p.to_owned()))?;
@@ -263,7 +283,11 @@ pub fn bridge_table(nics: &HostNics, probe_port: Option<&str>) -> Result<NftTabl
     NftTable::build(
         NftFamily::Bridge,
         TABLE_BRIDGE,
-        "Bridge confinement: br-wan/br-lan forward only physical NIC <-> VM tap (design 12.1).",
+        if client {
+            "Bridge confinement with an isolated IPv4 host client on the LAN tap."
+        } else {
+            "Bridge confinement: br-wan/br-lan forward only physical NIC <-> VM tap (design 12.1)."
+        },
         &t.out,
     )
 }
@@ -670,6 +694,25 @@ mod tests {
             src_restrict: src.map(|s| s.parse().expect("n")),
             descr: String::new(),
         }
+    }
+
+    #[test]
+    fn host_client_restore_is_limited_to_the_vm_lan_tap() {
+        let nics = HostNics::new("enp1s0", "enp2s0").expect("nics");
+        let rules = bridge_table_with_client(&nics, None, true)
+            .expect("rules")
+            .ruleset;
+        let client: Vec<_> = rules.lines().filter(|l| l.contains("vop-host")).collect();
+        assert_eq!(client.len(), 2);
+        for l in client {
+            assert!(l.contains("vop-lan") && l.contains("ether type { ip, arp } accept"));
+        }
+        assert!(
+            !bridge_table(&nics, None)
+                .expect("normal")
+                .ruleset
+                .contains("vop-host")
+        );
     }
 
     #[test]

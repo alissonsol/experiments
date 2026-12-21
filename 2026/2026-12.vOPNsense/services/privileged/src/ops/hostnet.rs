@@ -172,6 +172,8 @@ pub struct CaptureManifest {
 struct TopologyRecord {
     wan_nic: String,
     lan_nic: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host_client: Option<vop_contracts::privileged::HostLanClient>,
     /// What systemd-networkd was before the first apply turned it on
     /// (`None`: it was enabled and running, or the record is older).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,6 +185,10 @@ fn topology_record(ctx: &OpContext) -> Option<TopologyRecord> {
     read_no_follow(&ctx.cfg.paths.topology_file(), 64 * 1024)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
+}
+
+pub(super) fn host_client(ctx: &OpContext) -> Option<vop_contracts::privileged::HostLanClient> {
+    topology_record(ctx)?.host_client
 }
 
 /// Independent of the live topology marker, which must be removed even
@@ -729,6 +735,13 @@ pub(super) async fn apply_topology(
     spec: &HostTopologySpec,
 ) -> Result<PrivOutput, OpError> {
     verify_identities(ctx, spec).await?;
+    let previous = topology_record(ctx);
+    if previous.as_ref().and_then(|r| r.host_client) != spec.host_client {
+        if let Some(client) = &spec.host_client {
+            super::host_client::preflight(ctx, client).await?;
+        }
+        super::host_client_link::remove(ctx).await?;
+    }
     let stopped = networkd::needs_start(ctx).await?;
     ctx.remove_file(&ctx.cfg.paths.reconnect_file())?;
     let nf_off = disable_bridge_netfilter(ctx).await?;
@@ -769,8 +782,9 @@ pub(super) async fn apply_topology(
     let record = TopologyRecord {
         wan_nic: spec.wan_nic.clone(),
         lan_nic: spec.lan_nic.clone(),
+        host_client: spec.host_client,
         // the first apply saw the host's own state; later ones see ours
-        networkd_before: topology_record(ctx)
+        networkd_before: previous
             .and_then(|r| r.networkd_before)
             .or_else(|| stopped.clone()),
     };
@@ -1234,6 +1248,9 @@ async fn check_default_routes(ctx: &OpContext, dir: &DirHandle, w: &mut Warnings
 pub(super) async fn restore(ctx: &OpContext, capture_id: &str) -> Result<PrivOutput, OpError> {
     let paths = &ctx.cfg.paths;
     let (dir, manifest) = load_capture(ctx, capture_id)?;
+    // DNS and all client routes are bound to this transient interface.
+    // Delete it while confinement is still in place.
+    super::host_client_link::remove(ctx).await?;
     // A repeated restore after deactivation must not delete an unrelated
     // bridge just because it now shares one of the appliance's names.
     let had_topology = paths.topology_file().is_file()

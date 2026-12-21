@@ -26,7 +26,7 @@
 //! The fail-open fallback adds drop-ins to the bridge files
 //! ([`bridge_dropin_dir`]) instead of competing `.network` files.
 
-use vop_contracts::names::{TAP_LAN, TAP_WAN};
+use vop_contracts::names::{HOST_CLIENT, HOST_CLIENT_PEER, TAP_LAN, TAP_WAN};
 use vop_contracts::privileged::HostTopologySpec;
 use vop_domain::network::NicIdentity;
 
@@ -167,6 +167,14 @@ pub fn networkd_files(spec: &HostTopologySpec) -> Vec<RenderedFile> {
             ),
         ),
     ];
+    if spec.host_client.is_some() {
+        // Created only after guard release. Neither network manager may
+        // add addresses, IPv6 routes or DHCP to either end of the pair.
+        out.push(file(
+            format!("{PORT_PREFIX}host-client.network"),
+            format!("[Match]\nName={HOST_CLIENT} {HOST_CLIENT_PEER}\nKind=veth\n\n[Link]\nUnmanaged=yes\n"),
+        ));
+    }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
@@ -181,10 +189,15 @@ pub fn networkd_files(spec: &HostTopologySpec) -> Vec<RenderedFile> {
 /// `/run/NetworkManager/conf.d/netplan.conf` for networkd-rendered NICs)
 /// and could make NetworkManager take over the administration NIC.
 pub fn nm_unmanaged(spec: &HostTopologySpec) -> RenderedFile {
+    let client = if spec.host_client.is_some() {
+        format!(";interface-name:{HOST_CLIENT};interface-name:{HOST_CLIENT_PEER}")
+    } else {
+        String::new()
+    };
     file(
         NM_UNMANAGED_FILE.into(),
         format!(
-            "[keyfile]\nunmanaged-devices+=interface-name:{};interface-name:{};interface-name:br-wan;interface-name:br-lan;interface-name:{TAP_WAN};interface-name:{TAP_LAN}\n",
+            "[keyfile]\nunmanaged-devices+=interface-name:{};interface-name:{};interface-name:br-wan;interface-name:br-lan;interface-name:{TAP_WAN};interface-name:{TAP_LAN}{client}\n",
             spec.wan_nic, spec.lan_nic
         ),
     )
@@ -295,6 +308,7 @@ mod tests {
             lan_nic: "enp2s0".into(),
             vlan_ids: vec![30, 20, 20],
             lan_untagged: true,
+            host_client: None,
             wan_mac: None,
             wan_identity: None,
             lan_identity: None,
@@ -305,6 +319,31 @@ mod tests {
         parse_ini(&f.content)
             .iter()
             .any(|(a, b, c)| a == s && b == k && c == v)
+    }
+
+    #[test]
+    fn host_client_is_runtime_only_and_wifi_stays_managed() {
+        let mut s = spec();
+        assert!(!nm_unmanaged(&s).content.contains(HOST_CLIENT));
+        s.host_client = Some(vop_contracts::privileged::HostLanClient {
+            address: "10.10.10.2".parse().expect("host"),
+            gateway: "10.10.10.1".parse().expect("gateway"),
+            prefix_len: 24,
+        });
+        let files = networkd_files(&s);
+        assert_eq!(files.len(), 9);
+        let f = files
+            .iter()
+            .find(|f| f.content.contains(HOST_CLIENT))
+            .expect("unmanaged pair");
+        assert!(has(f, "Match", "Name", "vop-host vop-host-lan"));
+        assert!(has(f, "Link", "Unmanaged", "yes"));
+        let nm = nm_unmanaged(&s);
+        assert!(
+            nm.content
+                .ends_with("interface-name:vop-host;interface-name:vop-host-lan\n")
+        );
+        assert!(!nm.content.contains("wifi"));
     }
 
     #[test]

@@ -83,11 +83,39 @@ class SnapshotTests(unittest.TestCase):
             return "my-uuid:802-3-ethernet:eth0" if self.connected else ""
         if args[0] == "ip" and not self.keep_bridge:
             shutil.rmtree(self.root / "sys/class/net" / args[4])
+            if args[4] == "vop-host":
+                shutil.rmtree(self.root / "sys/class/net/vop-host-lan")
         if args == ("netplan", "apply") and self.apply_failure:
             raise subprocess.CalledProcessError(1, args)
         if args == ("nft", "list", "tables"):
             return "table inet unrelated\ntable inet vopnsense_failclosed"
         return ""
+
+    def test_reset_removes_only_a_verified_host_client(self):
+        mac = "02:12:34:56:78:90"
+        marker = self.write("run/vopnsense-privileged/host-client-link", mac)
+        host = "sys/class/net/vop-host/"
+        peer = "sys/class/net/vop-host-lan/"
+        self.write(host + "ifindex", "12")
+        self.write(host + "iflink", "13")
+        self.write(peer + "ifindex", "13")
+        self.write(peer + "iflink", "12")
+        address = self.write(host + "address", mac)
+        alias = self.write(host + "ifalias", "other")
+        with self.assertRaises(ValueError):
+            net.remove_host_client([])
+        alias.write_text("vopnsense-host-client\n")
+        address.write_text("02:11:22:33:44:55")
+        with self.assertRaises(ValueError):
+            net.remove_host_client([])
+        address.write_text(mac)
+        with self.assertRaises(ValueError):
+            net.remove_host_client(["vop-host"])
+        self.assertTrue(marker.exists())
+        net.operate("restore")
+        self.assertFalse(alias.parent.exists())
+        self.assertFalse(marker.exists())
+        self.assertIn(("ip", "link", "delete", "dev", "vop-host", "type", "veth"), self.calls)
 
     def test_round_trip(self):
         self.yaml.unlink()

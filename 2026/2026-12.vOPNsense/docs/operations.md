@@ -162,6 +162,11 @@ before relying on the default.
   deactivate-and-restore, which keeps the previously applied revision.
   For an interface change outside Setup, review the **Apply** dialog
   and use **Pending approvals** to answer the request.
+- If you want Wi-Fi for recovery, connect to an independent network in
+  **Ubuntu Settings → Wi-Fi** before activation. Verify internet access,
+  DNS and local administration over that connection. NetworkManager keeps
+  the Wi-Fi profile and default route unchanged. Wi-Fi cannot serve as
+  either Ethernet role, and the wired administration warning can still appear.
 - Check that each role NIC has one network manager. When both
   NetworkManager and systemd-networkd configure a NIC
   (`network.dual_managed`), it gets two DHCP clients and, with a lease
@@ -297,6 +302,22 @@ controller's wizard has the steps, in order:
    On a private upstream such as `192.168.7.0/24`, the VM can receive a
    different lease from Ubuntu. To keep a specific address, arrange a
    reservation for the VM's WAN MAC at the upstream router.
+
+   **Optional Ubuntu LAN client.** In **Interfaces & roles** or
+   **Configuration › Network**, enable **Use Ubuntu as a LAN client**.
+   Check that the proposed `lan.host_ipv4` (`10.10.10.2` on the default LAN)
+   is unused and outside DHCP pools, reservations and port-forward targets.
+   The client requires an untagged IPv4 LAN and Ubuntu's `systemd-resolved`.
+   Clear the address to opt out. Both bridges stay addressless in normal
+   operation.
+
+   After DNS and internet checks through the VM succeed, Ubuntu prefers
+   the IPv4 default route via `vop-host` (metric 50) over ordinary Wi-Fi
+   (typically 600). Check `ip -4 route show default` and
+   `resolvectl status vop-host`. Local Wi-Fi administration stays on Wi-Fi.
+   **During outages, Ubuntu can use Wi-Fi outside VM inspection.** If you
+   want IPv4-only internet access through the VM, disable the Wi-Fi IPv6
+   default route in Ubuntu. The IPv4 preference does not affect IPv6.
 
    **Resources** uses physical cores minus two, with a range of 4 to 12
    vCPUs. It subtracts 6 GiB from host memory, limits the result to 8–32 GiB
@@ -1203,15 +1224,15 @@ operation journal. None of this has run on the MS-A2 under load.
   FG-06 fail-open run).
   Normal operation is not affected: bridged traffic does not pass the
   host's forward hooks while bridge netfilter is off.
-- **No bridge confinement table in normal operation (design 12.1).**
-  Releasing the boot guard removes it; the `bridge vopnsense_bridge`
-  table that would confine each bridge to {physical NIC ↔ VM tap} is loaded
-  only by the fail-open fallback: its fail-open variant while it routes,
-  then the normal variant at its deactivation, which stays loaded until the
-  next boot or deactivate-and-restore. Loading it in normal operation is
-  open.
-  It needs a live check that it does not block the routing probe's veth or
-  the rogue DHCP probe first.
+- **General bridge confinement in normal operation (design 12.1).**
+  The optional Ubuntu client has separate confinement rules for its
+  virtual link to the VM. The following gap concerns the physical ports.
+  Releasing the boot guard leaves the general `bridge vopnsense_bridge`
+  table unloaded. The fail-open fallback loads its own variant while it
+  routes, then installs the normal variant at deactivation. That variant
+  stays loaded until the next boot or deactivate-and-restore. Loading it
+  at startup still requires a live check that the routing probe's veth
+  and the rogue DHCP probe work.
 - **A fallback activation that fails after its tables are loaded.** A
   `FallbackActivate` that fails after it loaded `inet vopnsense_fallback`
   (for example when dnsmasq or the WAN does not start) keeps the table and

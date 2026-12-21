@@ -26,7 +26,7 @@ use crate::networkd::UnitFile;
 use crate::nm::render_nm_unmanaged;
 use crate::vlan::{add_bridge_vlans, check_vid, vlan_ids};
 use std::path::PathBuf;
-use vop_contracts::privileged::HostTopologySpec;
+use vop_contracts::privileged::{HostLanClient, HostTopologySpec};
 use vop_domain::config::DesiredConfig;
 use vop_domain::network::{MacAddr, NicIdentity, NicKind};
 
@@ -97,6 +97,8 @@ pub struct HostTopology {
     pub vlan_ids: Vec<u16>,
     /// Untagged LAN enabled (PVID 1 untagged on the trunk ports).
     pub lan_untagged: bool,
+    /// Optional runtime-only client managed separately from networkd.
+    pub host_client: Option<HostLanClient>,
 }
 
 /// The rendered topology files.
@@ -162,6 +164,11 @@ impl HostTopology {
     /// name (NET-002, design 12.5), so ports are always matched by PCI path
     /// and permanent MAC.
     pub fn from_spec(spec: &HostTopologySpec) -> Result<Self> {
+        if spec.host_client.is_some() {
+            vop_contracts::privileged::PrivOp::ApplyHostTopology { spec: spec.clone() }
+                .validate()
+                .map_err(|e| NetworkError::invalid("lan.host_ipv4", e.to_string()))?;
+        }
         let nics = HostNics::new(spec.wan_nic.clone(), spec.lan_nic.clone())?;
         let missing = |role: &str| {
             NetworkError::invalid(
@@ -188,6 +195,7 @@ impl HostTopology {
             lan: NicMatch::from_identity(&nics.lan, lan_id)?,
             vlan_ids: ids,
             lan_untagged: spec.lan_untagged,
+            host_client: spec.host_client,
         })
     }
 
@@ -207,11 +215,34 @@ impl HostTopology {
             .ok_or(NetworkError::MissingRole("lan"))?;
         let ids = vlan_ids(cfg);
         ids.iter().try_for_each(|v| check_vid(*v))?;
+        let host_client = if let Some(address) = cfg.lan.host_ipv4 {
+            let (net, gateway) = cfg
+                .lan
+                .untagged
+                .as_ref()
+                .and_then(|n| n.v4.zip(n.gw4))
+                .ok_or_else(|| {
+                    NetworkError::invalid(
+                        "lan.host_ipv4",
+                        "missing untagged LAN IPv4 subnet or gateway",
+                    )
+                })?;
+            vop_domain::validation::validate_host_lan_ipv4(net, address, gateway)
+                .map_err(|e| NetworkError::invalid("lan.host_ipv4", e))?;
+            Some(HostLanClient {
+                address,
+                gateway,
+                prefix_len: net.prefix_len(),
+            })
+        } else {
+            None
+        };
         Ok(HostTopology {
             wan: NicMatch::from_identity(&nics.wan, wan)?,
             lan: NicMatch::from_identity(&nics.lan, lan)?,
             vlan_ids: ids,
             lan_untagged: cfg.lan.untagged.is_some(),
+            host_client,
         })
     }
 
@@ -224,6 +255,7 @@ impl HostTopology {
             lan_nic: self.lan.name.clone(),
             vlan_ids: self.vlan_ids.clone(),
             lan_untagged: self.lan_untagged,
+            host_client: self.host_client,
             wan_mac,
             wan_identity: self.wan.identity(),
             lan_identity: self.lan.identity(),
@@ -318,6 +350,37 @@ mod tests {
             .find(|f| f.file_name() == name)
             .expect(name);
         UnitFile::parse(&f.content).expect("parse")
+    }
+
+    #[test]
+    fn ubuntu_lan_client_round_trips_without_persistent_veth_configuration() {
+        let mut cfg = dual_stack();
+        let nics = HostNics::from_config(&cfg).expect("NICs");
+        let original = HostTopology::from_config(&cfg, &nics).expect("original");
+        assert!(original.host_client.is_none());
+        let address = "192.168.1.2".parse().expect("address");
+        cfg.lan.host_ipv4 = Some(address);
+        let topo = HostTopology::from_config(&cfg, &nics).expect("topology");
+        let mut spec = topo.to_spec(cfg.wan.mac);
+        assert_eq!(
+            spec.host_client,
+            Some(HostLanClient {
+                address,
+                gateway: "192.168.1.1".parse().expect("gateway"),
+                prefix_len: 24,
+            })
+        );
+        assert_eq!(HostTopology::from_spec(&spec).expect("spec"), topo);
+        assert_eq!(
+            topo.render().expect("render"),
+            original.render().expect("render")
+        );
+        spec.lan_untagged = false;
+        assert!(HostTopology::from_spec(&spec).is_err());
+        cfg.lan.untagged.as_mut().expect("LAN").gw4 = Some(address);
+        assert!(HostTopology::from_config(&cfg, &nics).is_err());
+        cfg.lan.untagged = None;
+        assert!(HostTopology::from_config(&cfg, &nics).is_err());
     }
 
     #[test]

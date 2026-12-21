@@ -355,6 +355,10 @@ pub struct LanCfg {
     pub untagged: Option<NetCfg>,
     /// Preserve-existing mode: values were entered from the existing LAN.
     pub preserve_existing: bool,
+    /// Optional static address for Ubuntu as a client of the untagged LAN.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_ipv4: Option<Ipv4Addr>,
 }
 
 impl Default for LanCfg {
@@ -362,6 +366,7 @@ impl Default for LanCfg {
         LanCfg {
             untagged: Some(NetCfg::default()),
             preserve_existing: false,
+            host_ipv4: None,
         }
     }
 }
@@ -1327,6 +1332,20 @@ pub(crate) mod tests {
         assert!(!partial.cache.enabled);
         assert_eq!(partial.cache.max_object, DEFAULT_CACHE_MAX_OBJECT);
         assert_eq!(partial.telemetry, TelemetryCfg::default());
+    }
+
+    #[test]
+    fn ubuntu_lan_address_is_opt_in_and_preserved_by_the_revision_store() {
+        let mut lan = LanCfg::default();
+        let existing = serde_json::to_value(&lan).expect("LAN");
+        assert!(existing.get("host_ipv4").is_none());
+        assert_eq!(
+            serde_json::from_value::<LanCfg>(existing).expect("legacy LAN"),
+            lan
+        );
+        lan.host_ipv4 = Some(Ipv4Addr::new(192, 168, 1, 2));
+        json_round_trip(&lan);
+        toml_round_trip(&lan);
     }
 
     /// An operator's "off" for an optional setting survives the revision

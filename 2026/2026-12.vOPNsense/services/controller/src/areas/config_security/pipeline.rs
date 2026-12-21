@@ -113,7 +113,7 @@ pub fn stages(diff: &[ConfigDiff]) -> Stages {
                         || d.after.as_deref() == Some("null")
                         || d.before.is_none()
                         || d.after.is_none());
-                s.host |= presence;
+                s.host |= presence || d.path == "lan.host_ipv4";
                 s.guest = true;
                 s.guest_impact = max_impact(s.guest_impact, ImpactKind::BriefInterruption);
             }
@@ -146,6 +146,17 @@ pub fn stages(diff: &[ConfigDiff]) -> Stages {
             _ => {}
         }
     }
+    s
+}
+
+/// The runtime client shares the LAN prefix and gateway. Changes to
+/// these fields leave host networking alone when the client is disabled.
+fn stages_for_target(diff: &[ConfigDiff], target: &DesiredConfig) -> Stages {
+    let mut s = stages(diff);
+    s.host |= target.lan.host_ipv4.is_some()
+        && diff
+            .iter()
+            .any(|d| matches!(d.path.as_str(), "lan.untagged.gw4" | "lan.untagged.v4"));
     s
 }
 
@@ -463,7 +474,7 @@ pub async fn gather_facts(
 impl ApplyPipeline for VopPipeline {
     async fn plan(&self, input: PlanInput<'_>) -> Result<Vec<PlanStep>, ApiError> {
         let ctx = self.ctx()?;
-        let s = stages(input.diff);
+        let s = stages_for_target(input.diff, input.proposed);
         refuse_active_mgmt_change(ctx.setup.read().activated, input.diff)?;
         let mut notes = Vec::new();
         let mut reloads = PlannedReloads::default();
@@ -505,7 +516,7 @@ impl ApplyPipeline for VopPipeline {
         let ctx = self.ctx()?;
         let area = &ctx.areas.config_security;
         let ports = area.ports();
-        let s = stages(&input.plan.diff);
+        let s = stages_for_target(&input.plan.diff, &input.target);
         refuse_active_mgmt_change(ctx.setup.read().activated, &input.plan.diff)?;
         let mut steps: Vec<Box<dyn OpStep>> = Vec::new();
         let applied_record = records::current(&ctx.db)?;
@@ -1018,12 +1029,36 @@ impl OpStep for HostTopology {
                 .map_err(port_err)?;
         }
         cx.report("applying the host bridge topology");
-        let message = self
+        let message = match self
             .run
             .ports
             .apply_host_topology(self.run.actor()?, spec)
             .await
-            .map_err(port_err)?;
+        {
+            Ok(message) => message,
+            // The helper may have disconnected the previous client before
+            // reporting a failure. A failed step is never undone by the
+            // engine. Activation owns its own pre-bridge capture, whereas
+            // a standalone change must put the previous client back here.
+            Err(e)
+                if self.capture
+                    && self
+                        .run
+                        .previous
+                        .as_ref()
+                        .and_then(|p| p.host_spec.as_ref())
+                        .is_some_and(|prev| prev.host_client != spec.host_client) =>
+            {
+                return Err(match self.undo(cx).await {
+                    Ok(()) => StepError::new(format!("{e}. Restored the previous host topology.")),
+                    Err(restore) => StepError::new(format!(
+                        "{e}. Restoring the previous host topology also failed. {}",
+                        restore.0
+                    )),
+                });
+            }
+            Err(e) => return Err(port_err(e)),
+        };
         // the helper's result: bridge netfilter keys turned off and the
         // HW-05 warnings (NetworkManager still managing a role NIC, an
         // address left on it), kept on this step

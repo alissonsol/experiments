@@ -149,10 +149,11 @@ pub async fn ensure_admin_path(
         }),
     };
     let mut impact = format!(
-        "{}. Approve only with another way to reach the host (a wired NIC outside WAN and LAN, \
-         or the local console); a session over a WAN or LAN NIC drops when {change} proceeds.",
+        "{}. A session over a WAN or LAN NIC drops when {change} proceeds. \
+         Before approving, verify separate wired access, Ubuntu recovery over Wi-Fi or the local console. \
+         Wi-Fi traffic bypasses vOPNsense inspection.",
         ack.iter()
-            .map(|a| a.message.as_str())
+            .map(|a| a.message.trim_end_matches('.'))
             .collect::<Vec<_>>()
             .join("; ")
     );
@@ -374,12 +375,12 @@ mod tests {
         assert!(asked[0].disruptive, "typed APPROVE");
         assert_eq!(asked[0].kind, ApprovalKind::Activation);
         assert!(
-            asked[0]
-                .impact
-                .as_deref()
-                .is_some_and(|i| i.contains("access.role_nic_session message")
-                    && i.contains("access.role_nic_default_route message")
-                    && i.contains("drops when activation proceeds")),
+            asked[0].impact.as_deref().is_some_and(|i| i
+                .contains("access.role_nic_session message")
+                && i.contains("access.role_nic_default_route message")
+                && i.contains("drops when activation proceeds")
+                && i.contains("Ubuntu recovery over Wi-Fi")
+                && i.contains("bypasses vOPNsense inspection")),
             "{:?}",
             asked[0].impact
         );

@@ -28,10 +28,10 @@ use crate::network::{
 use crate::policy::FailurePolicy;
 use crate::secret::SecretRef;
 use crate::units::Bytes;
-use ipnet::{IpNet, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 use ts_rs::TS;
 
@@ -101,6 +101,7 @@ impl DesiredConfig {
         check_wan(self, &mut v);
         check_secret_refs(self, ctx, &mut v);
         check_networks(self, &mut v);
+        check_host_client(self, &mut v);
         check_vlans(self, &mut v);
         check_overlaps(self, &mut v);
         check_mgmt(self, &mut v);
@@ -247,6 +248,13 @@ fn check_interfaces(cfg: &DesiredConfig, ctx: &ValidationContext, v: &mut Issues
                 "only physical wired interfaces can be used",
             ),
             NicKind::Ethernet => {}
+        }
+        if cfg.lan.host_ipv4.is_some() && matches!(nic.name.as_str(), "vop-host" | "vop-host-lan") {
+            v.err(
+                path,
+                "NET-002",
+                "this name is reserved for the Ubuntu LAN client",
+            );
         }
         if !nic.pci_path_well_formed() {
             v.err(
@@ -585,6 +593,85 @@ fn check_networks(cfg: &DesiredConfig, v: &mut Issues) {
             "vlans",
             "NET-008",
             "the qualification profile requires at least two VLANs",
+        );
+    }
+}
+
+/// Address checks shared by draft validation and the privileged helper.
+pub fn validate_host_lan_ipv4(
+    subnet: Ipv4Net,
+    address: Ipv4Addr,
+    gateway: Ipv4Addr,
+) -> Result<(), &'static str> {
+    if !(1..=30).contains(&subnet.prefix_len()) {
+        return Err("the Ubuntu LAN client requires a prefix length from 1 to 30");
+    }
+    let usable = |ip: Ipv4Addr| {
+        v4_usable_host(&subnet, ip)
+            && matches!(ip.octets()[0], 1..=223)
+            && !ip.is_loopback()
+            && !ip.is_link_local()
+    };
+    if !usable(address) || !usable(gateway) {
+        return Err("Ubuntu and its gateway need usable unicast addresses on the untagged LAN");
+    }
+    if address == gateway {
+        return Err("Ubuntu and the LAN gateway must have different addresses");
+    }
+    Ok(())
+}
+
+fn check_host_client(cfg: &DesiredConfig, v: &mut Issues) {
+    let Some(address) = cfg.lan.host_ipv4 else {
+        return;
+    };
+    let path = "lan.host_ipv4";
+    let Some(lan) = cfg.lan.untagged.as_ref() else {
+        v.err(
+            path,
+            "NET-004",
+            "the Ubuntu LAN client requires an untagged LAN",
+        );
+        return;
+    };
+    let (Some(subnet), Some(gateway)) = (lan.v4, lan.gw4) else {
+        v.err(
+            path,
+            "NET-004",
+            "the untagged LAN needs an IPv4 subnet and gateway for Ubuntu",
+        );
+        return;
+    };
+    // check_overlaps also excludes static WAN, management and VLAN subnets.
+    if let Err(reason) = validate_host_lan_ipv4(subnet, address, gateway) {
+        v.err(path, "NET-004", reason);
+    }
+    if let Some(pool) = &lan.dhcp4
+        && v4_in_range(address, pool.pool_start, pool.pool_end)
+    {
+        v.err(
+            path,
+            "NET-004",
+            "choose an Ubuntu address outside the DHCP pool",
+        );
+    }
+    if lan.reservations.iter().any(|r| r.ip == address) {
+        v.err(
+            path,
+            "NET-004",
+            "a DHCP reservation already uses this address",
+        );
+    }
+    if cfg
+        .firewall
+        .port_forwards
+        .iter()
+        .any(|pf| pf.dst.to_canonical() == IpAddr::V4(address))
+    {
+        v.err(
+            path,
+            "NET-007",
+            "a WAN port forward cannot target the Ubuntu LAN client",
         );
     }
 }
@@ -1763,6 +1850,66 @@ mod tests {
         }
         assert!(has_error(&c, "lan.untagged", "NET-004"));
         assert!(has_error(&c, "lan.untagged.dhcp4", "NET-005"));
+    }
+
+    #[test]
+    fn ubuntu_lan_client_requires_a_free_untagged_address() {
+        let mut c = valid_config();
+        let host = Ipv4Addr::new(192, 168, 1, 2);
+        c.lan.host_ipv4 = Some(host);
+        assert!(!has_errors(&c.validate()));
+        for ip in [
+            "192.168.1.0",
+            "192.168.1.1",
+            "192.168.1.100",
+            "192.168.1.199",
+            "192.168.1.255",
+            "192.168.20.2",
+            "10.255.253.1",
+        ] {
+            c.lan.host_ipv4 = Some(ip.parse().expect("IP"));
+            assert!(has_error(&c, "lan.host_ipv4", "NET-004"), "{ip}");
+        }
+        c.lan.host_ipv4 = Some(host);
+        c.lan
+            .untagged
+            .as_mut()
+            .expect("LAN")
+            .reservations
+            .push(Reservation {
+                mac: "00:aa:bb:cc:dd:01".parse().expect("MAC"),
+                ip: host,
+                hostname: None,
+                duid: None,
+                ipv6: None,
+            });
+        assert!(has_error(&c, "lan.host_ipv4", "NET-004"));
+        c.lan.untagged.as_mut().expect("LAN").reservations.clear();
+        c.lan.untagged.as_mut().expect("LAN").gw4 = None;
+        assert!(has_error(&c, "lan.host_ipv4", "NET-004"));
+        c.lan.untagged = None;
+        assert!(has_error(&c, "lan.host_ipv4", "NET-004"));
+    }
+
+    #[test]
+    fn ubuntu_lan_client_rejects_conflicting_roles_and_forwarding() {
+        let mut c = valid_config();
+        c.firewall
+            .port_forwards
+            .push(pf("web", 8080, "192.168.1.2"));
+        assert!(!has_errors(&c.validate()));
+        c.lan.host_ipv4 = Some(Ipv4Addr::new(192, 168, 1, 2));
+        assert!(has_error(&c, "lan.host_ipv4", "NET-007"));
+        c.firewall.port_forwards.clear();
+        c.wan.mode4 = WanMode::Static4 {
+            addr: "192.168.1.2/24".parse().expect("address"),
+            gw: "192.168.1.1".parse().expect("gateway"),
+        };
+        assert!(has_error(&c, "wan.mode4.addr", "NET-004"));
+        for name in ["vop-host", "vop-host-lan"] {
+            c.interfaces.lan.as_mut().expect("LAN NIC").name = name.into();
+            assert!(has_error(&c, "interfaces.lan", "NET-002"));
+        }
     }
 
     #[test]

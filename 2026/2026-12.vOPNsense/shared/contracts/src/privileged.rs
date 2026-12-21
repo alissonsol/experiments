@@ -41,6 +41,7 @@ use regex::Regex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 use ts_rs::TS;
 use vop_domain::network::{MacAddr, NicIdentity};
@@ -257,6 +258,30 @@ impl ForeignVmKind {
     }
 }
 
+/// Ubuntu's optional runtime client on the untagged LAN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLanClient {
+    /// Static address of the Ubuntu client.
+    pub address: Ipv4Addr,
+    /// Appliance address on the untagged LAN.
+    pub gateway: Ipv4Addr,
+    /// IPv4 subnet prefix length shared by Ubuntu and the appliance.
+    pub prefix_len: u8,
+}
+
+impl HostLanClient {
+    /// Validate the addressing before creating or configuring any interfaces.
+    pub fn validate(&self) -> Result<(), PrivArgError> {
+        let invalid = || PrivArgError::InvalidIdentifier {
+            field: "host_client",
+            value: format!("{}/{} via {}", self.address, self.prefix_len, self.gateway),
+        };
+        let net = ipnet::Ipv4Net::new(self.gateway, self.prefix_len).map_err(|_| invalid())?;
+        vop_domain::validation::validate_host_lan_ipv4(net, self.address, self.gateway)
+            .map_err(|_| invalid())
+    }
+}
+
 /// Host bridge topology to apply (design 12.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostTopologySpec {
@@ -268,6 +293,9 @@ pub struct HostTopologySpec {
     pub vlan_ids: Vec<u16>,
     /// PVID 1 untagged enabled on `br-lan`.
     pub lan_untagged: bool,
+    /// Optional Ubuntu LAN client. Omission preserves the original operation encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_client: Option<HostLanClient>,
     /// WAN MAC for the VM NIC (also reused by the fallback).
     pub wan_mac: Option<MacAddr>,
     /// Stable identity (PCI path + permanent MAC) of the WAN NIC; the
@@ -1122,6 +1150,20 @@ impl PrivOp {
                 validate_ifname(&spec.lan_nic)?;
                 if spec.wan_nic == spec.lan_nic {
                     return Err(PrivArgError::InvalidInterface(spec.lan_nic.clone()));
+                }
+                if let Some(client) = spec.host_client {
+                    if !spec.lan_untagged {
+                        return Err(PrivArgError::InvalidIdentifier {
+                            field: "lan_untagged",
+                            value: "the Ubuntu LAN client requires an untagged LAN".into(),
+                        });
+                    }
+                    for nic in [&spec.wan_nic, &spec.lan_nic] {
+                        if matches!(nic.as_str(), names::HOST_CLIENT | names::HOST_CLIENT_PEER) {
+                            return Err(PrivArgError::InvalidInterface(nic.clone()));
+                        }
+                    }
+                    client.validate()?;
                 }
                 if let Some(v) = spec.vlan_ids.iter().find(|v| !(1..=4094).contains(*v)) {
                     return Err(PrivArgError::InvalidIdentifier {
@@ -2128,6 +2170,7 @@ mod tests {
                     lan_nic: "enp2s0".into(),
                     vlan_ids: vec![20, 30],
                     lan_untagged: true,
+                    host_client: None,
                     wan_mac: Some("02:00:00:00:00:01".parse().expect("mac")),
                     wan_identity: Some(nic("0000:01:00.0", "02:00:00:00:00:11", "enp1s0")),
                     lan_identity: Some(nic("0000:02:00.0", "02:00:00:00:00:12", "enp2s0")),
@@ -2863,12 +2906,14 @@ mod tests {
             lan_nic: "b".into(),
             vlan_ids: vec![],
             lan_untagged: true,
+            host_client: None,
             wan_mac: None,
             wan_identity: None,
             lan_identity: None,
         };
         let json = canonical_json(&spec).expect("c");
         assert!(!json.contains("identity"), "{json}");
+        assert!(!json.contains("host_client"), "{json}");
         let back: HostTopologySpec = serde_json::from_str(&json).expect("d");
         assert_eq!(back, spec);
     }
@@ -2978,12 +3023,64 @@ mod tests {
     }
 
     #[test]
+    fn ubuntu_lan_client_requires_same_subnet_distinct_unicast_addresses() {
+        let client = HostLanClient {
+            address: Ipv4Addr::new(10, 10, 10, 2),
+            gateway: Ipv4Addr::new(10, 10, 10, 1),
+            prefix_len: 24,
+        };
+        client.validate().expect("valid LAN client");
+        for prefix_len in [0, 31, 32, 33, 255] {
+            assert!(
+                HostLanClient {
+                    prefix_len,
+                    ..client
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for ip in ["10.10.10.0", "10.10.10.255", "10.10.10.1", "10.10.11.2"] {
+            let address = ip.parse().expect("address");
+            assert!(HostLanClient { address, ..client }.validate().is_err());
+        }
+        for first in [0, 127, 169, 224, 240] {
+            let invalid = HostLanClient {
+                address: Ipv4Addr::new(first, 254, 1, 2),
+                gateway: Ipv4Addr::new(first, 254, 1, 1),
+                ..client
+            };
+            assert!(invalid.validate().is_err(), "{invalid:?}");
+        }
+        let mut spec = HostTopologySpec {
+            wan_nic: "eth0".into(),
+            lan_nic: "eth1".into(),
+            vlan_ids: vec![],
+            lan_untagged: true,
+            host_client: Some(client),
+            wan_mac: None,
+            wan_identity: None,
+            lan_identity: None,
+        };
+        let validate = |spec| PrivOp::ApplyHostTopology { spec }.validate();
+        validate(spec.clone()).expect("untagged LAN");
+        spec.lan_untagged = false;
+        assert!(validate(spec.clone()).is_err());
+        spec.lan_untagged = true;
+        for name in [names::HOST_CLIENT, names::HOST_CLIENT_PEER] {
+            spec.wan_nic = name.into();
+            assert!(validate(spec.clone()).is_err());
+        }
+    }
+
+    #[test]
     fn op_specific_rejections() {
         let base = HostTopologySpec {
             wan_nic: "a".into(),
             lan_nic: "a".into(),
             vlan_ids: vec![],
             lan_untagged: false,
+            host_client: None,
             wan_mac: None,
             wan_identity: None,
             lan_identity: None,

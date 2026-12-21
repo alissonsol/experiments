@@ -307,6 +307,27 @@ async fn prerequisites_when_tools_fail() {
 }
 
 #[tokio::test]
+async fn ipv6_default_does_not_prove_ipv4_recovery() {
+    let cmds = host_commands().ok(
+        "/usr/bin/ip -j -6 route show default",
+        r#"[{"dst":"default","dev":"wlp6s0"}]"#,
+    );
+    let (d, _) = discovery(host_files(), cmds);
+    let (nics, errors) = d.nics(false).await.expect("NICs");
+    assert!(errors.is_empty(), "{errors:?}");
+    let wifi = nics.iter().find(|n| n.name == "wlp6s0").expect("Wi-Fi");
+    assert!(wifi.default_route);
+    assert_eq!(wifi.default_ipv4_route, Some(false));
+    assert_eq!(
+        nics.iter()
+            .find(|n| n.name == "enp4s0")
+            .expect("WAN")
+            .default_ipv4_route,
+        Some(true)
+    );
+}
+
+#[tokio::test]
 async fn nics_merge_everything() {
     let (d, _) = discovery(host_files(), host_commands());
     let (nics, errors) = d.nics(true).await.unwrap();

@@ -92,6 +92,7 @@ export function unparsable(cfg: DesiredConfig): string | null {
     });
   };
   if (cfg.lan.untagged) network('lan.untagged', cfg.lan.untagged);
+  need('lan.host_ipv4', cfg.lan.host_ipv4, isIPv4, true);
   cfg.vlans.forEach((v, i) => {
     int(`vlans[${i}].id`, v.id, 65_535);
     network(`vlans[${i}].net`, v.net);

@@ -61,6 +61,10 @@ pub const BRIDGE_MGMT: &str = "vopmgmt0";
 pub const TAP_WAN: &str = "vop-wan";
 /// VM tap on `br-lan` (guest `vtnet1`).
 pub const TAP_LAN: &str = "vop-lan";
+/// Ubuntu's optional runtime LAN client. Never a physical NIC.
+pub const HOST_CLIENT: &str = "vop-host";
+/// Isolated peer of the Ubuntu client on the untagged LAN bridge.
+pub const HOST_CLIENT_PEER: &str = "vop-host-lan";
 /// VM tap on the management bridge (guest `vtnet2`).
 pub const TAP_MGMT: &str = "vop-mgmt";
 /// PPPoE interface of the fail-open fallback.

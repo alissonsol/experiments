@@ -10,6 +10,7 @@
 use crate::exec::{APT_TIMEOUT, CommandSpec};
 use std::path::Path;
 use std::time::Duration;
+use vop_contracts::names::{BRIDGE_LAN, HOST_CLIENT, HOST_CLIENT_PEER};
 use vop_contracts::privileged::{AptMode, ForeignVmKind, ServiceAction, sysctl_proc_path};
 use vop_domain::network::MacAddr;
 
@@ -23,6 +24,8 @@ pub const APT_GET: &str = "/usr/bin/apt-get";
 pub const APT: &str = "/usr/bin/apt";
 /// `ip` (iproute2).
 pub const IP: &str = "/usr/sbin/ip";
+/// `bridge` (iproute2).
+pub const BRIDGE: &str = "/usr/sbin/bridge";
 /// `nft`.
 pub const NFT: &str = "/usr/sbin/nft";
 /// `sysctl`.
@@ -175,6 +178,35 @@ pub fn ip_route_default(v6: bool) -> CommandSpec {
             "default",
         ],
     )
+}
+
+/// Use the guest for host IPv4 traffic only after its bound link probe
+/// succeeds. The lower-priority route keeps bound probes working over an
+/// outage. Neither operation replaces or removes a NetworkManager route.
+pub(crate) fn host_default(gateway: std::net::Ipv4Addr, metric: u32, add: bool) -> CommandSpec {
+    CommandSpec::new(
+        IP,
+        [
+            "-4",
+            "route",
+            if add { "add" } else { "del" },
+            "default",
+            "via",
+            &gateway.to_string(),
+            "dev",
+            HOST_CLIENT,
+            "metric",
+            &metric.to_string(),
+        ],
+    )
+    .with_timeout(Duration::from_secs(2))
+}
+
+/// Per-link DNS settings disappear with the runtime veth.
+pub(crate) fn host_dns(setting: &str, value: Option<&str>) -> CommandSpec {
+    let mut args = vec![setting, HOST_CLIENT];
+    args.extend(value);
+    CommandSpec::new("/usr/bin/resolvectl", args).with_timeout(Duration::from_secs(2))
 }
 
 /// `systemctl is-active -- <unit>` (prints the state; non-zero unless
@@ -399,6 +431,120 @@ pub fn ip_link_nomaster(iface: &str) -> CommandSpec {
 /// `ip link set dev <iface> master <bridge>`.
 pub fn ip_link_master(iface: &str, bridge: &str) -> CommandSpec {
     CommandSpec::new(IP, ["link", "set", "dev", iface, "master", bridge])
+}
+
+/// Link alias readable by both the helper and offline recovery.
+pub const HOST_CLIENT_ALIAS: &str = "vopnsense-host-client";
+
+/// Set the helper's private ownership cookie (a local unicast MAC) at
+/// creation. Linux applies IFLA_IFALIAS on a subsequent link update.
+pub fn host_client_create(mac: MacAddr) -> CommandSpec {
+    CommandSpec::new(
+        IP,
+        [
+            "link",
+            "add",
+            "name",
+            HOST_CLIENT,
+            "address",
+            &mac.to_string(),
+            "type",
+            "veth",
+            "peer",
+            "name",
+            HOST_CLIENT_PEER,
+        ],
+    )
+}
+
+/// Both ends stay down until the bridge VLAN membership is checked.
+pub fn host_client_setup() -> [CommandSpec; 3] {
+    [
+        CommandSpec::new(
+            IP,
+            [
+                "link",
+                "set",
+                "dev",
+                HOST_CLIENT,
+                "alias",
+                HOST_CLIENT_ALIAS,
+                "addrgenmode",
+                "none",
+            ],
+        ),
+        CommandSpec::new(
+            IP,
+            [
+                "link",
+                "set",
+                "dev",
+                HOST_CLIENT_PEER,
+                "master",
+                BRIDGE_LAN,
+                "addrgenmode",
+                "none",
+            ],
+        ),
+        CommandSpec::new(
+            BRIDGE,
+            [
+                "vlan",
+                "add",
+                "dev",
+                HOST_CLIENT_PEER,
+                "vid",
+                "1",
+                "pvid",
+                "untagged",
+            ],
+        ),
+    ]
+}
+
+/// Read the complete VLAN membership of the client port.
+pub fn host_client_vlans() -> CommandSpec {
+    CommandSpec::new(BRIDGE, ["-j", "vlan", "show", "dev", HOST_CLIENT_PEER])
+}
+
+/// Never install a connected route covering the rest of the LAN.
+pub fn host_client_address(spec: &vop_contracts::privileged::HostLanClient) -> CommandSpec {
+    CommandSpec::new(
+        IP,
+        [
+            "-4",
+            "addr",
+            "add",
+            &format!("{}/{}", spec.address, spec.prefix_len),
+            "dev",
+            HOST_CLIENT,
+            "noprefixroute",
+        ],
+    )
+}
+
+/// Only the appliance is on-link. Never replace another route.
+pub fn host_client_gateway(spec: &vop_contracts::privileged::HostLanClient) -> CommandSpec {
+    CommandSpec::new(
+        IP,
+        [
+            "-4",
+            "route",
+            "add",
+            &format!("{}/32", spec.gateway),
+            "dev",
+            HOST_CLIENT,
+            "scope",
+            "link",
+            "src",
+            &spec.address.to_string(),
+        ],
+    )
+}
+
+/// Deleting the owned endpoint also removes the peer and its routes.
+pub fn host_client_delete() -> CommandSpec {
+    CommandSpec::new(IP, ["link", "delete", "dev", HOST_CLIENT, "type", "veth"])
 }
 
 /// `ip addr replace <cidr> dev <iface> [nodad]` (`nodad` for IPv6 only).

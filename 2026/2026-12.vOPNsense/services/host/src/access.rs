@@ -5,8 +5,8 @@
 //! The host administration path (HW-01). Activation takes the WAN and LAN
 //! NICs into `br-wan`/`br-lan`, which carry no host address afterwards: an
 //! administration session or the host's default route on one of them is
-//! lost, and with no other connected wired NIC the host is reachable only
-//! from its console.
+//! lost. Wi-Fi can provide independent recovery access for Ubuntu. A
+//! missing wired administration path still requires acknowledgement.
 //!
 //! Facts, all readable without root:
 //!
@@ -337,12 +337,12 @@ pub fn advisories(
                 REQ,
                 Some(nic),
                 format!(
-                    "{nic} ({}) carries {}; activation moves {nic} into br-{role} and the session drops",
+                    "{nic} ({}) carries {}. Activation moves {nic} into br-{role} and the session drops",
                     role_label(role),
                     session_text(s)
                 ),
                 Some(
-                    "connect through a wired NIC outside WAN and LAN or from the local console, or acknowledge at activation".into(),
+                    "Before activation, test another wired connection, Ubuntu recovery over Wi-Fi or the local console.".into(),
                 ),
             );
             a.ack_required = true;
@@ -389,13 +389,13 @@ pub fn advisories(
             })
             .collect();
         let message = match candidates.len() {
-            0 => "no wired NIC has carrier and a global address: the host is reachable only from its console".to_owned(),
+            0 => "No wired NIC has carrier and a global address. Check Ubuntu recovery over Wi-Fi or use the local console.".to_owned(),
             1 => format!(
-                "{} is the only wired NIC with carrier and a global address: choosing it as WAN or LAN leaves the host reachable only from its console (HW-01)",
+                "{} is the only wired NIC with carrier and a global address. Choosing it as WAN or LAN removes that wired administration path (HW-01).",
                 names[0]
             ),
             _ => format!(
-                "wired NICs with carrier and a global address: {}; keep one of them outside WAN and LAN for host administration",
+                "Wired NICs with carrier and a global address include {}. Keep one outside WAN and LAN for host administration.",
                 names.join(", ")
             ),
         };
@@ -415,62 +415,66 @@ pub fn advisories(
             .collect();
         let other_default = physical
             .iter()
-            .any(|n| n.default_route && role_of(&n.name).is_none());
+            .find(|n| role_of(&n.name).is_none() && n.has_ipv4_uplink());
+        let route = match other_default {
+            Some(n) if n.kind == NicKind::Wireless => format!(
+                "Wi-Fi {} has an IPv4 default route for Ubuntu recovery only. This traffic bypasses vOPNsense inspection.",
+                n.name
+            ),
+            Some(n) => format!("{} has an independent IPv4 default route.", n.name),
+            None => "No usable independent IPv4 default route was detected on a physical interface. Ubuntu may lose internet access.".into(),
+        };
+        let free_path = physical
+            .iter()
+            .any(|n| role_of(&n.name).is_none() && reachable_wired(nics, n));
         for n in role_nics.iter().filter(|n| n.default_route) {
             let role = role_of(&n.name).cloned().unwrap_or_default();
-            let tail = if other_default {
-                String::new()
-            } else {
-                "; no other interface has a default route, so the host loses updates, time synchronization and remote access".to_owned()
-            };
+            let mut message = format!(
+                "{} ({}) carries a default route. Activation moves it into br-{role} without host addresses.",
+                n.name,
+                role_label(&role)
+            );
+            // Otherwise the acknowledgement below includes this information.
+            if free_path {
+                message.push(' ');
+                message.push_str(&route);
+            }
             out.push(advisory(
                 "access.role_nic_default_route",
                 Warning,
                 REQ,
                 Some(&n.name),
-                format!(
-                    "{} ({}) carries the host's default route; after activation it is a port of br-{role} without host addresses{tail}",
-                    n.name,
-                    role_label(&role)
-                ),
+                message,
                 Some(
-                    "give the host a default route through a NIC outside WAN and LAN before activation".into(),
+                    "Test Ubuntu connectivity through a separate interface before activation."
+                        .into(),
                 ),
             ));
         }
-        let free_path = physical
-            .iter()
-            .any(|n| role_of(&n.name).is_none() && reachable_wired(nics, n));
         if !free_path {
-            let wifi: Vec<&str> = physical
-                .iter()
-                .filter(|n| {
-                    n.kind == NicKind::Wireless && n.addresses.iter().any(|a| a.scope == "global")
-                })
-                .map(|n| n.name.as_str())
-                .collect();
-            let wifi_text = if wifi.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " (Wi-Fi {} is not counted: keep Wi-Fi down, HW-10)",
-                    wifi.join(", ")
-                )
-            };
             let mut a = advisory(
                 "access.no_admin_path",
                 Warning,
                 REQ,
                 None,
                 format!(
-                    "no wired NIC outside WAN and LAN has carrier and a global address{wifi_text}: after activation the host is reachable only from its console"
+                    "No wired NIC outside WAN and LAN has carrier and a global address. {route}"
                 ),
                 Some(
-                    "connect a wired NIC outside WAN and LAN and give it an address, or keep a local display and keyboard attached (operations guide 3.1) and acknowledge at activation".into(),
+                    "Verify an independent administration path or keep the local console available. Wi-Fi recovery still requires acknowledgement.".into(),
                 ),
             );
             a.ack_required = true;
             out.push(a);
+        } else if other_default.is_none() && !role_nics.iter().any(|n| n.default_route) {
+            out.push(advisory(
+                "access.no_ipv4_route",
+                Warning,
+                REQ,
+                None,
+                route,
+                Some("Test IPv4 connectivity outside the WAN and LAN interfaces.".into()),
+            ));
         }
     }
 
@@ -723,8 +727,8 @@ mod tests {
         ));
         assert!(a[0].message.contains("br-wan"));
         assert!(
-            a[2].message
-                .contains("no other interface has a default route")
+            a[3].message
+                .contains("No usable independent IPv4 default route")
         );
         assert!(a[4].message.contains("no BMC detected"));
     }
@@ -742,6 +746,7 @@ mod tests {
             dynamic: true,
         }];
         e3.default_route = true;
+        e3.default_ipv4_route = Some(true);
         let f = facts(&n);
         let a = eval(&f, &n, &roles(&[(ENP4S0, "lan")]));
         let ids: Vec<_> = a.iter().map(|x| x.id.as_str()).collect();
@@ -754,7 +759,18 @@ mod tests {
                 "access.oob_console"
             ]
         );
-        assert!(!a[2].message.contains("no other interface"));
+        assert!(
+            a[2].message
+                .contains("enp3s0 has an independent IPv4 default route")
+        );
+        for nic in &mut n {
+            nic.default_route = false;
+            nic.default_ipv4_route = Some(false);
+        }
+        let a = eval(&HostAccessFacts::default(), &n, &roles(&[(ENP4S0, "lan")]));
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].id, "access.no_ipv4_route");
+        assert!(!a[0].ack_required);
     }
 
     #[test]
@@ -799,9 +815,59 @@ mod tests {
             .iter()
             .find(|x| x.id == "access.no_admin_path")
             .expect("no path");
-        assert!(p.message.contains("Wi-Fi wlp6s0 is not counted"));
+        assert!(p.ack_required);
+        assert!(
+            p.message
+                .contains("No usable independent IPv4 default route")
+        );
         let a = eval(&HostAccessFacts::default(), &n, &BTreeMap::new());
-        assert!(a[0].message.starts_with("no wired NIC has carrier"));
+        assert!(a[0].message.starts_with("No wired NIC has carrier"));
+    }
+
+    #[test]
+    fn wifi_recovery_needs_an_ipv4_route_and_preserves_the_wired_path_acknowledgement() {
+        let mut n = nics();
+        let w = n.iter_mut().find(|n| n.name == "wlp6s0").expect("Wi-Fi");
+        w.addresses = vec![IfAddress {
+            address: "192.168.7.88".parse().expect("address"),
+            prefix_len: 24,
+            scope: "global".into(),
+            dynamic: true,
+        }];
+        w.default_route = true;
+        w.operstate = Some("up".into());
+        for (carrier, ipv4, usable) in [
+            (true, Some(true), true),
+            (false, Some(true), false),
+            (true, Some(false), false),
+            (true, None, false),
+        ] {
+            let w = n.iter_mut().find(|n| n.name == "wlp6s0").expect("Wi-Fi");
+            w.carrier = Some(carrier);
+            w.default_ipv4_route = ipv4;
+            let a = eval(&HostAccessFacts::default(), &n, &roles(&[(ENP4S0, "wan")]));
+            let warning = a
+                .iter()
+                .find(|a| a.id == "access.no_admin_path")
+                .expect("ack");
+            assert!(warning.ack_required);
+            assert_eq!(
+                warning
+                    .message
+                    .contains("Wi-Fi wlp6s0 has an IPv4 default route"),
+                usable
+            );
+            assert_eq!(
+                warning.message.contains("bypasses vOPNsense inspection"),
+                usable
+            );
+            assert_eq!(
+                warning
+                    .message
+                    .contains("No usable independent IPv4 default route"),
+                !usable
+            );
+        }
     }
 
     #[test]

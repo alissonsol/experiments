@@ -50,7 +50,7 @@ pub enum GuardAtStart {
 
 /// True only for an intact marker in an intact private directory. Anything
 /// else counts as "not released" (FAIL-003).
-fn guard_released(ctx: &OpContext) -> bool {
+pub(super) fn guard_released(ctx: &OpContext) -> bool {
     let paths = &ctx.cfg.paths;
     crate::safedir::check_private_tree(&paths.run_dir).is_ok()
         && read_text_no_follow(&paths.guard_released_file(), 64).is_ok_and(|t| t == RELEASED)

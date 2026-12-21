@@ -580,6 +580,57 @@ function v4Range(cidr: string | null): [number, number][] {
   return [[start, start + size - 1]];
 }
 
+/** Suggest a usable LAN address. Skip whole DHCP pools, even on large subnets.
+ * The operator still needs to check for statically addressed devices. */
+export function hostIpv4Proposal(cfg: DesiredConfig): string | null {
+  const net = cfg.lan.untagged;
+  if (!net?.v4 || !net.gw4 || net.v4.endsWith('/0')) return null;
+  const range = v4Range(net.v4)[0];
+  if (!range) return null;
+  const [network, broadcast] = range;
+  const reserved = new Set([net.gw4, ...net.reservations.map((r) => r.ip), ...cfg.firewall.port_forwards.map((f) => f.dst)]);
+  const pool = net.dhcp4;
+  const numberOf = (ip: string): number => ip.split('.').reduce((v, octet) => v * 256 + Number(octet), 0);
+  const exclude = ['0.0.0.0/8', '127.0.0.0/8', '169.254.0.0/16', '224.0.0.0/3'].flatMap(v4Range);
+  // Validation keeps the pool reserved even while the server is disabled.
+  if (pool) exclude.push([numberOf(pool.pool_start), numberOf(pool.pool_end)]);
+  for (let n = network + 1; n < broadcast; n++) {
+    const skip = exclude.find(([lo, hi]) => n >= lo && n <= hi);
+    if (skip) {
+      n = skip[1];
+      continue;
+    }
+    const ip = [24, 16, 8, 0].map((bits) => (n >>> bits) & 255).join('.');
+    if (!reserved.has(ip)) return ip;
+  }
+  return null;
+}
+
+/** Ubuntu remains off the LAN until the operator opts in. */
+export function hostLanFields(ctx: ViewContext, cfg: DesiredConfig): HTMLElement {
+  const key = 'lan.host_ipv4';
+  const sink = new IssueSink(ctx.config.issues.get(), [key]);
+  const address = cfg.lan.host_ipv4 ?? null;
+  const suggestion = hostIpv4Proposal(cfg);
+  const save = (ip: string | null): void => {
+    if (address !== ip) report(ctx, ctx.config.edit(key, ip));
+  };
+  const available = address !== null || suggestion !== null;
+  return group(
+    'Ubuntu internet access',
+    fieldRow(sink, 'Use Ubuntu as a LAN client', `${key}.enabled`,
+      available ? 'Prefer the OPNsense VM for Ubuntu’s IPv4 traffic while the gateway is reachable.' :
+        'Set up an untagged IPv4 LAN with a gateway and a free address in LAN/VLANs first.',
+      () => h('input', { type: 'checkbox', checked: address !== null, disabled: !available,
+        onchange: (e: Event) => save((e.target as HTMLInputElement).checked ? suggestion : null) }),
+      address === null ? [key] : []),
+    address === null ? null : textField(sink, 'Ubuntu LAN IPv4 address', key, address, save, {
+      check: ip4, optional: true,
+      help: 'Choose an unused address outside the DHCP pool and reservations. Clear it to disconnect Ubuntu from the LAN.',
+    }),
+  );
+}
+
 /** Suggest a free VLAN ID and subnet together. In particular VLAN 2570's
  * usual network would overlap the default untagged LAN. */
 export function nextVlan(vlans: readonly VlanCfg[], wan6: Wan6, reserved: readonly (string | null)[] = [DEFAULT_LAN_V4]): VlanCfg {

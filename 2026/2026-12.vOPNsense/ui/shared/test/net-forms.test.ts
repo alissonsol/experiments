@@ -8,10 +8,11 @@
 // next to the field whose path they name.
 import { afterEach, describe, expect, it } from 'vitest';
 import { isIpv4, isIpv6, isMac, isNet4, isNet6, net } from '../src/tabs/configuration/addresses';
-import { defaultDhcp4, diffPatch, newNet, nextVlan, parseWhole, PPPOE_SECRET, wan6Of, wanModeOf } from '../src/tabs/configuration/net-forms';
+import type { HostInventory } from '../src/generated/index';
+import { defaultDhcp4, diffPatch, hostIpv4Proposal, newNet, nextVlan, parseWhole, PPPOE_SECRET, wan6Of, wanModeOf } from '../src/tabs/configuration/net-forms';
 import { ApiError } from '../src/transport/Transport';
 import { liveDraft, unparsable } from './backend';
-import { DESIRED } from './fixtures';
+import { DESIRED, defaultResponses } from './fixtures';
 import { button, click as press, mountView, settle as flushed, text, type Mounted } from './harness';
 
 let m: Mounted | null = null;
@@ -188,6 +189,85 @@ describe('WAN form', () => {
     m = await wizardAt('WAN', liveDraft(DESIRED).responders);
     await click(m.el, 'Validate');
     expect(text(m.ctx.notify.el)).toContain('Validation passed.');
+  });
+});
+
+describe('Ubuntu LAN client', () => {
+  const lan = { ...DESIRED.lan, untagged: newNet('LAN', '10.10.10.0/24', DESIRED.wan.v6, 0) };
+
+  it('suggests a free host address outside DHCP, gateway, reservations and forwarded targets', () => {
+    const net = { ...lan.untagged, v4: '192.168.4.128/29', gw4: '192.168.4.129',
+      dhcp4: { ...defaultDhcp4(null), pool_start: '192.168.4.130', pool_end: '192.168.4.131' },
+      reservations: [{ mac: '00:11:22:33:44:55', ip: '192.168.4.132', hostname: null, duid: null, ipv6: null }] };
+    const cfg = { ...DESIRED, lan: { ...lan, untagged: net } };
+    expect(hostIpv4Proposal(cfg)).toBe('192.168.4.133');
+    const forward = { id: 'web', proto: 'tcp' as const, wan_port: { start: 80, end: 80 }, dst: '192.168.4.133', dst_port: 80, src_restrict: null, descr: 'web' };
+    expect(hostIpv4Proposal({ ...cfg, firewall: { ...cfg.firewall, port_forwards: [forward] } })).toBe('192.168.4.134');
+    net.dhcp4.pool_end = '192.168.4.134';
+    expect(hostIpv4Proposal(cfg)).toBeNull();
+    net.dhcp4.enabled = false;
+    expect(hostIpv4Proposal(cfg)).toBeNull();
+    expect(hostIpv4Proposal(DESIRED)).toBeNull();
+  });
+
+  it('opts in only on request, checks the address, summarizes the route and clears it with a null patch', async () => {
+    const live = liveDraft({ ...DESIRED, lan });
+    m = await wizardAt('Interfaces & roles', live.responders);
+    const enabled = 'lan.host_ipv4.enabled';
+    const path = 'lan.host_ipv4';
+    expect(text(m.el)).toContain('Use Ubuntu as a LAN client');
+    expect(text(m.el)).toContain('No Wi-Fi adapter detected');
+    expect(text(m.el)).toContain('Ubuntu Settings → Wi-Fi (NetworkManager)');
+    expect(inp(m.el, enabled).checked).toBe(false);
+    expect(inp(m.el, path)).toBeNull();
+    expect(m.transport.callsTo('PATCH', '/config/drafts')).toHaveLength(0);
+    await toggle(inp(m.el, enabled), true);
+    expect(inp(m.el, path).value).toBe('10.10.10.2');
+    expect(text(m.el)).toContain('Ubuntu LAN IPv4 address');
+    await change(inp(m.el, path), '10.10.10.256');
+    expect(text(m.el)).toContain('not an IPv4 address');
+    expect(live.cfg().lan.host_ipv4).toBe('10.10.10.2');
+    await change(inp(m.el, path), '10.10.10.9');
+    expect(live.cfg().lan.host_ipv4).toBe('10.10.10.9');
+    expect(live.cfg().wan).toEqual(DESIRED.wan);
+    expect(live.refused()).toBe(0);
+    const wizard = m.el.querySelector('.wizard-steps') as HTMLElement;
+    await click(wizard, 'Review plan & activate');
+    expect(text(m.el)).toContain('Ubuntu will use 10.10.10.9 on the LAN and prefer the VM at 10.10.10.1');
+    expect(text(m.el)).toContain('WAN stays isolated');
+    await click(m.el.querySelector('.wizard-steps') as HTMLElement, 'Interfaces & roles');
+    await toggle(inp(m.el, enabled), false);
+    expect(m.transport.callsTo('PATCH', '/config/drafts').at(-1)?.body).toMatchObject({ patch: { lan: { host_ipv4: null } } });
+    expect(live.cfg().lan.host_ipv4).toBeUndefined();
+    expect(text(m.el)).toContain('Ubuntu will stay off the LAN');
+  });
+
+  it.each([
+    [false, false, 'No active Wi-Fi link detected'],
+    [true, false, 'has a link but no reported default route'],
+    [true, true, 'carries a default route'],
+  ] as const)('reports Wi-Fi carrier %s, default route %s and warns about bypass', async (carrier, default_route, message) => {
+    const inv = defaultResponses()['GET /host/inventory'] as HostInventory;
+    const radio = { ...inv.nics[0]!, identity: { ...inv.nics[0]!.identity, name: 'wlan0', kind: 'wireless' }, carrier, default_route };
+    m = await mountView('configuration', 'network', { 'GET /host/inventory': { ...inv, nics: [radio] } });
+    expect(text(m.el)).toContain(message);
+    expect(text(m.el)).toContain('Wi-Fi traffic can bypass the VM');
+    expect(inp(m.el, 'lan.host_ipv4.enabled').disabled).toBe(true);
+  });
+
+  it('keeps a saved address editable if the LAN disappeared and displays controller errors', async () => {
+    const live = liveDraft({ ...DESIRED, lan: { ...DESIRED.lan, host_ipv4: '10.10.10.3' } }, [
+      { path: 'lan.host_ipv4', severity: 'error', message: 'Ubuntu requires an untagged LAN', req: 'NET-004' },
+    ]);
+    m = await mountView('configuration', 'network', live.responders);
+    await click(m.el, 'Validate');
+    const address = inp(m.el, 'lan.host_ipv4');
+    expect(address.getAttribute('aria-invalid')).toBe('true');
+    expect(text(address.closest('.field')!)).toContain('Ubuntu requires an untagged LAN');
+    expect(text(m.el)).toContain('Configure the untagged LAN');
+    await change(address, '');
+    expect(live.cfg().lan.host_ipv4).toBeUndefined();
+    expect(inp(m.el, 'lan.host_ipv4.enabled').disabled).toBe(true);
   });
 });
 

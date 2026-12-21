@@ -663,17 +663,19 @@ pub fn network_services(units: &[UnitState], listeners: &[Listener]) -> Vec<Stri
         .collect()
 }
 
+fn active_wifi(nics: &[HostNic]) -> impl Iterator<Item = &HostNic> {
+    nics.iter().filter(|n| {
+        n.kind == NicKind::Wireless
+            && (n.operstate.as_deref() == Some("up")
+                || n.addresses.iter().any(|a| a.scope == "global"))
+    })
+}
+
 /// Wireless NICs that are associated (`operstate` up) or have a global
 /// address. `dormant` (radio on, not associated or not yet authenticated)
 /// does not count.
 pub fn wifi_up(nics: &[HostNic]) -> Vec<String> {
-    nics.iter()
-        .filter(|n| n.kind == NicKind::Wireless)
-        .filter(|n| {
-            n.operstate.as_deref() == Some("up") || n.addresses.iter().any(|a| a.scope == "global")
-        })
-        .map(|n| n.name.clone())
-        .collect()
+    active_wifi(nics).map(|n| n.name.clone()).collect()
 }
 
 fn power_summary(p: &PowerInfo) -> String {
@@ -913,14 +915,19 @@ pub fn advisories(
             ));
         }
     }
-    for w in wifi_up(nics) {
+    for w in active_wifi(nics) {
+        let route = if w.has_ipv4_uplink() {
+            "has an IPv4 default route"
+        } else {
+            "has no verified IPv4 default route on a connected link"
+        };
         out.push(advisory(
             "nic.wifi_up",
             Warning,
             "PRE-001, QUAL-001",
-            Some(&w),
-            format!("Wi-Fi {w} is up: keep Wi-Fi down on the appliance (HW-10)"),
-            Some("nmcli radio wifi off".into()),
+            Some(&w.name),
+            format!("Wi-Fi {} {route}. Use it only for Ubuntu recovery. Traffic over Wi-Fi bypasses vOPNsense inspection.", w.name),
+            Some("Verify recovery access before activation. Keep Wi-Fi separate from WAN and LAN.".into()),
         ));
     }
 }
@@ -1407,5 +1414,22 @@ pub(crate) mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].id, "nic.wifi_up");
         assert_eq!(out[0].subject.as_deref(), Some("wlp6s0"));
+        assert!(out[0].message.contains("no verified IPv4 default route"));
+
+        let w = nics.iter_mut().find(|n| n.name == "wlp6s0").expect("w");
+        w.carrier = Some(true);
+        w.default_ipv4_route = Some(true);
+        w.addresses.push(crate::nics::IfAddress {
+            address: "10.0.0.20".parse().expect("address"),
+            prefix_len: 24,
+            scope: "global".into(),
+            dynamic: true,
+        });
+        out.clear();
+        advisories(&PlatformInfo::default(), None, &[], &nics, &mut out);
+        assert!(out[0].message.contains("has an IPv4 default route"));
+        assert!(out[0].message.contains("only for Ubuntu recovery"));
+        assert!(out[0].message.contains("bypasses vOPNsense inspection"));
+        assert!(!out[0].ack_required);
     }
 }

@@ -32,8 +32,8 @@ use crate::model::{
     PPP_OPTIONS_PATH, PPP_UNIT, protected_nets, wan_ifaces,
 };
 use crate::nft::{
-    NftFamily, NftTable, TABLE_FALLBACK, bridge_table, bridge_table_fallback, fallback_table,
-    route_guard, route_guard_off,
+    NftFamily, NftTable, TABLE_FALLBACK, bridge_table_fallback, bridge_table_with_client,
+    fallback_table, route_guard, route_guard_off,
 };
 use crate::sysctl::{
     SysctlSetting, fallback_activation, fallback_deactivation, fallback_sysctl_limitations,
@@ -382,7 +382,11 @@ pub fn render_fallback_profile(
     let bridge_fb = bridge_table_fallback()?;
     let fb = fallback_table(cfg)?;
     let fb_remove = NftTable::removal(NftFamily::Inet, TABLE_FALLBACK)?;
-    let bridge_normal = bridge_table(&ctx.nics, ctx.probe_port.as_deref())?;
+    let bridge_normal = bridge_table_with_client(
+        &ctx.nics,
+        ctx.probe_port.as_deref(),
+        cfg.lan.host_ipv4.is_some(),
+    )?;
     let guard = route_guard()?;
     let guard_remove = route_guard_off()?;
 

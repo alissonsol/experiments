@@ -274,14 +274,21 @@ impl HostDiscovery {
             Err(e) => err("addresses", e),
         }
         let mut devs = Vec::new();
-        for args in [
-            &["-j", "route", "show", "default"][..],
-            &["-j", "-6", "route", "show", "default"][..],
+        for (ipv4, args) in [
+            (true, &["-j", "route", "show", "default"][..]),
+            (false, &["-j", "-6", "route", "show", "default"][..]),
         ] {
             match self.run_ok(tools::IP, args).await.and_then(|t| {
                 parse_default_route_devs(&t).map_err(|e| HostError::parse("ip -j route", e))
             }) {
-                Ok(d) => devs.extend(d),
+                Ok(d) => {
+                    if ipv4 {
+                        for nic in &mut nics {
+                            nic.default_ipv4_route = Some(d.contains(&nic.name));
+                        }
+                    }
+                    devs.extend(d);
+                }
                 Err(e) => err("routes", e),
             }
         }

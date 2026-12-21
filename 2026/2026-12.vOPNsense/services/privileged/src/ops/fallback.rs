@@ -201,6 +201,8 @@ pub(super) async fn activate(
         redactor.add_secret(pw.expose());
     }
     check_precedence(ctx, &prof)?;
+    // The fallback takes the guest gateway address on the host.
+    super::host_client_link::remove(ctx).await?;
     let run = private_run_dir(ctx)?;
     let p = &prof.profile;
 

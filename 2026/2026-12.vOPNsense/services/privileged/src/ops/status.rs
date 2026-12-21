@@ -53,7 +53,11 @@ pub(super) async fn read_sysctl(ctx: &OpContext, key: &str) -> Result<Option<Str
 }
 
 /// A transport, permission or parsing error is not proof of absence.
-async fn table_loaded(ctx: &OpContext, family: &str, table: &str) -> Result<bool, OpError> {
+pub(super) async fn table_loaded(
+    ctx: &OpContext,
+    family: &str,
+    table: &str,
+) -> Result<bool, OpError> {
     let out = ctx
         .network_read(commands::nft_list_table(family, table), |o| {
             if !o.success() {

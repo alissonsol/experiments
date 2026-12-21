@@ -221,6 +221,9 @@ pub struct HostNic {
     pub addresses: Vec<IfAddress>,
     /// Carries a default route.
     pub default_route: bool,
+    /// IPv4 default specifically, unknown when its route query failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_ipv4_route: Option<bool>,
     /// IOMMU group.
     pub iommu_group: Option<u32>,
     /// SR-IOV total VFs.
@@ -281,6 +284,17 @@ pub struct HostNic {
 }
 
 impl HostNic {
+    /// Local evidence for an IPv4 route, without probing the upstream.
+    pub(crate) fn has_ipv4_uplink(&self) -> bool {
+        self.default_ipv4_route == Some(true)
+            && self.carrier == Some(true)
+            && (self.kind != NicKind::Wireless || self.operstate.as_deref() == Some("up"))
+            && self.addresses.iter().any(|a| {
+                a.scope == "global" && matches!(a.address, IpAddr::V4(ip)
+                    if !ip.is_loopback() && !ip.is_link_local() && matches!(ip.octets()[0], 1..=223))
+            })
+    }
+
     /// Physical (has a backing device).
     pub fn is_physical(&self) -> bool {
         matches!(
@@ -537,6 +551,7 @@ fn read_one(files: &dyn FileSource, probe: &dyn NicProbe, name: &str) -> HostNic
         max_link_speed_mbps: None,
         addresses: Vec::new(),
         default_route: false,
+        default_ipv4_route: None,
         iommu_group: if has_device {
             link_basename(files, &at("device/iommu_group")).and_then(|g| g.parse().ok())
         } else {

@@ -47,6 +47,8 @@ NETWORKD_SOCKETS = ("systemd-networkd.socket", "systemd-networkd-varlink.socket"
                     "systemd-networkd-resolve-hook.socket")
 BRIDGES = ("br-wan", "br-lan")
 GUARDS = (
+    ("bridge", "vopnsense_host_client"),
+    ("inet", "vopnsense_host_client"),
     ("inet", "vopnsense_fallback"),
     ("bridge", "vopnsense_bridge"),
     ("bridge", "vopnsense_boot_guard"),
@@ -238,6 +240,29 @@ def owned_bridges(original_links):
     )]
 
 
+def remove_host_client(original_links):
+    """A deleted bridge leaves its veth ports and Ubuntu routes behind."""
+    marker = ROOT / "run/vopnsense-privileged/host-client-link"
+    if not marker.is_file():
+        return
+    links = ROOT / "sys/class/net"
+    host, peer = links / "vop-host", links / "vop-host-lan"
+    if host.exists() or peer.exists():
+        mac = marker.read_text().strip().lower()
+        if (host.name in original_links or peer.name in original_links
+                or not host.exists() or not peer.exists()
+                or not re.fullmatch(r"[0-9a-f][26ae](:[0-9a-f]{2}){5}", mac)
+                or (host / "address").read_text().strip().lower() != mac
+                or (host / "ifalias").read_text().strip() not in ("", "vopnsense-host-client")
+                or (host / "ifindex").read_text() != (peer / "iflink").read_text()
+                or (peer / "ifindex").read_text() != (host / "iflink").read_text()):
+            raise ValueError("Cannot verify Ubuntu LAN client ownership. Keeping the guards")
+        run("ip", "link", "delete", "dev", host.name, "type", "veth")
+        if host.exists() or peer.exists():
+            raise ValueError("Ubuntu LAN client is still present. Keeping the guards")
+    marker.unlink()
+
+
 def stop_appliance(info):
     stop_units("vopnsensed.service", "vopnsense-privileged.socket",
                "vopnsense-privileged.service")
@@ -329,6 +354,7 @@ def restore(work):
         sys.exit("Cancelled. No network changes made.")
 
     install_id = stop_appliance(info)
+    remove_host_client(info["links"])
     for path in paths:
         restore_path(work / path.relative_to(ROOT), path)
     # Netplan leaves old virtual devices behind. Keep guards in place until

@@ -28,7 +28,7 @@ import { grid, kv, loaded, panel, reactive, toolbar, type ViewContext } from '..
 import { configEditor, editFields, editStatus, planView } from './page';
 import { CONFIRMATION_PHRASES as CONFIRM } from '../../generated/constants';
 import { lanForm, mgmtForm, wanForm } from './net-forms';
-import { nicRoles } from './nic-roles';
+import { hostConnectivitySummary, nicRoles } from './nic-roles';
 import { exclusionsApproval, failurePolicyChoice, FIELDS, setupAntivirus } from './sections';
 
 /** Typed confirmation of activation. */
@@ -247,7 +247,7 @@ function reviewStep(ctx: ViewContext): HTMLElement {
           const what = 'Activation saves the Ubuntu network settings before changing the host and provisioning the VM. Forwarding is interrupted during activation. Use Restore Ubuntu networking in the header to recover offline.';
           return confirmDialog({
             title: 'Activate vOPNsense',
-            message: h('div', null, h('p', null, what), inspectionWarnings(ctx), planView(plan, current?.advisories ?? [])),
+            message: h('div', null, h('p', null, what), hostConnectivitySummary(cs.proposed()), inspectionWarnings(ctx), planView(plan, current?.advisories ?? [])),
             phrase: ACTIVATE_PHRASE,
             danger: true,
             okLabel: 'Activate',
@@ -260,6 +260,7 @@ function reviewStep(ctx: ViewContext): HTMLElement {
       const plan = cs.plan.get();
       const preflight = pre.data.get();
       return [
+        hostConnectivitySummary(cs.proposed()),
         inspectionWarnings(ctx),
         issues.length ? h('ul', { class: 'issues', role: 'alert' }, issues.map((i) => h('li', { class: `issue issue-${i.severity}` }, `${i.path}: ${i.message}`))) : null,
         preflight ? null : val(null, pre.state.get().error ?? 'loading host warnings'),
