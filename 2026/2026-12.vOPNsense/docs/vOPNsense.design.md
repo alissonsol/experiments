@@ -515,7 +515,11 @@ pub struct SecurityEvent { id: EventId /*source-derived, dedupe key*/, source_ts
   client_id: Option<ClientId>, request_id: Option<String>, bytes_before_action: Option<Bytes>, treatment: Option<FlowTreatment> }
 ```
 
-`validation.rs` implements `DesiredConfig::validate() -> Vec<ValidationIssue{path, severity, message, req}>`. It checks: interfaces distinct and present (NET-002, AT-07); no Wi-Fi interface type; subnet overlaps across LAN, VLANs, mgmt and WAN static (`ipnet` containment, AT-07); gateway inside its subnet and not the network or broadcast address; DHCP pool inside the subnet and excluding the gateway and reservations; reservations unique by MAC and IP; VLAN IDs 1–4094 and unique; at least one route to WAN; PPPoE credentials present; cache max object ≥ 1 B; reserve ≥ the computed floor; retention days ≥ 1; telemetry ceiling ≥ 1 GiB; CA validity ≤ 3650 days and > 30 days; at least two VLANs required only when the qualification profile is on. Every check is a pure function with unit tests that carry the REQ IDs.
+`validation.rs` implements `DesiredConfig::validate() -> Vec<ValidationIssue{path, severity, message, req}>`. It checks that interfaces are present, distinct and wired (NET-002, AT-07). LAN, VLAN, management and static WAN subnets must be disjoint (`ipnet` containment, AT-07). The gateway must be a usable address in its subnet. The DHCP pool must stay within the subnet and exclude the gateway and Ubuntu’s static LAN address. Reservations must be unique by MAC and IP and cannot use either of those addresses.
+
+[Dnsmasq excludes reserved IPv4 addresses from dynamic allocation](https://docs.opnsense.org/manual/dnsmasq.html#dhcp-reservations), so a client can keep its current lease address inside the pool. This applies to both the OPNsense guest and the Ubuntu fallback. The ISC and Kea compatibility renderers still require reservations outside the pool.
+
+Other checks cover unique VLAN IDs from 1 to 4094, at least one WAN route, PPPoE credentials, cache object limit ≥ 1 B, reserve ≥ the computed floor, retention ≥ 1 day, telemetry ceiling ≥ 1 GiB and CA validity > 30 days and ≤ 3650 days. The qualification profile alone requires at least two VLANs. Every check is a pure function with unit tests that carry the REQ IDs.
 
 ---
 

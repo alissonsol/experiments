@@ -15,7 +15,7 @@ use crate::db::Db;
 use crate::error::internal;
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use vop_contracts::errors::ApiError;
+use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_domain::UtcTimestamp;
 use vop_domain::enrollment::{
     Client, ClientBinding, ClientKind, ClientStatus, DirectReason, ProbeResult,
@@ -262,49 +262,83 @@ pub fn get(db: &Db, id: ClientId) -> Result<Option<Record>, ApiError> {
 
 /// Inserts a client and its binding in one transaction.
 pub fn insert(db: &Db, c: &Client, b: &ClientBinding) -> Result<(), ApiError> {
-    let (status, reason) = status_columns(c)?;
-    let kind = enum_text(&c.kind)?;
-    let probe = c.last_probe_result.as_ref().map(enum_text).transpose()?;
+    insert_batch(db, [(c, b)])
+}
+
+/// Check identity ownership inside the same transaction as the inserts, so
+/// concurrent authorizations and duplicates within a batch cannot race.
+pub(super) fn insert_batch<'a>(
+    db: &Db,
+    records: impl IntoIterator<Item = (&'a Client, &'a ClientBinding)>,
+) -> Result<(), ApiError> {
     db.with(|d| {
         let tx = d.conn_mut().transaction().map_err(db_err)?;
-        tx.execute(
-            &format!(
-                "INSERT INTO client ({CLIENT_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, \
-                 ?10, ?11, ?12)"
-            ),
-            params![
-                c.id.to_string(),
-                c.display_name,
-                kind,
-                status,
-                reason,
-                c.policy_id,
-                c.ca_generation.map(i64::from),
-                c.ca_fp_sha256,
-                c.last_probe_at.map(UtcTimestamp::as_millis),
-                probe,
-                c.created_at.as_millis(),
-                c.updated_at.as_millis(),
-            ],
-        )
-        .map_err(db_err)?;
-        tx.execute(
-            "INSERT INTO client_binding (client_id, mac, dhcp4_reservation, duid, ipv6_static, \
-             vlan_id, network_id, verified_at, conflict) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, \
-             ?9)",
-            params![
-                c.id.to_string(),
-                b.mac.to_string(),
-                b.dhcp4_reservation.map(|a| a.to_string()),
-                b.duid,
-                b.ipv6_static.map(|a| a.to_string()),
-                b.vlan_id.map(i64::from),
-                b.network_id,
-                b.verified_at.map(UtcTimestamp::as_millis),
-                if b.conflict { "1" } else { "0" },
-            ],
-        )
-        .map_err(db_err)?;
+        for (c, b) in records {
+            let owner: Option<String> = tx
+                .query_row(
+                    "SELECT client_id FROM client_binding
+                     WHERE (network_id = ?1 AND mac = ?2 COLLATE NOCASE)
+                        OR dhcp4_reservation = ?3 LIMIT 1",
+                    params![
+                        b.network_id,
+                        b.mac.to_string(),
+                        b.dhcp4_reservation.map(|a| a.to_string())
+                    ],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some(id) = owner {
+                return Err(ApiError::new(
+                    ApiErrorCode::Conflict,
+                    format!(
+                        "The MAC address on {} or IPv4 reservation is already bound to client {id}",
+                        b.network_id
+                    ),
+                ));
+            }
+            let (status, reason) = status_columns(c)?;
+            let kind = enum_text(&c.kind)?;
+            let probe = c.last_probe_result.as_ref().map(enum_text).transpose()?;
+            tx.execute(
+                &format!(
+                    "INSERT INTO client ({CLIENT_COLS}) VALUES \
+                     (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                ),
+                params![
+                    c.id.to_string(),
+                    c.display_name,
+                    kind,
+                    status,
+                    reason,
+                    c.policy_id,
+                    c.ca_generation.map(i64::from),
+                    c.ca_fp_sha256,
+                    c.last_probe_at.map(UtcTimestamp::as_millis),
+                    probe,
+                    c.created_at.as_millis(),
+                    c.updated_at.as_millis(),
+                ],
+            )
+            .map_err(db_err)?;
+            tx.execute(
+                "INSERT INTO client_binding (client_id, mac, dhcp4_reservation, duid, ipv6_static, \
+                 vlan_id, network_id, verified_at, conflict) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    c.id.to_string(),
+                    b.mac.to_string(),
+                    b.dhcp4_reservation.map(|a| a.to_string()),
+                    b.duid,
+                    b.ipv6_static.map(|a| a.to_string()),
+                    b.vlan_id.map(i64::from),
+                    b.network_id,
+                    b.verified_at.map(UtcTimestamp::as_millis),
+                    if b.conflict { "1" } else { "0" },
+                ],
+            )
+            .map_err(db_err)?;
+        }
         tx.commit().map_err(db_err)
     })
 }
@@ -378,7 +412,6 @@ pub fn delete(db: &Db, id: ClientId) -> Result<(), ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vop_contracts::errors::ApiErrorCode;
 
     fn client(status: ClientStatus) -> Client {
         Client {
@@ -416,15 +449,17 @@ mod tests {
     fn every_status_round_trips() {
         let dir = tempfile::tempdir().expect("tmp");
         let db = Db::open(&dir.path().join("c.db"), dir.path()).expect("db");
-        for s in [
+        for (suffix, s) in (10_u8..).zip([
             ClientStatus::Pending,
             ClientStatus::AuthorizedUnverified,
             ClientStatus::Active,
             ClientStatus::Disabled,
             ClientStatus::Direct,
-        ] {
+        ]) {
             let mut c = client(s);
-            let b = binding(&c);
+            let mut b = binding(&c);
+            b.mac.0[5] = suffix;
+            b.dhcp4_reservation = Some(std::net::Ipv4Addr::new(192, 168, 1, suffix));
             insert(&db, &c, &b).expect("insert");
             let (got, gb) = get(&db, c.id).expect("get").expect("some");
             assert_eq!(got, c);
@@ -451,6 +486,34 @@ mod tests {
             update(&db, &missing).expect_err("missing").code,
             ApiErrorCode::NotFound
         );
+    }
+
+    #[test]
+    fn conflicting_bindings_roll_back_the_whole_batch() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let db = Db::open(&dir.path().join("c.db"), dir.path()).expect("db");
+        let a = client(ClientStatus::AuthorizedUnverified);
+        let b = client(ClientStatus::AuthorizedUnverified);
+        let first = binding(&a);
+        let mut second = binding(&b);
+        second.mac.0[5] = 2;
+        let result = insert_batch(&db, [(&a, &first), (&b, &second)]);
+        assert_eq!(
+            result.expect_err("duplicate IP").code,
+            ApiErrorCode::Conflict
+        );
+        assert!(list(&db).expect("list").is_empty());
+
+        insert(&db, &a, &first).expect("insert");
+        second.dhcp4_reservation = None;
+        second.mac = first.mac;
+        let result = insert(&db, &b, &second);
+        assert_eq!(
+            result.expect_err("duplicate MAC").code,
+            ApiErrorCode::Conflict
+        );
+        second.network_id = "IoT".into();
+        insert(&db, &b, &second).expect("different network");
     }
 
     #[test]

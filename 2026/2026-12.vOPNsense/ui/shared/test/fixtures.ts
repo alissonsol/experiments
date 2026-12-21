@@ -251,6 +251,7 @@ export function defaultResponses(): Record<string, unknown> {
     'GET /exceptions': {
       exceptions: [{ id: 'x1', scope: { kind: 'domain', name: 'bank.example' }, control: 'https_inspection', value: '*', author: 'op', created_at: NOW - 1000, expires_at: null, reason: 'banking', outcome: null }],
     } satisfies T.ExceptionList,
+    'GET /clients/dhcp': { collected_at: NOW, clients: [] } satisfies T.DhcpClientList,
     'GET /clients': {
       clients: [
         {

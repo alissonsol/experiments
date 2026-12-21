@@ -128,6 +128,7 @@ pub mod paths {
     pub const EXCEPTIONS: &str = "/exceptions";
     pub const EXCEPTION: &str = "/exceptions/{id}";
     pub const CLIENTS: &str = "/clients";
+    pub const CLIENTS_DHCP: &str = "/clients/dhcp";
     pub const CLIENT_PROBE_ARM: &str = "/clients/{id}/probe-arm";
     pub const CLIENT_VERIFY_CODE: &str = "/clients/{id}/verify-code";
     pub const CLIENT_DE_ENROLL: &str = "/clients/{id}/de-enroll";
@@ -737,6 +738,20 @@ pub const ENDPOINTS: &[Endpoint] = &[
         paths::CLIENTS,
         true,
         Payload::Json("AuthorizeClientRequest"),
+        Payload::None,
+    ),
+    ep(
+        Get,
+        paths::CLIENTS_DHCP,
+        false,
+        Payload::None,
+        Payload::Json("DhcpClientList"),
+    ),
+    ep(
+        Post,
+        paths::CLIENTS_DHCP,
+        true,
+        Payload::Json("AuthorizeDhcpClients"),
         Payload::None,
     ),
     ep(
@@ -2464,6 +2479,65 @@ pub struct ClientView {
 pub struct ClientList {
     /// Clients.
     pub clients: Vec<ClientView>,
+}
+
+/// An active DHCPv4 lease on a protected network. Discovery by itself
+/// does not create a client or grant permission to intercept traffic.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct DhcpClient {
+    /// Name of the LAN or VLAN in the applied configuration.
+    pub network: String,
+    /// Device MAC from the lease.
+    #[schema(value_type = String)]
+    pub mac: MacAddr,
+    /// Leased IPv4 address.
+    #[schema(value_type = String)]
+    pub ip: std::net::Ipv4Addr,
+    /// Optional device-supplied name for display.
+    pub hostname: Option<String>,
+    /// Lease expiry in UTC milliseconds.
+    #[schema(value_type = i64)]
+    pub expires_at: UtcTimestamp,
+    /// Apply a matching DHCP reservation before authorizing this device.
+    pub needs_reservation: bool,
+    /// Reason this entry cannot be selected, if any.
+    pub blocked_reason: Option<String>,
+}
+
+/// Current guest lease data returned by `GET /clients/dhcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct DhcpClientList {
+    /// Guest collection time in UTC milliseconds.
+    #[schema(value_type = i64)]
+    pub collected_at: UtcTimestamp,
+    /// Active devices and their authorization eligibility.
+    pub clients: Vec<DhcpClient>,
+}
+
+/// All three values must still match the guest's live lease.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS, utoipa::ToSchema,
+)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct DhcpClientKey {
+    /// Protected network name.
+    pub network: String,
+    /// Device MAC.
+    #[schema(value_type = String)]
+    pub mac: MacAddr,
+    /// Observed lease address.
+    #[schema(value_type = String)]
+    pub ip: std::net::Ipv4Addr,
+}
+
+/// `POST /clients/dhcp` authorizes selected clients for the trust probe.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
+#[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
+pub struct AuthorizeDhcpClients {
+    /// Explicitly selected devices. Trust verification remains per device.
+    pub clients: Vec<DhcpClientKey>,
 }
 
 /// `POST /clients` body: authorize a binding.

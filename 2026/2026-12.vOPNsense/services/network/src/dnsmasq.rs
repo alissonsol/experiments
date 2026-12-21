@@ -448,6 +448,31 @@ mod tests {
     }
 
     #[test]
+    fn dnsmasq_reserves_current_lease_inside_pool() {
+        let mut c = dual_stack();
+        let lan = c.lan.untagged.as_mut().expect("LAN");
+        lan.reservations.push(Reservation {
+            mac: "02:00:00:00:00:21".parse().expect("MAC"),
+            ip: "192.168.1.121".parse().expect("lease address"),
+            hostname: None,
+            duid: None,
+            ipv6: None,
+        });
+        let f = render_dnsmasq(&c, &leases(), NOW).expect("render");
+        let d = directives(&f.conf.content);
+        assert!(values(&d, "dhcp-host").contains(&"02:00:00:00:00:21,192.168.1.121"));
+        assert!(
+            values(&d, "dhcp-range")
+                .contains(&"set:vop_LAN,192.168.1.100,192.168.1.199,255.255.255.0,86400s")
+        );
+        assert!(
+            f.leases
+                .content
+                .contains("02:00:00:00:00:21 192.168.1.121 laptop")
+        );
+    }
+
+    #[test]
     fn semantic_dual_stack() {
         let f = render_dnsmasq(&dual_stack(), &leases(), NOW).expect("render");
         let d = directives(&f.conf.content);

@@ -47,7 +47,7 @@ fn check_name(field: &str, v: &str) -> Result<(), RenderError> {
     }
 }
 
-fn validate(net: &NetCfg) -> Result<(), RenderError> {
+fn validate(net: &NetCfg, backend: DhcpBackend) -> Result<(), RenderError> {
     let n = &net.name;
     if let Some(d) = &net.dhcp4 {
         let v4 = net
@@ -74,6 +74,18 @@ fn validate(net: &NetCfg) -> Result<(), RenderError> {
             return Err(invalid(
                 &format!("{n}.reservations"),
                 format!("{} outside the subnet", r.ip),
+            ));
+        }
+        if backend != DhcpBackend::Dnsmasq
+            && let Some(d) = &net.dhcp4
+            && (d.pool_start..=d.pool_end).contains(&r.ip)
+        {
+            return Err(invalid(
+                &format!("{n}.reservations"),
+                format!(
+                    "reserve {} outside the DHCP pool when using {backend:?}",
+                    r.ip
+                ),
             ));
         }
         if let Some(h) = &r.hostname {
@@ -117,7 +129,7 @@ fn v6_bounds(addr: &V6Addressing, start: &Ipv6Addr, end: &Ipv6Addr) -> (String, 
 fn nets<'a>(ctx: &'a RenderContext<'a>) -> Result<Vec<(String, &'a NetCfg)>, RenderError> {
     let mut out = Vec::new();
     for n in ctx.cfg.protected_networks() {
-        validate(n)?;
+        validate(n, ctx.dhcp)?;
         let key = ctx
             .map
             .key_for_network(ctx.cfg, &n.name)
@@ -502,6 +514,33 @@ mod tests {
             d.all("dhcp_options")
                 .any(|o| o.text_at("value") == Some("192.168.20.1"))
         );
+    }
+
+    #[test]
+    fn dnsmasq_reserves_current_lease_inside_pool() {
+        let mut f = Fixture::new();
+        let lan = f.cfg.lan.untagged.as_mut().expect("lan");
+        let ip = lan.dhcp4.as_ref().expect("pool").pool_start;
+        let host = &mut lan.reservations[0];
+        host.ip = ip;
+        host.hostname = None;
+        let mac = host.mac.to_string();
+        let ip = ip.to_string();
+        let v = rendered(&f, DhcpBackend::Dnsmasq);
+        let d = parse(&v[0].1.render(), false).expect("parse");
+        assert!(
+            d.all("dhcp_ranges")
+                .any(|r| r.text_at("start_addr") == Some(ip.as_str()))
+        );
+        assert!(
+            d.all("hosts")
+                .any(|h| h.text_at("hwaddr") == Some(mac.as_str())
+                    && h.text_at("ip") == Some(ip.as_str())
+                    && h.text_at("host").is_none())
+        );
+        for dhcp in [DhcpBackend::Isc, DhcpBackend::Kea] {
+            assert!(render(&RenderContext { dhcp, ..f.ctx() }).is_err());
+        }
     }
 
     #[test]

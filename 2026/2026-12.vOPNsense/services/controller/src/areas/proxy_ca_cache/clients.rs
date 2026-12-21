@@ -48,10 +48,11 @@ use vop_contracts::api::{
     AuthorizeClientRequest, ClientList, ClientView, DeEnrollRequest, VerifyCodeRequest,
 };
 use vop_contracts::errors::{ApiError, ApiErrorCode};
-use vop_contracts::guest::{PfKillStates, PfKillStatesResult, paths as gpaths};
+use vop_contracts::guest::{Leases, PfKillStates, PfKillStatesResult, paths as gpaths};
 use vop_contracts::probe::ProbeCompleted;
 use vop_domain::UtcTimestamp;
 use vop_domain::alarm::AlarmSeverity;
+use vop_domain::config::DesiredConfig;
 use vop_domain::enrollment::{
     Client, ClientBinding, ClientKind, ClientStatus, DirectReason, TableMembership,
 };
@@ -234,7 +235,7 @@ fn validate_name(name: &str) -> ApiResult<()> {
     Ok(())
 }
 
-fn validation(message: impl Into<String>) -> ApiFailure {
+pub(super) fn validation(message: impl Into<String>) -> ApiFailure {
     ApiFailure::new(ApiErrorCode::ValidationFailed, message)
 }
 
@@ -244,12 +245,22 @@ pub async fn authorize(
     op: Operator,
     Json(req): Json<AuthorizeClientRequest>,
 ) -> ApiResult<Response> {
-    validate_name(&req.display_name)?;
     let cfg = applied_config(&ctx)?;
+    let row = authorized_binding(&cfg, req, ctx.clock.now())?;
+    authorize_all(&ctx, op, &[row], None)
+}
+
+/// Manual and DHCP enrollment share all validation and trust transitions.
+pub(super) fn authorized_binding(
+    cfg: &DesiredConfig,
+    req: AuthorizeClientRequest,
+    now: UtcTimestamp,
+) -> ApiResult<(Client, ClientBinding)> {
+    validate_name(&req.display_name)?;
     let net = cfg
         .network(&req.network)
         .ok_or_else(|| validation(format!("{:?} is not a protected network", req.network)))?;
-    if req.mac.0[0] & 1 == 1 || req.mac.0 == [0; 6] {
+    if !req.mac.is_valid_unicast() {
         return Err(validation("the MAC must be a unicast address"));
     }
     if let Some(a) = req.dhcp4_reservation {
@@ -274,22 +285,6 @@ pub async fn authorize(
             return Err(validation("the DUID must be hex (colons allowed)"));
         }
     }
-    for (c, b) in store::list(&ctx.db)? {
-        let Some(b) = b else { continue };
-        if b.network_id == req.network && b.mac == req.mac {
-            return Err(conflict(format!(
-                "MAC {} is already bound on {} (client {})",
-                req.mac, req.network, c.id
-            )));
-        }
-        if req.dhcp4_reservation.is_some() && b.dhcp4_reservation == req.dhcp4_reservation {
-            return Err(conflict(format!(
-                "the reservation is already used by client {}",
-                c.id
-            )));
-        }
-    }
-    let now = ctx.clock.now();
     let vlan_id = cfg
         .vlans
         .iter()
@@ -324,15 +319,34 @@ pub async fn authorize(
         client_id: pending.id,
         mac: req.mac,
         dhcp4_reservation: req.dhcp4_reservation,
-        duid: req.duid.clone(),
+        duid: req.duid,
         ipv6_static: None,
         vlan_id,
-        network_id: req.network.clone(),
+        network_id: req.network,
         verified_at: None,
         conflict: false,
     };
-    store::insert(&ctx.db, &t.client, &binding)?;
-    publish(&ctx, ChangeKind::Added, &t.client);
+    Ok((t.client, binding))
+}
+
+/// Commit all bindings before publishing and schedule a single table refresh.
+pub(super) fn authorize_all(
+    ctx: &AppState,
+    op: Operator,
+    rows: &[(Client, ClientBinding)],
+    leases: Option<&Leases>,
+) -> ApiResult<Response> {
+    store::insert_batch(&ctx.db, rows.iter().map(|(c, b)| (c, b)))?;
+    if let Some(leases) = leases {
+        // Newly authorized DHCPv4 clients have no DUID. Record their IPv4
+        // observations now so a managed client can immediately arm a probe.
+        let mut st = ctx.areas.proxy_ca_cache.enroll.lock();
+        st.classifier.ingest_leases(leases, &[]);
+        st.grounded = true;
+    }
+    for (client, _) in rows {
+        publish(ctx, ChangeKind::Added, client);
+    }
     let c2 = ctx.clone();
     let spec = OpSpec::new("clients.authorize", ResourceDomain::Independent)
         .step(step("Recompute the interception tables", move |cx| {

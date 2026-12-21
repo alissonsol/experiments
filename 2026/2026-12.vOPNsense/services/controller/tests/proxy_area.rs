@@ -1,4 +1,4 @@
-//! Requirements: PRX-001, PRX-005, PRX-007, CERT-001, CERT-002, CERT-005, CACHE-003, CACHE-005, CACHE-008, AV-002, AV-005, PXY-002, PXY-003
+//! Requirements: PRX-001, PRX-003, PRX-005, PRX-006, PRX-007, CERT-001, CERT-002, CERT-004, CERT-005, NET-004, NET-005, CACHE-003, CACHE-005, CACHE-008, AV-002, AV-005, PXY-002, PXY-003
 // COPYRIGHT (c) 2026 by Alisson Sol et al.
 // GUID 42f27bc0-84b5-428f-a930-2b018ec8b1b1
 //!
@@ -33,7 +33,7 @@ use vop_contracts::probe::{IcapdEvent, ProbeCompleted, probe_mac, verification_c
 use vop_domain::cache::{
     CacheEntryState, CacheObject, Freshness, QuarantineItem, QuarantineReason, QuarantineState,
 };
-use vop_domain::config::{AvLimits, CaAlgorithm, DesiredConfig};
+use vop_domain::config::{AvLimits, CaAlgorithm, DesiredConfig, Reservation};
 use vop_domain::enrollment::FlowTreatment;
 use vop_domain::events::{ProxyResult, ProxyTransaction};
 use vop_domain::ids::{OperationId, QuarantineId};
@@ -228,18 +228,25 @@ fn scripts() -> ClientScripts {
     ClientScripts::from_dir(&dir).expect("client scripts")
 }
 
+fn lan_lease(fx: &Fx, mac: &str, ip: &str) -> Lease4 {
+    Lease4 {
+        network: "LAN".into(),
+        mac: mac.parse().expect("mac"),
+        ip: ip.parse().expect("ip"),
+        hostname: None,
+        client_id: None,
+        expires_at: UtcTimestamp(fx.ctx().clock.now().0 + 3_600_000),
+    }
+}
+
 async fn mount_lease(fx: &Fx, mac: &str, ip: &str) {
-    let now = fx.ctx().clock.now();
+    mount_leases(fx, vec![lan_lease(fx, mac, ip)]).await;
+}
+
+async fn mount_leases(fx: &Fx, dhcp4: Vec<Lease4>) {
     let leases = Leases {
-        collected_at: now,
-        dhcp4: vec![Lease4 {
-            network: "LAN".into(),
-            mac: mac.parse().expect("mac"),
-            ip: ip.parse().expect("ip"),
-            hostname: None,
-            client_id: None,
-            expires_at: UtcTimestamp(now.0 + 3_600_000),
-        }],
+        collected_at: fx.ctx().clock.now(),
+        dhcp4,
         ..Leases::default()
     };
     Mock::given(method("GET"))
@@ -417,6 +424,140 @@ where
 }
 
 // ------------------------------------------------------------ clients
+
+#[tokio::test]
+async fn dhcp_discovery_lists_only_live_protected_clients() {
+    let fx = fx().await;
+    let mut laptop = lan_lease(&fx, "02:00:00:00:00:10", "192.168.1.120");
+    laptop.hostname = Some("laptop".into());
+    let mut expired = lan_lease(&fx, "02:00:00:00:00:11", "192.168.1.121");
+    expired.expires_at = fx.ctx().clock.now();
+    let mut wan = lan_lease(&fx, "02:00:00:00:00:12", "192.168.1.122");
+    wan.network = "WAN".into();
+    let gateway = lan_lease(&fx, "02:00:00:00:00:13", "192.168.1.1");
+    let outside = lan_lease(&fx, "02:00:00:00:00:14", "192.168.20.124");
+    mount_leases(&fx, vec![expired, wan, gateway, outside, laptop.clone()]).await;
+
+    let found = fx.call("GET", "/clients/dhcp", None).await;
+    assert_eq!(found.status, 200, "{}", found.body);
+    assert_eq!(
+        found.body["clients"],
+        json!([{
+            "network": "LAN", "mac": laptop.mac, "ip": laptop.ip,
+            "hostname": "laptop", "expires_at": laptop.expires_at,
+            "needs_reservation": true, "blocked_reason": null
+        }])
+    );
+    let selection = json!({"network":"LAN", "mac":laptop.mac, "ip":laptop.ip});
+    let r = fx
+        .call(
+            "POST",
+            "/clients/dhcp",
+            Some(json!({"clients":[selection]})),
+        )
+        .await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(
+        fx.call("GET", "/clients", None).await.body["clients"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn dhcp_authorization_requires_a_selection_and_a_reachable_guest() {
+    let fx = fx().await;
+    let r = fx
+        .call("POST", "/clients/dhcp", Some(json!({"clients":[]})))
+        .await;
+    assert_eq!(r.status, 422, "{}", r.body);
+    // The guest is connected but its lease endpoint returns an error.
+    let r = fx.call("GET", "/clients/dhcp", None).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    let selection =
+        json!({"clients":[{"network":"LAN","mac":"02:00:00:00:00:10","ip":"192.168.1.120"}]});
+    // A previously collected snapshot is unsafe even before lease expiry.
+    mount_lease(&fx, "02:00:00:00:00:10", "192.168.1.120").await;
+    fx.app.clock.advance_ms(60_001);
+    let r = fx
+        .call("POST", "/clients/dhcp", Some(selection.clone()))
+        .await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    fx.ctx().ports.guest.clear();
+    let r = fx.call("POST", "/clients/dhcp", Some(selection)).await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert_eq!(
+        fx.call("GET", "/clients", None).await.body["clients"],
+        json!([])
+    );
+}
+
+#[tokio::test]
+async fn dhcp_authorization_rechecks_the_batch_and_keeps_trust_unverified() {
+    let fx = fx().await;
+    let mut laptop = lan_lease(&fx, "02:00:00:00:00:10", "192.168.1.120");
+    laptop.hostname = Some("laptop".into());
+    let phone = lan_lease(&fx, "02:00:00:00:00:11", "192.168.1.121");
+    let mut cfg = config();
+    let lan = cfg.lan.untagged.as_mut().expect("LAN");
+    for lease in [&laptop, &phone] {
+        lan.reservations.push(Reservation {
+            mac: lease.mac,
+            ip: lease.ip,
+            hostname: None,
+            duid: None,
+            ipv6: None,
+        });
+    }
+    apply_config(fx.ctx(), cfg).await;
+    mount_leases(&fx, vec![laptop.clone(), phone.clone()]).await;
+    let found = fx.call("GET", "/clients/dhcp", None).await;
+    assert_eq!(found.status, 200, "{}", found.body);
+    let devices = found.body["clients"].as_array().expect("devices");
+    assert_eq!(devices.len(), 2);
+    assert!(
+        devices
+            .iter()
+            .all(|d| d["needs_reservation"] == false && d["blocked_reason"].is_null())
+    );
+    let first = json!({"network":"LAN", "mac":laptop.mac, "ip":laptop.ip});
+    let second = json!({"network":"LAN", "mac":phone.mac, "ip":phone.ip});
+
+    // The phone disappears between discovery and approval. Even the first
+    // selection must remain unbound when the last selection goes stale.
+    fx.guest.reset().await;
+    mount_defaults(&fx.guest).await;
+    mount_leases(&fx, vec![laptop.clone()]).await;
+    let batch = json!({"clients":[first, second]});
+    let stale = fx.call("POST", "/clients/dhcp", Some(batch)).await;
+    assert_eq!(stale.status, 409, "{}", stale.body);
+    assert_eq!(
+        fx.call("GET", "/clients", None).await.body["clients"],
+        json!([])
+    );
+
+    let selection = json!({"clients":[first]});
+    let op = fx
+        .run("POST", "/clients/dhcp", Some(selection.clone()))
+        .await;
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let list = fx.call("GET", "/clients", None).await;
+    let rows = list.body["clients"].as_array().expect("clients");
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row["client"]["status"], "authorized_unverified");
+    assert_eq!(row["client"]["display_name"], "laptop");
+    assert_eq!(row["binding"]["mac"], json!(laptop.mac));
+    assert_eq!(row["binding"]["dhcp4_reservation"], json!(laptop.ip));
+    assert_eq!(row["binding"]["network_id"], "LAN");
+    let enrolled = last_alias(&fx, "vop_enrolled4").await.expect("pushed");
+    assert!(!contains_ip(&enrolled, &laptop.ip.to_string()));
+
+    let again = fx.call("GET", "/clients/dhcp", None).await;
+    assert!(again.body["clients"][0]["blocked_reason"].is_string());
+    let repeat = fx.call("POST", "/clients/dhcp", Some(selection)).await;
+    assert_eq!(repeat.status, 409, "{}", repeat.body);
+    assert_eq!(fx.call("GET", "/clients", None).await.body, list.body);
+}
 
 #[tokio::test]
 async fn enrollment_goes_from_pending_to_active_through_the_probe_code() {

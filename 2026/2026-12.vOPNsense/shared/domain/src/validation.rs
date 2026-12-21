@@ -765,6 +765,8 @@ fn check_net_v4(_cfg: &DesiredConfig, n: &NetCfg, p: &str, v: &mut Issues) {
             v.err(format!("{dp}.domain"), "NET-005", "invalid domain name");
         }
     }
+    // Dnsmasq excludes reservations from dynamic allocation, so a client
+    // can keep its current address. Other backends check their own ranges.
     let mut macs = BTreeSet::new();
     let mut ips = BTreeSet::new();
     for (i, r) in n.reservations.iter().enumerate() {
@@ -791,15 +793,6 @@ fn check_net_v4(_cfg: &DesiredConfig, n: &NetCfg, p: &str, v: &mut Issues) {
                 format!("{rp}.ip"),
                 "NET-004",
                 "the reserved address must be a usable host in the subnet and not the gateway",
-            );
-        }
-        if let Some(d) = &n.dhcp4
-            && v4_in_range(r.ip, d.pool_start, d.pool_end)
-        {
-            v.err(
-                format!("{rp}.ip"),
-                "NET-004",
-                "reserved addresses must lie outside the DHCP pool",
             );
         }
         if r.hostname.as_deref().is_some_and(|h| !is_valid_hostname(h)) {
@@ -1942,6 +1935,25 @@ mod tests {
     }
 
     #[test]
+    fn net_004_dnsmasq_reserves_current_lease_inside_pool() {
+        let mut c = valid_config();
+        c.lan.host_ipv4 = Some(Ipv4Addr::new(192, 168, 1, 2));
+        let lan = c.lan.untagged.as_mut().expect("LAN");
+        for suffix in [100, 150, 199] {
+            lan.reservations.push(Reservation {
+                mac: MacAddr([0x02, 0, 0, 0, 0, suffix]),
+                ip: Ipv4Addr::new(192, 168, 1, suffix),
+                hostname: None,
+                duid: None,
+                ipv6: None,
+            });
+        }
+        assert!(!has_errors(&c.validate()));
+        c.lan.untagged.as_mut().expect("LAN").reservations[2].ip = Ipv4Addr::new(192, 168, 1, 150);
+        assert!(has_error(&c, "lan.untagged.reservations[2].ip", "NET-004"));
+    }
+
+    #[test]
     fn net_004_reservations() {
         let mut c = valid_config();
         let mac: MacAddr = "00:aa:bb:cc:dd:01".parse().expect("mac");
@@ -1964,7 +1976,7 @@ mod tests {
             });
             n.reservations.push(Reservation {
                 mac: "00:aa:bb:cc:dd:03".parse().expect("m"),
-                ip: "192.168.1.150".parse().expect("a"),
+                ip: "192.168.1.255".parse().expect("a"),
                 hostname: Some("bad_host!".into()),
                 duid: None,
                 ipv6: Some(Ipv6Addr::LOCALHOST),

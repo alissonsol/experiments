@@ -694,7 +694,7 @@ unchanged.
 
 | View | Content |
 |---|---|
-| Clients | enrolled vs direct, status, reason, binding, CA generation, last probe, actions |
+| Clients | select active LAN or VLAN DHCPv4 leases, review any new reservations and choose **Authorize selected**. Complete the [trust probe](client-enrollment.md#3-operator-workflow) for each device. Configured clients show routing, binding, CA generation and last probe. |
 | Cache inventory | verified residents only, with verification time and an uncertainty banner |
 | Quarantine | quarantined objects, reinspection |
 | Transactions | hits, misses, exclusions, rejections, incomplete, quarantine, with reasons |

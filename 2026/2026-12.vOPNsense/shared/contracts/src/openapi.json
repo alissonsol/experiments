@@ -1224,6 +1224,74 @@
         }
       }
     },
+    "/api/v1/clients/dhcp": {
+      "get": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "get_clients_dhcp",
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DhcpClientList"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "clients"
+        ],
+        "operationId": "post_clients_dhcp",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthorizeDhcpClients"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted: long-running operation started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationAccepted"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/clients/{id}/de-enroll": {
       "post": {
         "tags": [
@@ -4111,6 +4179,22 @@
           }
         }
       },
+      "AuthorizeDhcpClients": {
+        "type": "object",
+        "description": "`POST /clients/dhcp` authorizes selected clients for the trust probe.",
+        "required": [
+          "clients"
+        ],
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DhcpClientKey"
+            },
+            "description": "Explicitly selected devices. Trust verification remains per device."
+          }
+        }
+      },
       "AvLimitsProvenance": {
         "type": "object",
         "description": "Per-field provenance of [`AvLimits`] (same field names).",
@@ -4910,6 +4994,99 @@
           "confirmation": {
             "type": "string",
             "description": "Typed confirmation."
+          }
+        }
+      },
+      "DhcpClient": {
+        "type": "object",
+        "description": "An active DHCPv4 lease on a protected network. Discovery by itself\ndoes not create a client or grant permission to intercept traffic.",
+        "required": [
+          "network",
+          "mac",
+          "ip",
+          "expires_at",
+          "needs_reservation"
+        ],
+        "properties": {
+          "blocked_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reason this entry cannot be selected, if any."
+          },
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Lease expiry in UTC milliseconds."
+          },
+          "hostname": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional device-supplied name for display."
+          },
+          "ip": {
+            "type": "string",
+            "description": "Leased IPv4 address."
+          },
+          "mac": {
+            "type": "string",
+            "description": "Device MAC from the lease."
+          },
+          "needs_reservation": {
+            "type": "boolean",
+            "description": "Apply a matching DHCP reservation before authorizing this device."
+          },
+          "network": {
+            "type": "string",
+            "description": "Name of the LAN or VLAN in the applied configuration."
+          }
+        }
+      },
+      "DhcpClientKey": {
+        "type": "object",
+        "description": "All three values must still match the guest's live lease.",
+        "required": [
+          "network",
+          "mac",
+          "ip"
+        ],
+        "properties": {
+          "ip": {
+            "type": "string",
+            "description": "Observed lease address."
+          },
+          "mac": {
+            "type": "string",
+            "description": "Device MAC."
+          },
+          "network": {
+            "type": "string",
+            "description": "Protected network name."
+          }
+        }
+      },
+      "DhcpClientList": {
+        "type": "object",
+        "description": "Current guest lease data returned by `GET /clients/dhcp`.",
+        "required": [
+          "collected_at",
+          "clients"
+        ],
+        "properties": {
+          "clients": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DhcpClient"
+            },
+            "description": "Active devices and their authorization eligibility."
+          },
+          "collected_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Guest collection time in UTC milliseconds."
           }
         }
       },

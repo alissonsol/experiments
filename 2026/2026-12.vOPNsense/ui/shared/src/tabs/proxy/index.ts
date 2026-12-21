@@ -32,6 +32,7 @@ import { resource } from '../../store/resource';
 import { signal } from '../../store/signal';
 import { grid, kv, loaded, panel, reactive, toolbar, type TabModule, type ViewContext, type ViewFactory } from '../../view';
 import { ratioText } from '../monitoring/index';
+import { dhcpClients } from './dhcp';
 
 /** Enrollment status labels (PRX-008: enrolled vs direct). */
 export const CLIENT_STATUS_LABEL: Record<ClientStatus, string> = {
@@ -125,6 +126,8 @@ function clients(ctx: ViewContext): HTMLElement {
     'div',
     null,
     h('h1', null, 'Clients'),
+    dhcpClients(ctx),
+    h('h2', null, 'Configured clients'),
     actionButton({
       label: 'Authorize client',
       kind: 'primary',

@@ -71,9 +71,25 @@ For stronger separation, put enrolled devices on a managed network
    These values on **your screen** are the trust anchor. Pass them to the
    client administrator over a channel you trust, such as reading them
    aloud, never inside the package.
-3. **Authorize the device** (Proxy ▸ Clients ▸ authorize). Enter the display
-   name, kind, MAC, network, the optional DHCPv4 reservation and DUID, and
-   whether it is to be enrolled. The client becomes `authorized_unverified`.
+3. **Authorize the device** in **Proxy ▸ Clients ▸ LAN DHCP clients**. Match
+   the network, MAC and IPv4 address to each device you intend to enroll.
+   Device names are self-reported. Check the boxes and choose **Authorize
+   selected**. The table refreshes every 30 seconds and lists active DHCPv4
+   leases on the LAN and its VLANs. Discovery alone grants no permissions.
+
+   - For **Reservation needed**, finish any pending configuration edits
+     first. Review and apply the proposed reservations together. On the
+     default Dnsmasq network the devices keep their current addresses.
+     Managed networks and existing matching reservations skip this step.
+   - If a lease has moved or expired, refresh and select again. A conflict
+     prevents authorization of the whole selection. Reservations already
+     applied remain in the network configuration.
+   - For a device outside this list, use **Authorize client** to enter
+     the identity, reservation or managed network, and optional DUID manually.
+
+   Each authorized device appears under **Configured clients** as
+   `authorized_unverified`. Traffic stays direct until the device passes
+   the trust check. Repeat the following steps for each device.
 4. **Arm the probe** (Proxy ▸ Clients ▸ "Arm probe"). The controller
    generates a 128-bit nonce. The guest then redirects **only** this client's
    connections to `enroll-probe.vopnsense.internal:443` through Squid, for

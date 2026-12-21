@@ -35,6 +35,7 @@ pub mod ca;
 pub mod ca_store;
 pub mod cache;
 pub mod clients;
+mod dhcp;
 pub mod link_layer;
 pub mod proxy;
 pub mod store;
@@ -215,6 +216,7 @@ impl ProxyCaCache {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(paths::CLIENTS, get(clients::list).post(clients::authorize))
+        .route(paths::CLIENTS_DHCP, get(dhcp::list).post(dhcp::authorize))
         .route(paths::CLIENT_PROBE_ARM, post(clients::probe_arm))
         .route(paths::CLIENT_VERIFY_CODE, post(clients::verify_code))
         .route(paths::CLIENT_DE_ENROLL, post(clients::de_enroll))

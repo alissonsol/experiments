@@ -282,6 +282,7 @@ describe('transport helpers', () => {
       api.filteringStats(), api.coverage(), api.idsInventory(), api.reviewRules({ version: 'v', decisions: [] }), api.setIdsMode({ mode: 'ips' }),
       api.exceptions(), api.createException({ scope: { kind: 'ip', addr: '1.1.1.1' }, control: 'allow', value: 'x', expires_at: null, reason: 'r' }),
       api.removeException('x'), api.clients(), api.authorizeClient({ display_name: 'a', kind: 'device', mac: 'm', network: 'n', dhcp4_reservation: null, duid: null, enroll: true }),
+      api.dhcpClients(), api.authorizeDhcpClients({ clients: [{ network: 'LAN', mac: '02:11:22:33:44:55', ip: '10.10.10.100' }] }),
       api.clientAction('c', 'disable'), api.verifyCode('c', { code: '1' }), api.deEnroll('c', { reason: 'r', keep_as_direct: true }),
       api.proxyTransactions({ result: 'hit' }), api.proxyMetrics(), api.exclusions(), api.setExclusions({ policy: { version: '1', entries: [], approved_at: null, approved_by: null } }),
       api.ca(), api.downloadPage(), api.setDownloadPage({ enabled: true, networks: [], auto_disable_hours: null }), api.caRotate(), api.caRotation('commit'),
@@ -294,6 +295,8 @@ describe('transport helpers', () => {
     ]);
     const keys = t.calls.map((c) => `${c.method} ${c.path}`);
     expect(keys).toContain('PATCH /config/drafts/1');
+    expect(keys).toContain('GET /clients/dhcp');
+    expect(keys).toContain('POST /clients/dhcp');
     expect(keys).toContain('DELETE /cache/objects/k');
     expect(keys).toContain('POST /approvals/p/deny');
     expect(keys).toContain('GET /filtering/events?q=x&sort=desc');

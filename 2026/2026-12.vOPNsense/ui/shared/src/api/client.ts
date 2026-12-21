@@ -140,6 +140,8 @@ export class ApiClient {
 
   // proxy and clients (PRX-008, PXY-001..003)
   clients(): Promise<T.ClientList> { return this.get('/clients'); }
+  dhcpClients(): Promise<T.DhcpClientList> { return this.get('/clients/dhcp'); }
+  authorizeDhcpClients(body: T.AuthorizeDhcpClients): Promise<T.OperationAccepted> { return this.post('/clients/dhcp', body); }
   authorizeClient(body: T.AuthorizeClientRequest): Promise<T.OperationAccepted> { return this.post('/clients', body); }
   clientAction(id: T.ClientId, action: 'probe-arm' | 'disable' | 'enable'): Promise<T.OperationAccepted> {
     return this.post(`/clients/${seg(id)}/${action}`);
