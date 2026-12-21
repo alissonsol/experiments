@@ -192,6 +192,16 @@ pub trait Provisioner: Send + Sync + std::fmt::Debug {
         opn: &OpnApiLink,
         report: Reporter,
     ) -> Result<(), String>;
+    /// Stage the release's cache-capable agent and disk mount script before
+    /// an explicitly requested maintenance restart of an existing guest.
+    async fn stage_cache_agent(
+        &self,
+        _root: &Path,
+        _cfg: &DesiredConfig,
+        _health: &vop_contracts::guest::GuestHealth,
+    ) -> Result<(), String> {
+        Err("guest agent maintenance is not available".into())
+    }
     /// Reconnects the links to an already provisioned guest (controller
     /// restart). `Ok(false)`: no stored guest credentials.
     async fn reconnect(

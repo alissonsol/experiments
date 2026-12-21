@@ -11,7 +11,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { ApiClient } from '../src/api/client';
 import { ACKNOWLEDGE_NOTE, activationAdvisories, advisoryList } from '../src/components/advisories';
-import type { ApprovalList, AvLimitsReport, ConflictBody, HostAdvisory, HostInventory, Operation, PrerequisiteReport, SessionInfo, StateSnapshot } from '../src/generated/index';
+import type { ApprovalList, AvLimitsReport, CapacityReport, ConflictBody, HostAdvisory, HostInventory, Operation, PrerequisiteReport, SessionInfo, StateSnapshot } from '../src/generated/index';
 import { routeDef } from '../src/routes';
 import { AppStore } from '../src/store/store';
 import { configurationTab } from '../src/tabs/configuration/index';
@@ -1196,6 +1196,65 @@ describe('configuration pages', () => {
     expect(m.transport.callsTo('POST', '/ca/compromised')).toHaveLength(1);
   });
 
+  it('saves the caching requirement separately from disk cache enablement', async () => {
+    const live = liveDraft(DESIRED);
+    m = await mountView('configuration', 'proxy-cache', live.responders);
+    const box = (field: string) => m!.el.querySelector<HTMLInputElement>(`input[data-path="cache.${field}"]`)!;
+    expect(text(m.el)).toContain('Require caching');
+    expect(text(m.el)).toContain('Proxy inspection continues');
+    expect(box('mandatory').checked).toBe(true);
+    for (const required of [false, true]) {
+      box('mandatory').checked = required;
+      box('mandatory').dispatchEvent(new Event('change'));
+      await settle();
+      expect(live.cfg().cache).toEqual({ ...DESIRED.cache, mandatory: required });
+      expect(box('mandatory').checked).toBe(required);
+      expect(box('enabled').checked).toBe(true);
+    }
+  });
+
+  it('offers the safe whole GiB maximum as a disk-only draft edit and rejects stale offers', async () => {
+    const live = liveDraft(DESIRED);
+    const capacity = { ...(defaultResponses()['GET /cache/capacity'] as CapacityReport), cache_disk: 128.75 * 2 ** 30 };
+    m = await mountView('configuration', 'proxy-cache', { ...live.responders, 'GET /cache/capacity': capacity });
+    const label = 'Use safe maximum (128 GiB)';
+    const stale = button(m.el, label);
+    m.transport.responses['GET /cache/capacity'] = new Error('offline');
+    m.store.invalidate('cache');
+    await settle();
+    expect(text(m.el)).not.toContain(label);
+    stale.click();
+    await settle();
+    expect(m.transport.callsTo('POST', '/config/drafts')).toHaveLength(0);
+    m.transport.responses['GET /cache/capacity'] = capacity;
+    m.store.invalidate('cache');
+    await settle();
+    const replaced = button(m.el, label);
+    await m.ctx.config.edit('cache.mandatory', false);
+    replaced.click();
+    await settle();
+    expect(live.cfg().resources).toEqual(DESIRED.resources);
+    await click(m.el, label);
+    expect(live.cfg().resources).toEqual({ ...DESIRED.resources, cache_disk: 128 * 2 ** 30 });
+    expect(live.cfg().cache).toEqual({ ...DESIRED.cache, mandatory: false });
+    expect(text(m.el)).not.toContain('Use safe maximum');
+    expect(text(m.el)).toContain('After restart, set Cache ceiling');
+    expect(m.transport.calls.filter(c => c.path.endsWith('/apply') || c.path.includes('/vm/'))).toHaveLength(0);
+  });
+
+  it('does not offer an applied capacity estimate for changed draft storage limits', async () => {
+    const live = liveDraft({ ...DESIRED, resources: { ...DESIRED.resources, cache_disk: 0 } });
+    m = await mountView('configuration', 'proxy-cache', live.responders);
+    expect(text(m.el)).toContain('Use safe maximum (100 GiB)');
+    const ceiling = m.el.querySelector<HTMLInputElement>('input[data-path="cache.ceiling"]')!;
+    ceiling.value = '80';
+    ceiling.dispatchEvent(new Event('change'));
+    await settle();
+    expect(live.cfg().cache.ceiling).toBe(80 * 2 ** 30);
+    expect(text(m.el)).not.toContain('Use safe maximum');
+    expect(text(m.el)).toContain('changed storage limits');
+  });
+
   it('proxy & cache purge and antivirus verification', async () => {
     m = await mountView('configuration', 'proxy-cache');
     expect(text(m.el)).toContain('Below twice max object');
@@ -1413,6 +1472,9 @@ describe('configuration pages', () => {
     await click(m.el, 'Restart');
     await answerDialog({}, false);
     expect(m.transport.callsTo('POST', '/vm/restart')).toHaveLength(0);
+    await click(m.el, 'Update cache agent and restart');
+    await answerDialog({ confirmation: PHRASES.update });
+    expect(m.transport.callsTo('POST', '/vm/restart')[0]?.body).toEqual({ confirmation: 'UPDATE', update_cache_agent: true });
     await click(m.el, 'Force stop');
     await answerDialog({ confirmation: PHRASES.forceStop });
     expect(m.transport.callsTo('POST', '/vm/force-stop')[0]?.body).toEqual({ confirmation: 'FORCE STOP' });
@@ -1804,6 +1866,7 @@ describe('setup wizard', () => {
     }, unconfigured);
     const step = (label: string): Promise<void> => click((m as Mounted).el.querySelector('.wizard-steps') as HTMLElement, label);
     await step('Cache/AV');
+    expect(m.el.querySelector<HTMLInputElement>('input[data-path="cache.mandatory"]')?.checked).toBe(true);
     expect(m.transport.callsTo('GET', '/av/limits').at(-1)?.path).toBe('/av/limits?setup=true');
     expect(live.cfg().av.approved_limits).toBeNull();
     await step('Review plan & activate');

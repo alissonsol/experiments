@@ -26,6 +26,7 @@ pub mod aliases;
 pub mod app;
 pub mod apply;
 pub mod cache_admission;
+mod cache_health;
 pub mod cache_inventory;
 pub mod cicap_overlay;
 pub mod clamd_limits;

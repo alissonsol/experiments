@@ -47,6 +47,9 @@ enum Cmd {
         #[arg(long)]
         snapshot: Option<PathBuf>,
     },
+    /// Short-lived cache storage check, run as the Squid account.
+    #[command(hide = true)]
+    CacheStoreProbe { generation: String, size_mib: u64 },
     /// Confined enrollment page server (started by guestd).
     #[command(hide = true)]
     EnrollServe {
@@ -64,6 +67,19 @@ fn main() -> std::process::ExitCode {
     match cli.cmd.unwrap_or(Cmd::Serve) {
         Cmd::Serve => serve(cli.config),
         Cmd::Aclhelper { name, snapshot } => aclhelper(cli.config, name, snapshot),
+        Cmd::CacheStoreProbe {
+            generation,
+            size_mib,
+        } => match vop_guestd::sys::cache_store::check_as_squid(&generation, size_mib) {
+            Ok(detail) => {
+                println!("{detail}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::ExitCode::FAILURE
+            }
+        },
         Cmd::EnrollServe { www, user } => {
             init_tracing();
             vop_guestd::sys::enroll_isolation::child_main(&www, &user)

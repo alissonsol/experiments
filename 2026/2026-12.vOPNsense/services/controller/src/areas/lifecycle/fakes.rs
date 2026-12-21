@@ -52,6 +52,7 @@ pub fn healthy_guest() -> GuestHealth {
         collected_at: UtcTimestamp::now(),
         services: [
             S::Squid,
+            S::SquidCache,
             S::CIcap,
             S::Clamd,
             S::Freshclam,

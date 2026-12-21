@@ -1954,6 +1954,11 @@ pub struct VmStatus {
 pub struct VmActionRequest {
     /// Typed confirmation for disruptive actions.
     pub confirmation: Option<String>,
+    /// On restart only, install this release's cache-aware guest agent
+    /// before shutdown. Requires the UPDATE confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update_cache_agent: Option<bool>,
 }
 
 /// `GET /vm/console-tail` response (redacted).

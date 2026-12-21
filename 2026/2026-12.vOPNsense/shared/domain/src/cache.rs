@@ -361,17 +361,19 @@ pub struct CapacityReport {
     pub reserve_basis: ReserveBasis,
     /// Committed space (each item counted once).
     pub committed: Bytes,
-    /// `host_fs_total − reserve − committed` (saturating).
+    /// Host budget after reserves and commitments. The controller also
+    /// limits new growth to free space above the resume threshold.
     pub host_available: Bytes,
     /// Effective permitted cache disk allocation.
     pub cache_disk: Bytes,
     /// Quarantine quota inside the cache disk.
     pub quarantine_quota: Bytes,
-    /// Squid `cache_dir` size: `cache_disk × 0.90 − quarantine_quota`.
+    /// Squid store budget after filesystem and quarantine reserves,
+    /// capped by the storage currently available to the guest.
     pub squid_cache_dir: Bytes,
     /// Binding constraint.
     pub binding: BindingConstraint,
-    /// New admissions allowed now (`host_fs_free ≥ reserve`).
+    /// New admissions allowed now, including any active resume threshold.
     pub admission_allowed: bool,
     /// Free space at which admission resumes (reserve + 5 % hysteresis).
     pub resume_threshold: Bytes,

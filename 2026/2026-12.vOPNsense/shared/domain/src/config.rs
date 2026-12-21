@@ -983,6 +983,8 @@ impl Default for AvCfg {
 pub struct CacheCfg {
     /// Caching enabled (disabling never stops proxy/inspection).
     pub enabled: bool,
+    /// Require a healthy cache for Operational status while caching is enabled.
+    pub mandatory: bool,
     /// Maximum complete object size, inclusive.
     pub max_object: Bytes,
     /// Operator increase of the host reserve.
@@ -997,6 +999,7 @@ impl Default for CacheCfg {
     fn default() -> Self {
         CacheCfg {
             enabled: true,
+            mandatory: true,
             max_object: DEFAULT_CACHE_MAX_OBJECT,
             reserve_override: None,
             ceiling: None,
@@ -1233,6 +1236,7 @@ pub(crate) mod tests {
         let c = DesiredConfig::default();
         assert_eq!(c.cache.max_object.get(), 34_359_738_368);
         assert!(c.cache.enabled);
+        assert!(c.cache.mandatory);
         assert_eq!(c.cache.quarantine_quota_pct, 10);
         assert_eq!(c.cache.reserve_override, None);
         assert_eq!(c.telemetry.retention_days, 30);
@@ -1332,6 +1336,19 @@ pub(crate) mod tests {
         assert!(!partial.cache.enabled);
         assert_eq!(partial.cache.max_object, DEFAULT_CACHE_MAX_OBJECT);
         assert_eq!(partial.telemetry, TelemetryCfg::default());
+    }
+
+    #[test]
+    fn older_cache_settings_default_to_required_and_keep_an_explicit_opt_out() {
+        let mut cache: CacheCfg = toml::from_str("enabled = true").expect("legacy revision");
+        assert!(cache.enabled && cache.mandatory);
+        let disabled: CacheCfg =
+            serde_json::from_str(r#"{"enabled":false}"#).expect("legacy import");
+        assert!(!disabled.enabled);
+        assert!(disabled.mandatory);
+        cache.mandatory = false;
+        json_round_trip(&cache);
+        toml_round_trip(&cache);
     }
 
     #[test]

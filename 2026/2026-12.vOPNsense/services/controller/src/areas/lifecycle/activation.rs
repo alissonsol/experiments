@@ -756,6 +756,8 @@ fn plan(
                 .ok_or_else(|| StepError::new("no image"))?;
             let mgmt = MgmtNetworkSpec::from_mgmt_cfg(&cf.mgmt)
                 .map_err(|e| StepError::new(e.to_string()))?;
+            crate::areas::proxy_ca_cache::cache::validate_cache_allocation(&c, &cf)
+                .map_err(StepError::new)?;
             ensure_mgmt_network(&c, &cx, &mgmt).await?;
             let ports = c.areas.lifecycle.ports(&c);
             ports

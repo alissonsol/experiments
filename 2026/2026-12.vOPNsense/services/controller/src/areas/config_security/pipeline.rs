@@ -349,9 +349,11 @@ impl VopPipeline {
 }
 
 /// Largest Squid store (MiB) on the guest disks of `cfg`.
-fn store_limit_mb(cfg: &DesiredConfig) -> u64 {
+fn store_limit_mb(cfg: &DesiredConfig, dedicated: Option<vop_domain::Bytes>) -> u64 {
     let r = &cfg.resources;
-    vop_cache::capacity::guest_disk_limit(&cfg.cache, r.cache_disk, r.system_disk).get() >> 20
+    vop_cache::capacity::mounted_store_limit(&cfg.cache, r.cache_disk, r.system_disk, dedicated)
+        .get()
+        >> 20
 }
 
 /// The controller reaches the guest over the management link, whose host
@@ -423,7 +425,20 @@ pub async fn gather_facts(
     cfg: &DesiredConfig,
     secrets: &SecretInputs,
 ) -> Result<RenderFacts, ApiError> {
-    let version = ports.guest_version().await;
+    // The live version and mount measurements come from the same health
+    // call. A requested disk can still be absent until the next boot.
+    let (version, dedicated) = if cfg.resources.cache_disk == vop_domain::Bytes::ZERO {
+        (ports.guest_version().await, None)
+    } else {
+        let health = ports.guest_health().await.ok();
+        let measured = health
+            .as_ref()
+            .and_then(|h| vop_cache::capacity::dedicated_filesystem(&h.disks));
+        (
+            health.map(|h| h.opnsense_version).filter(|v| !v.is_empty()),
+            measured,
+        )
+    };
     let caps = match release_caps(version.as_deref()) {
         Ok(c) => {
             if version.is_some() {
@@ -451,6 +466,22 @@ pub async fn gather_facts(
         _ => None,
     };
     let ext = area.external_facts();
+    // When the first post-restart render precedes the periodic monitor,
+    // the old store size can still be the system-disk fallback. Reapply
+    // the host grant to the new measurement instead.
+    let grant_mb = dedicated
+        .and_then(|_| {
+            let report = ctx.areas.proxy_ca_cache.cache.lock().last_capacity()?;
+            let disk = cfg
+                .cache
+                .ceiling
+                .map_or(report.host_available, |b| b.min(report.host_available));
+            Some(
+                vop_cache::capacity::guest_store_sizing(disk, None, cfg.cache.quarantine_quota_pct)
+                    .cache_dir_mb,
+            )
+        })
+        .or(ext.cache_dir_mb);
     Ok(RenderFacts {
         caps,
         webgui_certref: ext.webgui_certref,
@@ -459,9 +490,8 @@ pub async fn gather_facts(
         host_nics: ports.host_nics(cfg).ok(),
         // The granted size fits the applied disks, if there are any; the
         // store must also fit those of the configuration being rendered.
-        cache_dir_mb: ext
-            .cache_dir_mb
-            .map(|mb| mb.min(store_limit_mb(cfg)))
+        cache_dir_mb: grant_mb
+            .map(|mb| mb.min(store_limit_mb(cfg, dedicated)))
             .filter(|mb| *mb > 0),
         ids: area.ids_snapshot(&ctx.db)?,
         hyperscan: ext.hyperscan,

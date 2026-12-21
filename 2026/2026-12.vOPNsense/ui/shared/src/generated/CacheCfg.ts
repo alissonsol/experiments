@@ -10,6 +10,10 @@ export type CacheCfg = {
  */
 enabled: boolean, 
 /**
+ * Require a healthy cache for Operational status while caching is enabled.
+ */
+mandatory: boolean, 
+/**
  * Maximum complete object size, inclusive.
  */
 max_object: Bytes, 

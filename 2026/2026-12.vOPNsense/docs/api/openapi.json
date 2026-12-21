@@ -7576,6 +7576,13 @@
               "null"
             ],
             "description": "Typed confirmation for disruptive actions."
+          },
+          "update_cache_agent": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "On restart only, install this release's cache-aware guest agent\nbefore shutdown. Requires the UPDATE confirmation."
           }
         }
       },

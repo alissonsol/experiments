@@ -109,6 +109,42 @@ async fn vm_controls_and_policy() {
     let (s, _) = h.call("POST", "/vm/start", Some(empty.clone())).await;
     assert_eq!(s, 409, "already running");
 
+    let (s, _) = h
+        .call(
+            "POST",
+            "/vm/restart",
+            Some(serde_json::json!({"update_cache_agent": true})),
+        )
+        .await;
+    assert_eq!(s, 422, "agent installation requires UPDATE");
+    // The fake provisioner cannot stage an agent. That failure must
+    // happen before any disruption of the running appliance.
+    let starts = h
+        .app
+        .hypervisor
+        .domain(h.vm().expect("vm"))
+        .expect("domain")
+        .starts;
+    assert_ne!(
+        run(
+            &h,
+            "POST",
+            "/vm/restart",
+            serde_json::json!({"update_cache_agent": true, "confirmation":"UPDATE"})
+        )
+        .await,
+        OperationState::Succeeded
+    );
+    assert!(h.vm_running());
+    assert_eq!(
+        h.app
+            .hypervisor
+            .domain(h.vm().expect("vm"))
+            .expect("domain")
+            .starts,
+        starts
+    );
+
     assert_eq!(
         run(&h, "POST", "/vm/stop", empty.clone()).await,
         OperationState::Succeeded

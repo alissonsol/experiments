@@ -34,7 +34,9 @@ cache_disk() {
   # shellcheck disable=SC2016  # expanded by the stub
   printf '[ "$1" != "-p" ] || cat "%s/mounts"\n' "$TEST_TMP" > "$bin/mounts.sh"
   sed -i "s#^exit 0#. $bin/mounts.sh; exit 0#" "$bin/mount"
-  printf '#!/bin/sh\necho "%s"\n' "$2" > "$bin/fstyp"
+  # shellcheck disable=SC2016  # expanded by the stub
+  printf '#!/bin/sh\nif [ "$1" = "-l" ]; then echo "%s"; else echo "%s"; fi\n' \
+    "${3-ufs vopcache}" "$2" > "$bin/fstyp"
   chmod 0755 "$bin/fstyp"
   touch "$TEST_TMP/mounts"
   {
@@ -56,15 +58,31 @@ test_a_blank_cache_disk_is_formatted_and_mounted() {
 
 test_an_existing_cache_filesystem_is_kept_and_grown() {
   assert_rc 0 cache_disk /dev/zero ufs
+  assert_eq "$(cat "$TEST_TMP/bin/fsck_ffs.log")" "-p /dev/zero"
   assert_no_path "$TEST_TMP/bin/newfs.log"
   assert_eq "$(cat "$TEST_TMP/bin/growfs.log")" "-y /dev/zero"
   assert_line "$TEST_TMP/bin/mount.log" "-t ufs -o noatime /dev/zero $TEST_TMP/store"
 }
 
-test_a_damaged_cache_filesystem_is_recreated() {
-  FSCK_RC=8 assert_rc 0 cache_disk /dev/zero ufs
-  assert_file "$TEST_TMP/bin/newfs.log"
+test_a_damaged_cache_filesystem_is_preserved() {
+  FSCK_RC=8 assert_rc 1 cache_disk /dev/zero ufs
+  assert_contains "$OUT" "retaining it for recovery"
+  assert_file "$TEST_TMP/bin/fsck_ffs.log"
+  assert_no_path "$TEST_TMP/bin/newfs.log"
   assert_no_path "$TEST_TMP/bin/growfs.log"
+  assert_eq "$(cat "$TEST_TMP/bin/mount.log")" "-p"
+}
+
+test_only_a_labeled_cache_filesystem_is_checked_and_grown() {
+  local volume
+  for volume in "ufs other" "ufs" ""; do
+    assert_rc 1 cache_disk /dev/zero ufs "$volume"
+    assert_contains "$OUT" "unrecognized UFS volume"
+    assert_no_path "$TEST_TMP/bin/fsck_ffs.log"
+    assert_no_path "$TEST_TMP/bin/newfs.log"
+    assert_no_path "$TEST_TMP/bin/growfs.log"
+    assert_eq "$(cat "$TEST_TMP/bin/mount.log")" "-p"
+  done
 }
 
 test_foreign_data_on_the_cache_disk_is_never_touched() {

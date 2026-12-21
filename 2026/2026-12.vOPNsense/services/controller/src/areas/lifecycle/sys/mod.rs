@@ -426,6 +426,15 @@ impl Provisioner for SysProvisioner {
         Ok(())
     }
 
+    async fn stage_cache_agent(
+        &self,
+        root: &Path,
+        cfg: &DesiredConfig,
+        health: &vop_contracts::guest::GuestHealth,
+    ) -> Result<(), String> {
+        super::provision::stage_cache_agent(&self.io, root, cfg, health).await
+    }
+
     async fn reconnect(
         &self,
         root: &Path,

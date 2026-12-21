@@ -190,8 +190,8 @@ pub enum BootstrapError {
         /// Exit status.
         status: i32,
     },
-    /// A checked offline security content provisioning command failed.
-    #[error("offline security content: {step} failed (status {status})")]
+    /// A checked guest content provisioning command failed.
+    #[error("guest provisioning: {step} failed (status {status})")]
     SecurityContent {
         /// Fixed description of the failed operation.
         step: &'static str,
@@ -528,7 +528,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
 
     async fn send_line(&mut self, stage: Stage, line: &str) -> Result<(), BootstrapError> {
         let data = format!("{line}\n");
-        self.send(stage, &data, &data).await
+        let logged = self.redact_received(data.clone());
+        self.send(stage, &data, &logged).await
     }
 
     /// Sends a multi-line here-document one line at a time, waiting for the
@@ -1001,6 +1002,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
         self.install_content(&commands).await
     }
 
+    /// Stage the cache-aware agent and its startup script on an existing
+    /// installation. The running process keeps its old executable until the
+    /// operator restarts the guest. No configuration or service is changed.
+    pub async fn stage_cache_agent(
+        &mut self,
+        bundle: &crate::bundle_server::BundleServer,
+    ) -> Result<(), BootstrapError> {
+        use base64::Engine;
+        let hex = |s: &str, n| {
+            s.len() == n
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let prefix = format!("https://{}/bundle/", bundle.local_addr);
+        let pin = bundle.curl_pin.strip_prefix("sha256//");
+        if bundle.local_addr.ip().is_unspecified()
+            || bundle.local_addr.port() == 0
+            || !bundle.url.strip_prefix(&prefix).is_some_and(|s| hex(s, 32))
+            || !hex(&bundle.file_sha256, 64)
+            || !pin.is_some_and(|s| {
+                s.len() == 44
+                    && base64::engine::general_purpose::STANDARD
+                        .decode(s)
+                        .is_ok_and(|b| b.len() == 32)
+            })
+        {
+            return Err(BootstrapError::Config("invalid cache agent bundle".into()));
+        }
+        let fetch = format!(
+            "(ulimit -f 524288 && curl -q --fail --silent --insecure --noproxy '*' \
+             --pinnedpubkey '{}' --connect-timeout 30 --max-time 90 -o bundle.tar -- '{}')",
+            bundle.curl_pin, bundle.url
+        );
+        let verify = format!("[ \"$(sha256 -q bundle.tar)\" = {} ]", bundle.file_sha256);
+        let abi = format!(
+            "major={} && kernel=$(uname -r) && userland=$(freebsd-version -u) && \
+             [ \"${{kernel%%.*}}\" = \"$major\" ] && [ \"${{userland%%.*}}\" = \"$major\" ] && \
+             [ \"$(uname -m)\" = amd64 ]",
+            self.cfg.expected_freebsd_major
+        );
+        let commands = cache_agent_commands(&fetch, &verify, &abi);
+        // The URL carries the one-time download token.
+        self.cfg.redact.push(Secret::new(bundle.url.clone()));
+        let result = self.install_content(&commands).await;
+        self.cfg.redact.pop();
+        result
+    }
+
     async fn install_content(
         &mut self,
         commands: &[(&'static str, impl AsRef<str>)],
@@ -1009,7 +1058,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
             c.as_ref().len() > MAX_DIAGNOSTIC_COMMAND || c.as_ref().contains(['\n', '\r'])
         }) {
             return Err(BootstrapError::Config(
-                "invalid security content console command".into(),
+                "invalid guest provisioning console command".into(),
             ));
         }
         self.login().await?;
@@ -1151,6 +1200,81 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
             chunk_retries,
         })
     }
+}
+
+/// Keep each line short enough for the serial console. Only the pinned
+/// download and the two host-supplied checks vary. Never run or source
+/// anything from the archive during staging.
+fn cache_agent_commands<'a>(
+    fetch: &'a str,
+    verify: &'a str,
+    abi: &'a str,
+) -> Vec<(&'static str, &'a str)> {
+    vec![
+        (
+            "check cache agent installation directories",
+            r#"base=/usr/local/vopnsense && bin=$base/bin/vop-guestd && rc=/usr/local/etc/rc.d/vop_guestd && (for d in /usr /usr/local "$base" "$base/bin" /usr/local/etc /usr/local/etc/rc.d; do [ ! -L "$d" ] || exit 1; case $(stat -f '%u:%Op' "$d") in 0:407[0145][0145]) :;; *) exit 1;; esac; done)"#,
+        ),
+        (
+            "check installed cache agent files",
+            r#"safe() { [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ] && case $(stat -f '%u:%Op' "$1") in 0:100[4567][0145][0145]) :;; *) false;; esac; }; safe "$bin" && safe "$rc" && [ -x "$bin" ] && [ -x "$rc" ]"#,
+        ),
+        (
+            "create private cache agent workspace",
+            r#"umask 077 && work=$(mktemp -d "$base/.agent-stage.XXXXXXXXXX") && trap 'cd / && rm -rf "$work"' EXIT && cd "$work""#,
+        ),
+        // First boot installs SHA256SUMS for the entire bundle. A targeted
+        // upgrade records only the two files it owns in a separate receipt.
+        (
+            "identify cache agent files",
+            r#"pair() { b=$(sha256 -q "$1") && r=$(sha256 -q "$2") && printf '%s  ./bin/vop-guestd\n%s  ./rc.d/vop_guestd\n' "$b" "$r"; }; pair "$bin" "$rc" > old"#,
+        ),
+        (
+            "refuse locally modified guest agent or rc script",
+            r#"stamp=$base/.cache-agent.sha256 && if [ -e "$stamp" ] || [ -L "$stamp" ]; then safe "$stamp" && cmp -s old "$stamp"; else safe "$base/SHA256SUMS" && grep -Fx -f old "$base/SHA256SUMS" | cmp -s - old; fi"#,
+        ),
+        ("check running FreeBSD ABI", abi),
+        ("fetch pinned cache agent bundle", fetch),
+        ("verify cache agent bundle SHA-256", verify),
+        (
+            "identify guest bundle directory",
+            r#"tar -tf bundle.tar > names && root=$(head -n 1 names) && printf '%s\n' "$root" | grep -Eq '^vop-guest-[0-9][a-zA-Z0-9.+_-]*/$'"#,
+        ),
+        // Extract to stdout only. No archive path, symlink, permission or
+        // owner is ever installed by tar.
+        (
+            "extract cache agent files",
+            r#"(ulimit -f 524288 && for f in BUNDLE_INFO SHA256SUMS bin/vop-guestd rc.d/vop_guestd; do [ "$(grep -Fxc "$root$f" names)" = 1 ] && tar -xOf bundle.tar "$root$f" > "${f##*/}" && [ -s "${f##*/}" ] || exit 1; done)"#,
+        ),
+        (
+            "verify cache agent ABI",
+            r#"version=${root#vop-guest-} && [ "$(wc -l < BUNDLE_INFO)" -eq 4 ] && grep -Fxq "VOP_VERSION=${version%/}" BUNDLE_INFO && grep -Fxq "FREEBSD_MAJOR=$major" BUNDLE_INFO && grep -Eq "^FREEBSD_RELEASE=$major\.[0-9]+-" BUNDLE_INFO && grep -Fxq ARCH=amd64 BUNDLE_INFO"#,
+        ),
+        (
+            "verify cache agent and rc script",
+            r#"pair vop-guestd vop_guestd > next && grep -Fx -f next SHA256SUMS | cmp -s - next && sh -n vop_guestd && grep -Fxq "vop_guestd_bin=\"$bin\"" vop_guestd"#,
+        ),
+        (
+            "prepare cache agent permissions",
+            r#"chown root:wheel vop-guestd vop_guestd next && chmod 0755 vop-guestd && chmod 0555 vop_guestd && chmod 0600 next"#,
+        ),
+        // Hard links preserve the old files and prove that both target
+        // directories share the workspace filesystem for atomic renames.
+        (
+            "back up cache agent and rc script",
+            r#"if ! cmp -s old next; then save=$(mktemp -d "$base/agent-backup.XXXXXXXXXX") && ln "$bin" "$save/vop-guestd" && ln "$rc" "$save/vop_guestd" && cp old "$save/SHA256SUMS"; fi"#,
+        ),
+        (
+            "prepare cache agent rollback",
+            r#"rollback() { [ -e next ] || return 0; [ -e vop-guestd ] || mv -f "$save/vop-guestd" "$bin"; [ -e vop_guestd ] || mv -f "$save/vop_guestd" "$rc"; }"#,
+        ),
+        // Publish the receipt last. If a rename fails or the shell exits
+        // before that point, put the originals back before cleaning up.
+        (
+            "publish cache agent and rc script",
+            r#"if ! cmp -s old next; then (trap 'rollback' EXIT && trap 'exit 1' HUP INT TERM && mv -f vop-guestd "$bin" && mv -f vop_guestd "$rc" && mv -f next "$stamp" && trap - EXIT); fi"#,
+        ),
+    ]
 }
 
 #[cfg(test)]
@@ -1388,6 +1512,152 @@ mod tests {
         let t = auto.into_transcript();
         let uploaded = fake.await.unwrap();
         (r, t, uploaded)
+    }
+
+    #[tokio::test]
+    async fn cache_agent_is_pinned_checked_and_staged_without_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bundle.tar.zst");
+        std::fs::write(&file, b"test bundle").unwrap();
+        let addr = "127.0.0.1".parse().unwrap();
+        let mut bundle = crate::bundle_server::start(crate::bundle_server::BundleServerConfig {
+            bind: (addr, 0).into(),
+            file,
+            timeout: Duration::from_secs(60),
+            identity: Some(crate::x509::SelfSigned::generate_for_test(addr)),
+            allowed_peer: Some(addr),
+        })
+        .await
+        .unwrap();
+        // The scripted console never downloads a file.
+        bundle.abort();
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let mut c = cfg();
+        c.nudge_interval = Duration::from_millis(40);
+        let mut auto = Automaton::new(a, c).unwrap();
+        for field in ["url", "pin", "digest"] {
+            let (url, pin, digest) = (
+                bundle.url.clone(),
+                bundle.curl_pin.clone(),
+                bundle.file_sha256.clone(),
+            );
+            match field {
+                "url" => bundle.url.push_str("';false"),
+                "pin" => bundle.curl_pin = "sha256//AA==".into(),
+                _ => bundle.file_sha256 = "AB".repeat(32),
+            }
+            assert!(matches!(
+                auto.stage_cache_agent(&bundle).await,
+                Err(BootstrapError::Config(_))
+            ));
+            (bundle.url, bundle.curl_pin, bundle.file_sha256) = (url, pin, digest);
+        }
+        assert_eq!(auto.transcript().entries().count(), 0);
+        let fake = tokio::spawn(console(
+            b,
+            Fake {
+                other_command: |_| (0, String::new()),
+                menu_ends: true,
+                ..Fake::default()
+            },
+        ));
+        auto.stage_cache_agent(&bundle).await.unwrap();
+        let sent: String = auto
+            .transcript()
+            .entries()
+            .filter(|e| e.direction == Direction::Sent)
+            .map(|e| {
+                assert!(e.text.len() < 384 && e.text.lines().count() == 1, "{e:?}");
+                e.text.as_str()
+            })
+            .collect();
+        assert!(!sent.contains(&bundle.url));
+        assert!(sent.contains(&format!("--pinnedpubkey '{}'", bundle.curl_pin)));
+        assert!(sent.contains(&bundle.file_sha256));
+        let position = |s: &str| sent.find(s).unwrap();
+        assert!(position("sha256 -q bundle.tar") < position("tar -tf"));
+        assert!(position("tar -xOf") < position("FREEBSD_MAJOR="));
+        assert!(position("FREEBSD_MAJOR=") < position("agent-backup."));
+        assert!(position("agent-backup.") < position("mv -f vop-guestd"));
+        assert!(!sent.contains("restart") && !sent.contains("vop-icapd"));
+        assert!(sent.ends_with("exit\n"));
+        assert_eq!(
+            auto.diagnose(&["uname -r".into()]).await.unwrap()[0].status,
+            0
+        );
+        drop(auto);
+        fake.await.unwrap();
+
+        let (a, b) = tokio::io::duplex(1 << 16);
+        let fake = tokio::spawn(console(
+            b,
+            Fake {
+                other_command: |c| (i32::from(c.contains("FREEBSD_MAJOR=")), String::new()),
+                menu_ends: true,
+                ..Fake::default()
+            },
+        ));
+        let mut auto = Automaton::new(a, cfg()).unwrap();
+        assert!(matches!(
+            auto.stage_cache_agent(&bundle).await,
+            Err(BootstrapError::SecurityContent {
+                step: "verify cache agent ABI",
+                status: 1,
+            })
+        ));
+        assert!(!auto.transcript().render().contains("agent-backup."));
+        drop(auto);
+        fake.await.unwrap();
+    }
+
+    #[test]
+    fn cache_agent_publication_restores_the_pair_if_any_rename_fails() {
+        // Exercise the real shell transaction against disposable files.
+        // None of the installation paths or network commands are run.
+        let mut script = String::from(
+            r#"set -e
+base="$PWD"
+bin="$base/current-bin"
+rc="$base/current-rc"
+stamp="$base/receipt"
+mv() { [ "$2" != "$FAIL" ] && command mv "$@"; }
+"#,
+        );
+        for (_, command) in cache_agent_commands("", "", "")
+            .into_iter()
+            .skip_while(|(step, _)| *step != "back up cache agent and rc script")
+        {
+            script.push_str(command);
+            script.push('\n');
+        }
+        for fail in ["", "vop-guestd", "vop_guestd", "next"] {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path();
+            let files = [
+                ("current-bin", "vop-guestd"),
+                ("current-rc", "vop_guestd"),
+                ("receipt", "next"),
+            ];
+            std::fs::write(base.join("old"), "old receipt").unwrap();
+            for (current, staged) in files {
+                std::fs::write(base.join(current), format!("old {current}")).unwrap();
+                std::fs::write(base.join(staged), format!("new {current}")).unwrap();
+            }
+            let out = std::process::Command::new("sh")
+                .current_dir(base)
+                .env("FAIL", fail)
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), fail.is_empty(), "{fail}: {out:?}");
+            let version = if fail.is_empty() { "new" } else { "old" };
+            for (current, _) in files {
+                assert_eq!(
+                    std::fs::read_to_string(base.join(current)).unwrap(),
+                    format!("{version} {current}")
+                );
+            }
+        }
     }
 
     #[tokio::test]

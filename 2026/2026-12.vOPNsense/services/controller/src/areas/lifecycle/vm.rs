@@ -17,7 +17,8 @@
 //! `vopnsensectl` has no VM commands); the shared phrase table
 //! (`vop_contracts::confirm`, generated into
 //! `ui/shared/src/generated/constants.ts`) defines no typed phrase for
-//! them, so the controller does not require one; after the VM-005 limit a
+//! them. The optional agent installation requires UPDATE before the
+//! restart. After the VM-005 limit a
 //! restart clears the attempt history and hands the restart to recovery.
 
 use super::support::{self, invalid_state, step, step_fn};
@@ -163,14 +164,19 @@ async fn ensure_disks(ctx: &AppState, cfg: &DesiredConfig) {
     };
     let report: super::ports::Reporter =
         std::sync::Arc::new(|m: String| tracing::info!(message = %m, "VM disks"));
-    match ctx
-        .areas
-        .lifecycle
-        .ports(ctx)
-        .provisioner
-        .ensure_disks(root.path(), &cfg.resources, false, report)
-        .await
-    {
+    // The live resource change may have scheduled growth days ago.
+    let result = match crate::areas::proxy_ca_cache::cache::validate_cache_allocation(ctx, cfg) {
+        Ok(()) => {
+            ctx.areas
+                .lifecycle
+                .ports(ctx)
+                .provisioner
+                .ensure_disks(root.path(), &cfg.resources, false, report)
+                .await
+        }
+        Err(reason) => Err(reason),
+    };
+    match result {
         Ok(()) => {
             ctx.state.clear_alarm(DISKS_ALARM);
         }
@@ -388,10 +394,17 @@ pub async fn stop(
 pub async fn restart(
     State(ctx): State<AppState>,
     op: Operator,
-    _req: JsonBody<VmActionRequest>,
+    JsonBody(req): JsonBody<VmActionRequest>,
 ) -> ApiResult<Response> {
     let uuid = defined(&ctx)?;
-    applied_config(&ctx)?;
+    let cfg = applied_config(&ctx)?;
+    let update = req.update_cache_agent.unwrap_or(false);
+    if update && !confirm::matches(req.confirmation.as_deref(), confirm::UPDATE) {
+        return Err(ApiFailure::new(
+            ApiErrorCode::ValidationFailed,
+            "type UPDATE to install the cache-aware guest agent and restart the VM",
+        ));
+    }
     ensure_busy_free(&ctx)?;
     let limit_reached = ctx
         .areas
@@ -400,6 +413,11 @@ pub async fn restart(
         .is_some_and(|s| s.unrecoverable.is_some());
     let c = ctx.clone();
     if limit_reached {
+        if update {
+            return Err(invalid_state(
+                "recover the VM before updating the guest agent",
+            ));
+        }
         // VM-005: the operator restart clears the history and recovery
         // restarts the VM with its links down.
         let s = spec("vm.restart", &op).step(step("operator restart", move |_| {
@@ -418,7 +436,38 @@ pub async fn restart(
         }));
         return Ok(api::accepted(ctx.ops.submit(s)?));
     }
-    let s = spec("vm.restart", &op).step(step("stop VM", move |_| {
+    let mut s = spec("vm.restart", &op);
+    if update {
+        let ctx = ctx.clone();
+        s = s.step(step("stage cache-aware guest agent", move |cx| {
+            let (ctx, cfg) = (ctx.clone(), cfg.clone());
+            async move {
+                let root = ctx
+                    .runtime_root()
+                    .ok_or_else(|| StepError::new("no runtime root"))?;
+                let client = ctx
+                    .ports
+                    .guest
+                    .client()
+                    .map_err(|e| StepError::new(e.to_string()))?;
+                let health = client
+                    .health()
+                    .await
+                    .map_err(|e| StepError::new(e.to_string()))?;
+                cx.report("checking guest compatibility and staging the verified cache agent");
+                ctx.areas
+                    .lifecycle
+                    .ports(&ctx)
+                    .provisioner
+                    .stage_cache_agent(root.path(), &cfg, &health)
+                    .await
+                    .map_err(StepError::new)?;
+                cx.note_step("cache agent staged for the next VM start");
+                Ok(())
+            }
+        }));
+    }
+    let s = s.step(step("stop VM", move |_| {
         let c = c.clone();
         async move { stop_vm(&c, uuid).await.map_err(StepError::new) }
     }));
@@ -609,6 +658,7 @@ mod tests {
         );
         let bad = JsonBody(VmActionRequest {
             confirmation: Some("FORCE STOP".into()),
+            ..Default::default()
         });
         assert!(
             force_stop(State(ctx.clone()), op, bad).await.is_err(),

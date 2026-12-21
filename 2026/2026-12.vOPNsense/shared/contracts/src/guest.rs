@@ -386,6 +386,8 @@ impl AliasUpdate {
 pub enum GuestServiceName {
     /// Squid.
     Squid,
+    /// Independent Squid cache storage and admission probe.
+    SquidCache,
     /// c-icap.
     CIcap,
     /// clamd.

@@ -620,7 +620,7 @@ lose connectivity.
 | OPNsense | installed, available and qualified versions; service health |
 | Interfaces | link, speed, errors, counters and rates per NIC/VLAN |
 | Security health | firewall, network IDS, payload IDS, AV (freshness, alert and block counts) |
-| Proxy & cache health | utilization, hit ratios, savings estimate |
+| Proxy & cache health | proxy and cache checks, utilization, hit ratios, savings estimate |
 | Operations & events | timeline of operations and events |
 
 **Configuration.**
@@ -762,13 +762,34 @@ privileged helper requests keep their own expiry checks.
   but the disk keeps its size. If a disk cannot be created or grown, for
   example because the host filesystem is full, the VM still starts with its
   present disks and the alarm `vm-disks` names the reason.
-- **Cache disk.** Without one (the default), the proxy cache uses at most
-  25 % of the system disk. With one, the guest formats it on its first start
-  and the cache uses up to 80 % of it (90 % less the default quarantine
-  quota). Removing or shrinking it reduces the store size at once, so that
-  it fits the system disk after the restart. Added space is used after the
-  VM restart, from the next applied change of a guest setting on (for
-  example of the maximum cache object size).
+- **Cache disk.** At zero, Squid can use up to 25 % of the system disk.
+  A separate raw disk reserves its full size on Ubuntu. Before allocating
+  it, choose **Use safe maximum** in **Proxy & Cache** to propose the
+  largest whole GiB value. Review the draft before applying it.
+  The grant accounts for available host space, outstanding
+  storage commitments, the admission resume threshold and the configured
+  ceiling. A disk already allocated counts toward the grant. The guest
+  initializes a blank disk on startup. It preserves an unrecognized
+  filesystem or one that fails its filesystem check. Squid can use up to
+  80 % of the measured volume with the default reserves. To expand the
+  store, apply the disk change, restart the VM, check that the new volume
+  was detected, then apply a cache setting such as **Cache ceiling** set
+  to the raw disk size. Check the verified store size after the reload.
+- **Require caching.** With **Disk cache** enabled, this defaults to on
+  for new and existing configurations. The guest checks the running Squid
+  store and admission rules and writes, syncs and reads back a temporary
+  file as Squid. If the checks fail or the required disk is missing,
+  the appliance reports **Degraded**. Forwarding and inspection continue
+  under the existing security policy. Only eligible responses from
+  enrolled clients can be cached. A healthy cache can have zero hits.
+- **Upgrading an existing VM.** Older guest agents cannot verify the
+  store. With the upgraded controller and the VM running, choose
+  **Update cache agent and restart** under **VM lifecycle** and type
+  `UPDATE`. Schedule a LAN interruption. The controller checks the guest
+  release and installed files, backs up the agent and startup script and
+  stages their replacements before stopping the VM. A failed staging
+  check leaves the VM running. An ordinary restart skips installation.
+  Check **Proxy & cache health** after startup.
 - **WAN MAC address.** A change redefines the VM and takes effect at its
   next restart.
 - **Management network.** It cannot change while vOPNsense is active,

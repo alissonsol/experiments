@@ -49,6 +49,8 @@ pub const INSPECTION_SERVICES: [GuestService; 5] = [
 pub fn map_service_name(name: GuestServiceName) -> Option<GuestService> {
     match name {
         GuestServiceName::Squid => Some(GuestService::Squid),
+        // Cache storage failure must not disable the inspection proxy.
+        GuestServiceName::SquidCache => None,
         GuestServiceName::Icapd => Some(GuestService::Icapd),
         GuestServiceName::CIcap => Some(GuestService::CIcap),
         GuestServiceName::Clamd => Some(GuestService::Clamd),
@@ -767,6 +769,7 @@ mod tests {
         assert_eq!(map_service_name(GuestServiceName::Unbound), None);
         assert_eq!(map_service_name(GuestServiceName::Dhcp), None);
         assert_eq!(map_service_name(GuestServiceName::Freshclam), None);
+        assert_eq!(map_service_name(GuestServiceName::SquidCache), None);
         for n in [
             GuestServiceName::Squid,
             GuestServiceName::Icapd,

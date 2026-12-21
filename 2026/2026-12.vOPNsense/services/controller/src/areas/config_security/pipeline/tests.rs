@@ -202,9 +202,11 @@ fn the_store_fits_the_disks_of_the_rendered_configuration() {
     let mut cfg = DesiredConfig::default();
     cfg.resources.system_disk = Bytes::from_gib(40);
     cfg.resources.cache_disk = Bytes::from_gib(100);
-    assert_eq!(store_limit_mb(&cfg), 80 * 1024);
+    assert_eq!(store_limit_mb(&cfg, None), 10 * 1024);
+    assert_eq!(store_limit_mb(&cfg, Some(Bytes::from_gib(100))), 80 * 1024);
+    assert_eq!(store_limit_mb(&cfg, Some(Bytes::from_gib(90))), 71 * 1024);
     cfg.resources.cache_disk = Bytes::ZERO;
-    assert_eq!(store_limit_mb(&cfg), 10 * 1024);
+    assert_eq!(store_limit_mb(&cfg, Some(Bytes::from_gib(100))), 10 * 1024);
 }
 
 #[test]

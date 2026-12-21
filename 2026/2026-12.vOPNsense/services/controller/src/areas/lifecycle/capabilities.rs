@@ -12,6 +12,7 @@
 //! state by itself.
 
 use crate::app::AppState;
+use crate::areas::proxy_ca_cache::cache;
 use vop_contracts::guest::{GuestHealth, GuestServiceName as S};
 use vop_domain::capability::{CapStatus, Capability, CapabilityId as C};
 use vop_domain::config::DesiredConfig;
@@ -43,11 +44,25 @@ pub fn owned(cfg: &DesiredConfig) -> Vec<(C, bool, bool)> {
         (C::TlsInspection, true, true),
         (C::Icap, true, true),
         (C::Antivirus, true, true),
-        (C::Cache, cfg.cache.enabled, false),
+        (
+            C::Cache,
+            cfg.cache.enabled,
+            cfg.cache.enabled && cfg.cache.mandatory,
+        ),
         // FAIL-001: a selected fail-open path is mandatory, so the state is
         // Operational only once the fallback profile passed validation.
         (C::Fallback, fail_open, fail_open),
     ]
+}
+
+fn configure(c: &mut Capability, enabled: bool, mandatory: bool) {
+    c.enabled = enabled;
+    c.mandatory = enabled && mandatory;
+    if !enabled {
+        c.mark(CapStatus::Disabled, "Disabled by configuration");
+    } else if c.status == CapStatus::Disabled {
+        c.mark(CapStatus::Unknown, "Awaiting verification");
+    }
 }
 
 /// Registers the owned capabilities for `cfg`. A capability already
@@ -55,15 +70,8 @@ pub fn owned(cfg: &DesiredConfig) -> Vec<(C, bool, bool)> {
 pub fn register(ctx: &AppState, cfg: &DesiredConfig) {
     for (id, enabled, mandatory) in owned(cfg) {
         if ctx.state.capability(id).is_some() {
-            ctx.state.update_capability(id, |c| {
-                c.enabled = enabled;
-                c.mandatory = mandatory;
-                if !enabled {
-                    c.status = CapStatus::Disabled;
-                } else if c.status == CapStatus::Disabled {
-                    c.status = CapStatus::Unknown;
-                }
-            });
+            ctx.state
+                .update_capability(id, |c| configure(c, enabled, mandatory));
         } else {
             ctx.state
                 .register_capability(Capability::unknown(id, enabled, mandatory));
@@ -156,12 +164,57 @@ pub fn from_guest_health(ctx: &AppState, h: &GuestHealth, links_up: bool) {
         let ok = running(h, names);
         mark(ctx, id, ok, &detail(ok, what));
     }
-    let cache = h.is_running(S::Squid);
-    mark(ctx, C::Cache, cache, &detail(cache, "Squid cache"));
+    let mounted = cache::observe_guest_disks(ctx, Some(h)).is_some();
+    // A live apply can change this preference without restarting the VM.
+    // The cache gate only affects Operational. In particular, never feed
+    // a store failure into the proxy/inspection outage path.
+    let mut needs_mount = false;
+    if let Some((_, cfg)) = super::support::applied(ctx) {
+        needs_mount = cfg.resources.cache_disk.get() > 0;
+        ctx.state.update_capability(C::Cache, |c| {
+            configure(c, cfg.cache.enabled, cfg.cache.mandatory)
+        });
+    }
+    let (ok, why) = cache_check(h, needs_mount && !mounted, cache::admission_blocked(ctx));
+    mark(ctx, C::Cache, ok, why);
+}
+
+fn cache_check(h: &GuestHealth, missing_disk: bool, admission_blocked: bool) -> (bool, &str) {
+    if !h.is_running(S::Squid) {
+        return (false, "Squid is not running");
+    }
+    if missing_disk {
+        return (
+            false,
+            "Dedicated cache filesystem unverified. Check the disk and VM restart.",
+        );
+    }
+    if admission_blocked {
+        return (
+            false,
+            "Cache admission suspended or awaiting guest confirmation",
+        );
+    }
+    match h.services.iter().find(|s| s.name == S::SquidCache) {
+        Some(s) if !s.detail.is_empty() => (s.running, s.detail.as_str()),
+        Some(s) => (
+            s.running,
+            if s.running {
+                "Cache store verified"
+            } else {
+                "Cache store check failed"
+            },
+        ),
+        None => (
+            false,
+            "Cache storage probe unavailable. Update the guest agent.",
+        ),
+    }
 }
 
 /// The guest stopped answering: every guest-derived capability is failed.
 pub fn guest_lost(ctx: &AppState, why: &str) {
+    cache::observe_guest_disks(ctx, None);
     heartbeat(ctx, false);
     for id in [
         C::Firewall,
@@ -189,6 +242,34 @@ mod tests {
     use super::*;
     use crate::app::AppContext;
     use crate::areas::lifecycle::fakes::healthy_guest;
+
+    #[test]
+    fn enabled_cache_is_required_by_default_and_squid_alone_is_insufficient() {
+        let mut cfg = crate::testkit::valid_config();
+        let requirement =
+            |cfg: &DesiredConfig| owned(cfg).into_iter().find(|r| r.0 == C::Cache).unwrap();
+        assert_eq!(requirement(&cfg), (C::Cache, true, true));
+        cfg.cache.enabled = false;
+        assert_eq!(requirement(&cfg), (C::Cache, false, false));
+        cfg.cache.enabled = true;
+        cfg.cache.mandatory = false;
+        assert_eq!(requirement(&cfg), (C::Cache, true, false));
+        let mut h = healthy_guest();
+        assert!(cache_check(&h, false, false).0);
+        assert!(!cache_check(&h, true, false).0);
+        assert!(!cache_check(&h, false, true).0);
+        let store = h
+            .services
+            .iter_mut()
+            .find(|s| s.name == S::SquidCache)
+            .expect("healthy guest includes the store");
+        store.running = false;
+        store.detail = "store unavailable".into();
+        assert_eq!(cache_check(&h, false, false), (false, "store unavailable"));
+        h.services.retain(|s| s.name != S::SquidCache);
+        assert!(!cache_check(&h, false, false).0);
+        assert!(h.is_running(S::Squid));
+    }
 
     #[tokio::test]
     async fn register_verify_and_lose() {
@@ -218,7 +299,14 @@ mod tests {
         heartbeat(ctx, true);
         let h = healthy_guest();
         from_guest_health(ctx, &h, true);
-        for id in [C::Firewall, C::Routing4, C::Proxy, C::Antivirus, C::Dns] {
+        for id in [
+            C::Firewall,
+            C::Routing4,
+            C::Proxy,
+            C::Antivirus,
+            C::Dns,
+            C::Cache,
+        ] {
             assert_eq!(
                 ctx.state.capability(id).map(|c| c.status),
                 Some(CapStatus::Verified),

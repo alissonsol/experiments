@@ -1283,6 +1283,43 @@ async fn restore_secrets(io: &dyn ProvisionIo, root: &Path, prior: Vec<(String, 
     }
 }
 
+/// Upgrade only the cache-aware guest agent of a running, provisioned
+/// appliance. Leave config.xml, client trust, the console credential and
+/// all inspection data alone. The disk mount runs at the next VM start.
+pub async fn stage_cache_agent(
+    io: &dyn ProvisionIo,
+    root: &Path,
+    cfg: &DesiredConfig,
+    health: &vop_contracts::guest::GuestHealth,
+) -> Result<(), String> {
+    let caps = caps_of(&health.opnsense_version).map_err(|e| e.to_string())?;
+    if vop_opnsense::bootstrap::freebsd_major(&health.freebsd_version) != Some(caps.freebsd_major) {
+        return Err("guest kernel does not match the supported FreeBSD release".into());
+    }
+    let file = io.guest_bundle(caps.freebsd_major)?;
+    let mut boot = BootstrapConfig::new(caps.freebsd_major);
+    boot.nudge_interval = std::time::Duration::from_secs(1);
+    boot.stage_timeout = std::time::Duration::from_secs(120);
+    boot.password = io
+        .secret(root, secret_ids::ROOT_PASSWORD)
+        .await?
+        .ok_or("the stored guest console credential is missing")?;
+    let mut session = Automaton::new(io.open_console().await?, boot).map_err(|e| e.to_string())?;
+    let (host, guest) = io.mgmt_addrs(cfg);
+    let bundle = vop_opnsense::bundle_server::start(BundleServerConfig {
+        bind: SocketAddr::new(host.into(), 0),
+        file,
+        timeout: std::time::Duration::from_secs(240),
+        identity: None,
+        allowed_peer: Some(guest.into()),
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let result = session.stage_cache_agent(&bundle).await;
+    bundle.abort();
+    result.map_err(|e| format!("staging guest cache support: {e}"))
+}
+
 /// Steps 4–5 for a guest that already completed its first boot.
 #[allow(clippy::too_many_arguments)]
 async fn resume(

@@ -3,4 +3,4 @@
 /**
  * Guest services reported by `/v1/health`.
  */
-export type GuestServiceName = "squid" | "c_icap" | "clamd" | "freshclam" | "suricata_network" | "suricata_payload" | "icapd" | "unbound" | "dhcp" | "pf";
+export type GuestServiceName = "squid" | "squid_cache" | "c_icap" | "clamd" | "freshclam" | "suricata_network" | "suricata_payload" | "icapd" | "unbound" | "dhcp" | "pf";

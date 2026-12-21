@@ -7,4 +7,9 @@ export type VmActionRequest = {
 /**
  * Typed confirmation for disruptive actions.
  */
-confirmation: string | null, };
+confirmation: string | null, 
+/**
+ * On restart only, install this release's cache-aware guest agent
+ * before shutdown. Requires the UPDATE confirmation.
+ */
+update_cache_agent?: boolean, };

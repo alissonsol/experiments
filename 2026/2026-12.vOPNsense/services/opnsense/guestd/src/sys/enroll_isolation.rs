@@ -191,7 +191,7 @@ pub enum ConfineError {
 }
 
 /// Resolves `user` to a non-root account.
-fn unprivileged_user(user: &str) -> Result<nix::unistd::User, ConfineError> {
+pub(super) fn unprivileged_user(user: &str) -> Result<nix::unistd::User, ConfineError> {
     let u = nix::unistd::User::from_name(user)
         .map_err(|e| ConfineError::User(user.into(), e.to_string()))?
         .ok_or_else(|| ConfineError::User(user.into(), "no such user".into()))?;
@@ -203,10 +203,16 @@ fn unprivileged_user(user: &str) -> Result<nix::unistd::User, ConfineError> {
 
 /// `chroot(www)`, then drops to `user` for good.
 fn confine(www: &Path, user: &str) -> Result<(), ConfineError> {
-    use nix::unistd::{Uid, chdir, chroot, geteuid, setgid, setgroups, setuid};
+    use nix::unistd::{chdir, chroot};
     let u = unprivileged_user(user)?;
     chroot(www).map_err(|e| ConfineError::Step("chroot", e))?;
     chdir("/").map_err(|e| ConfineError::Step("chdir", e))?;
+    drop_identity(u)
+}
+
+/// Drop privileges in a single-threaded child before accessing guest data.
+pub(super) fn drop_identity(u: nix::unistd::User) -> Result<(), ConfineError> {
+    use nix::unistd::{Uid, geteuid, setgid, setgroups, setuid};
     setgroups(&[u.gid]).map_err(|e| ConfineError::Step("setgroups", e))?;
     setgid(u.gid).map_err(|e| ConfineError::Step("setgid", e))?;
     setuid(u.uid).map_err(|e| ConfineError::Step("setuid", e))?;

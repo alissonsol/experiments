@@ -289,6 +289,17 @@ impl Guestd {
         let mut tasks = Vec::new();
         let every = |secs: u64| Duration::from_secs(secs.max(1));
 
+        // Keep cache manager and disk I/O out of the heartbeat path.
+        let g = self.clone();
+        tasks.push(periodic(
+            crate::cache_health::INTERVAL,
+            shutdown.clone(),
+            move || {
+                let g = g.clone();
+                async move { g.health.refresh_cache().await }
+            },
+        ));
+
         // Link-layer classification hooks (re-inserted after OPNsense
         // filter reloads) and anchor contents.
         let g = self.clone();

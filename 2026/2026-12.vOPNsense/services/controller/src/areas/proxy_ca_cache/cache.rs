@@ -19,6 +19,7 @@ use crate::ops::{OpSpec, StepError};
 use axum::extract::State;
 use axum::response::Response;
 use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::sync::Arc;
 use vop_cache::admin::PostStep;
 use vop_cache::capacity::{AdmissionMonitor, HostStorageFacts};
@@ -27,16 +28,19 @@ use vop_contracts::api::{
 };
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_contracts::guest::{
-    CacheAdmission, CachePurgeRequest, CachePurgeResult, CacheRemove, QuarantineList,
-    paths as gpaths,
+    CacheAdmission, CacheAdmissionStatus, CachePurgeRequest, CachePurgeResult, CacheRemove,
+    GuestHealth, QuarantineList, paths as gpaths,
 };
 use vop_domain::Bytes;
 use vop_domain::UtcTimestamp;
 use vop_domain::alarm::AlarmSeverity;
 use vop_domain::cache::{CacheObject, CacheSortKey, CapacityReport, QuarantineItem, sort_objects};
+use vop_domain::config::DesiredConfig;
 use vop_domain::ids::QuarantineId;
 use vop_domain::security::Component;
 use vop_host::storage::FsStats;
+use vop_storage::Subdir;
+use vop_virt::domain_xml::DiskPaths;
 
 /// Default inventory page size.
 pub const DEFAULT_PAGE: u32 = 100;
@@ -89,6 +93,8 @@ pub struct CacheState {
     q_quota: Bytes,
     admission: AdmissionMonitor,
     admission_pushed: bool,
+    admission_pending: bool,
+    dedicated: Option<Bytes>,
     last_capacity: Option<CapacityReport>,
     fs_stats: Option<Arc<dyn FsStats>>,
     budgets: StorageBudgets,
@@ -404,9 +410,49 @@ fn storage_path(ctx: &AppState) -> ApiResult<String> {
         .ok_or_else(|| unavailable("the runtime root is not known yet"))
 }
 
-/// Computes the capacity report now (design 18.1).
-pub fn capacity_now(ctx: &AppState) -> ApiResult<CapacityReport> {
-    let cfg = applied_or_default(ctx)?;
+/// Free space already excludes blocks consumed by other commitments.
+/// Credit each one only up to its own budget. Keep the temp budget free.
+fn paid_commitments(ctx: &AppState, cfg: &DesiredConfig, budgets: StorageBudgets) -> Bytes {
+    use crate::wiring::allocated;
+    let Some(root) = ctx.runtime_root() else {
+        return Bytes::ZERO;
+    };
+    let paths = DiskPaths::under_runtime_root(root.path());
+    let used = |d| Bytes(allocated(&root.dir(d)));
+    let evidence = [Subdir::Fallback, Subdir::Evidence, Subdir::HostCapture]
+        .into_iter()
+        .map(used)
+        .fold(Bytes::ZERO, Bytes::saturating_add);
+    Bytes(allocated(&paths.system))
+        .min(cfg.resources.system_disk)
+        .saturating_add(used(Subdir::Images).min(budgets.images))
+        .saturating_add(used(Subdir::Telemetry).min(cfg.telemetry.ceiling))
+        .saturating_add(used(Subdir::Backups).min(budgets.backups))
+        .saturating_add(evidence.min(budgets.fallback_evidence))
+}
+
+/// Return logical size and blocks already paid for. This measurement
+/// conveys no permission to attach or modify an existing disk.
+fn existing_disk(ctx: &AppState) -> Result<Option<(Bytes, Bytes)>, String> {
+    let Some(root) = ctx.runtime_root() else {
+        return Ok(None);
+    };
+    let path = DiskPaths::under_runtime_root(root.path()).cache;
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot inspect {}: {e}", path.display())),
+        Ok(meta) if !meta.is_file() || meta.nlink() != 1 => Err(format!(
+            "{} is not a regular, single-link disk file",
+            path.display()
+        )),
+        Ok(meta) => Ok(Some((
+            Bytes(meta.len()),
+            Bytes(meta.blocks().saturating_mul(512).min(meta.len())),
+        ))),
+    }
+}
+
+fn host_grant(ctx: &AppState, cfg: &DesiredConfig, allocated: Bytes) -> ApiResult<CapacityReport> {
     let path = storage_path(ctx)?;
     let (stats, budgets) = {
         let st = ctx.areas.proxy_ca_cache.cache.lock();
@@ -428,20 +474,114 @@ pub fn capacity_now(ctx: &AppState) -> ApiResult<CapacityReport> {
         backups_budget: budgets.backups,
         fallback_evidence_budget: budgets.fallback_evidence,
     };
-    let granted = vop_cache::capacity::plan(&cfg.cache, &cfg.telemetry, &facts);
+    Ok(vop_cache::capacity::limit_to_host_space(
+        vop_cache::capacity::plan(&cfg.cache, &cfg.telemetry, &facts),
+        &cfg.cache,
+        allocated,
+        paid_commitments(ctx, cfg, budgets),
+    ))
+}
+
+/// Check the proposed allocation immediately before disk creation or growth.
+/// An idempotent boot or rollback need not find its existing bytes free again.
+pub(crate) fn validate_cache_allocation(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), String> {
+    let want = cfg.resources.cache_disk;
+    if want == Bytes::ZERO {
+        return Ok(());
+    }
+    let approved = applied_or_default(ctx)
+        .map_err(|e| e.0.message)?
+        .resources
+        .cache_disk;
+    let allocated = match existing_disk(ctx)? {
+        None => Bytes::ZERO,
+        Some(_) if approved == Bytes::ZERO => return Err(
+            "An unverified cache/cache.raw already exists. Inspect and preserve it before allocating a new disk.".into(),
+        ),
+        Some((size, _)) if want <= approved && want <= size => return Ok(()),
+        Some((_, allocated)) => allocated,
+    };
+    let r = host_grant(ctx, cfg, allocated).map_err(|e| e.0.message)?;
+    if want > r.cache_disk {
+        return Err(format!(
+            "requested cache disk {} exceeds the safe maximum {} (free {}, resume threshold {}, commitments {}). Lower the disk size or free space",
+            want.human(),
+            r.cache_disk.human(),
+            r.host_fs_free.human(),
+            r.resume_threshold.human(),
+            r.committed.human()
+        ));
+    }
+    Ok(())
+}
+
+/// Replace the current mount evidence and refresh the render grant on
+/// changes, including loss of the guest and the first health after boot.
+pub fn observe_guest_disks(ctx: &AppState, health: Option<&GuestHealth>) -> Option<Bytes> {
+    let dedicated = health.and_then(|h| vop_cache::capacity::dedicated_filesystem(&h.disks));
+    let changed = {
+        let mut st = ctx.areas.proxy_ca_cache.cache.lock();
+        if health.is_none() {
+            st.admission_pushed = false;
+        }
+        std::mem::replace(&mut st.dedicated, dedicated) != dedicated
+    };
+    if changed && let Err(e) = capacity_now(ctx) {
+        ctx.areas.config_security.set_cache_dir_mb(None);
+        tracing::warn!(error = %e.0.message, "cannot refresh cache capacity after guest disk change");
+    }
+    dedicated
+}
+
+/// A stopped monitor stays stopped through the hysteresis band. A failed
+/// delivery also prevents declaring cache admission healthy.
+pub fn admission_blocked(ctx: &AppState) -> bool {
+    let st = ctx.areas.proxy_ca_cache.cache.lock();
+    st.admission_pending
+        || !st.admission.allowed()
+        || st
+            .last_capacity
+            .as_ref()
+            .is_some_and(|r| !r.admission_allowed)
+}
+
+/// Computes the capacity report now (design 18.1).
+pub fn capacity_now(ctx: &AppState) -> ApiResult<CapacityReport> {
+    let applied = ctx.config_txn.applied()?;
+    let first = applied.is_none();
+    let cfg = applied.map(|(_, cfg, _)| cfg).unwrap_or_default();
+    // First activation can mount a newly allocated disk before recording
+    // the applied revision. Do not count its blocks against the grant twice.
+    let allocated = if cfg.resources.cache_disk > Bytes::ZERO
+        || ctx.areas.proxy_ca_cache.cache.lock().dedicated.is_some()
+    {
+        existing_disk(ctx)
+            .map_err(unavailable)?
+            .map_or(Bytes::ZERO, |(_, paid)| paid)
+    } else {
+        Bytes::ZERO
+    };
+    let granted = host_grant(ctx, &cfg, allocated)?;
     let host_mb = cache_dir_mb(&granted);
-    let report = vop_cache::capacity::limit_to_guest_disk(
+    let mut st = ctx.areas.proxy_ca_cache.cache.lock();
+    let mut report = vop_cache::capacity::limit_to_guest_disk(
         granted,
         &cfg.cache,
         cfg.resources.cache_disk,
         cfg.resources.system_disk,
+        st.dedicated,
     );
-    ctx.areas.proxy_ca_cache.cache.lock().last_capacity = Some(report.clone());
+    report.admission_allowed = vop_domain::cache::admission_allowed(
+        st.admission.allowed(),
+        report.host_fs_free,
+        report.reserve,
+    );
+    st.last_capacity = Some(report.clone());
+    drop(st);
     // The render also limits the store to the disks of the configuration it
     // renders. The applied disks count as well, since a running guest gets
     // new ones only at its next restart; before the first activation there
     // are none, and the defaults would hide a configured cache disk.
-    let first = ctx.config_txn.applied()?.is_none();
     ctx.areas.config_security.set_cache_dir_mb(if first {
         host_mb
     } else {
@@ -487,6 +627,10 @@ pub async fn check_capacity(ctx: &AppState) -> Result<(), ApiError> {
         } else {
             Some(d.push_body(now))
         };
+        if push.is_some() {
+            st.admission_pushed = false;
+            st.admission_pending = true;
+        }
         (push, d)
     };
     if decision.allowed {
@@ -504,7 +648,8 @@ pub async fn check_capacity(ctx: &AppState) -> Result<(), ApiError> {
     }
     if let Some(body) = push {
         let v = serde_json::to_value(body).map_err(crate::error::internal)?;
-        ctx.ports
+        let response = ctx
+            .ports
             .guest
             .call_json(
                 reqwest::Method::POST,
@@ -512,7 +657,14 @@ pub async fn check_capacity(ctx: &AppState) -> Result<(), ApiError> {
                 Some(&v),
             )
             .await?;
-        ctx.areas.proxy_ca_cache.cache.lock().admission_pushed = true;
+        let status: CacheAdmissionStatus =
+            serde_json::from_value(response).map_err(crate::error::internal)?;
+        if status.state != body.state {
+            return Err(unavailable("guest did not confirm the requested cache admission state").0);
+        }
+        let mut st = ctx.areas.proxy_ca_cache.cache.lock();
+        st.admission_pushed = true;
+        st.admission_pending = false;
     }
     Ok(())
 }
@@ -603,6 +755,50 @@ pub async fn reinspect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preflight_respects_reserves_and_will_not_adopt_a_detached_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let app = crate::app::AppContext::fake(&dir.path().join("state")).expect("app");
+        let ctx = &app.ctx;
+        let root = vop_storage::RuntimeRoot::initialize_new_with(
+            dir.path().join("runtime"),
+            Arc::new(vop_storage::fsprobe::FakeFsProbe::ext4(
+                dir.path(),
+                u64::MAX / 4,
+            )),
+            vop_storage::RootPolicy::new(None, None, 0),
+        )
+        .expect("root");
+        let paths = DiskPaths::under_runtime_root(root.path());
+        ctx.areas.proxy_ca_cache.set_fs_stats(Arc::new(
+            vop_host::storage::FakeFsStats::new().with(
+                &root.path().display().to_string(),
+                400_u64 << 30,
+                230_u64 << 30,
+            ),
+        ));
+        ctx.set_runtime_root(root);
+        let mut cfg = crate::testkit::valid_config();
+        let grant = capacity_now(ctx).expect("host grant").cache_disk;
+        // 230 free - 42 to resume - 84 committed
+        assert_eq!(grant, Bytes::from_gib(104));
+        cfg.resources.cache_disk = grant.saturating_add(Bytes::from_gib(1));
+        assert!(validate_cache_allocation(ctx, &cfg).is_err());
+        cfg.resources.cache_disk = grant;
+        validate_cache_allocation(ctx, &cfg).expect("fits");
+        cfg.cache.ceiling = Some(Bytes::from_gib(90));
+        assert!(validate_cache_allocation(ctx, &cfg).is_err());
+        cfg.cache.ceiling = None;
+        std::fs::write(&paths.cache, b"preserve").expect("unowned file");
+        assert!(validate_cache_allocation(ctx, &cfg).is_err());
+        assert_eq!(std::fs::read(&paths.cache).expect("preserved"), b"preserve");
+        let (size, allocated) = existing_disk(ctx).expect("measure").expect("disk");
+        assert_eq!(size, Bytes(8));
+        assert!(allocated <= size);
+        std::fs::hard_link(&paths.cache, paths.cache.with_extension("other")).expect("link");
+        assert!(existing_disk(ctx).is_err());
+    }
 
     #[test]
     fn state_helpers() {

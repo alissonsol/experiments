@@ -1258,12 +1258,21 @@ host_fs_total, host_fs_free           (statvfs of runtime root filesystem)
 reserve      = max(20 GiB, 10% × host_fs_total, operator_override)
 committed    = vm/system.qcow2 virtual size + images + telemetry ceiling (20 GiB) + backups budget + temp (2 GiB)
                + fallback/evidence budget; each counted once (actual allocated where known)
-cache_disk   = min(operator_ceiling, host_fs_total − reserve − committed)   (≥ 2 × max_object + quarantine quota, else warning)
-inside guest: UFS on vdb; squid cache_dir aufs size = cache_disk_fs_usable × 0.90 − quarantine_quota (default 10% of cache_disk)
+resume       = reserve + 5% of reserve
+unpaid       = committed − allocated blocks already covered by each budget (capped per item)
+growth       = max(0, host_fs_free − resume − unpaid)
+cache_disk   = min(operator_ceiling, host_fs_total − reserve − committed, allocated_cache_blocks + growth)
+               (≥ 2 × max_object + quarantine quota, else warning)
+guest_store  = min(approved_disk, measured_UFS_size) × 0.90 − quarantine_quota (default 10% of approved_disk)
+               without a verified dedicated mount, cap the store at 25% of the system disk
 binding constraint = whichever term is minimal; shown in GUI
 ```
 
-Every 60 s the host checks `host_fs_free`. If free space falls below the reserve because of other writers: alarm, and guestd sets `store_miss deny all` (stop admission) through a `squid -k reconfigure`-free mechanism (an external ACL `vop_admission` that the aclhelper answers dynamically). Space is reclaimed by lowering `cache_swap_low/high` through the same include and reconfigure (scheduled, not immediate) and by deleting quarantine objects in LRU order. Admission resumes when free space ≥ reserve + 5% hysteresis. Cache disk growth: the operator approves a resize; `qemu-img resize`/`fallocate` while the VM runs, `growfs` in the guest.
+Every 60 s the host checks `host_fs_free`. Below the reserve it raises an alarm and suspends new admissions through the external `vop_admission` ACL. Guestd updates the ACL without reloading Squid. The controller retries until the guest confirms the requested state. Admission resumes at the higher threshold above.
+
+An approved new disk is preallocated before defining the VM. Growth of an existing disk waits for shutdown and a fresh free-space check. The guest checks the labeled UFS volume on `/dev/vtbd1`, grows it when necessary and mounts it at `/var/squid/cache`. The next guest configuration render uses the measured volume to size Squid.
+
+With caching enabled, `cache.mandatory` defaults to true. The guest checks Squid's active store, admission and disk read/write every 10 s. An absent, failed or expired check prevents Operational status. Cache failure alone leaves forwarding and inspection running under their usual policies.
 
 ### 18.2 Eligibility and privacy (CACHE-001/002/003) — `vop_cache.conf`
 

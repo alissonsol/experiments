@@ -111,6 +111,7 @@ pub struct HealthCollector {
     host: Arc<dyn HostOps>,
     clock: Arc<dyn Clock>,
     versions: tokio::sync::Mutex<Option<VersionCache>>,
+    cache: crate::cache_health::CacheHealth,
     ids_rules: Option<Arc<crate::ids_rules::IdsRules>>,
     squid_check: Option<Arc<crate::squid_check::SquidEffectiveCheck>>,
     clamd_limits: Option<Arc<crate::clamd_limits::ClamdLimitOverlay>>,
@@ -169,6 +170,7 @@ impl HealthCollector {
             host,
             clock,
             versions: tokio::sync::Mutex::new(None),
+            cache: crate::cache_health::CacheHealth::default(),
             ids_rules: None,
             squid_check: None,
             clamd_limits: None,
@@ -386,6 +388,11 @@ impl HealthCollector {
         futures::future::join_all(futs).await
     }
 
+    /// Refresh the independent storage check on a background task.
+    pub(crate) async fn refresh_cache(&self) {
+        self.cache.refresh(&self.cfg, self.runner.as_ref()).await;
+    }
+
     /// Collects the health report.
     pub async fn collect(&self) -> GuestHealth {
         let table = probes(&self.cfg);
@@ -454,6 +461,10 @@ impl HealthCollector {
             running: pf_enabled,
             detail: pf_detail,
         });
+        let squid = services
+            .iter()
+            .any(|s| s.name == GuestServiceName::Squid && s.running);
+        services.push(self.cache.report(squid));
         let disks = self
             .cfg
             .health
@@ -578,7 +589,7 @@ mod tests {
             Arc::new(FakeClock::at(9)),
         );
         let r = h.collect().await;
-        assert_eq!(r.services.len(), 10);
+        assert_eq!(r.services.len(), 11);
         assert!(r.is_running(GuestServiceName::Squid));
         assert_eq!(r.services[0].detail, "pid 42,43");
         assert_eq!(
@@ -586,7 +597,8 @@ mod tests {
             vec![
                 GuestServiceName::Clamd,
                 GuestServiceName::Freshclam,
-                GuestServiceName::SuricataPayload
+                GuestServiceName::SuricataPayload,
+                GuestServiceName::SquidCache,
             ]
         );
         assert!(
@@ -630,7 +642,8 @@ mod tests {
             h.collect()
                 .await
                 .services
-                .last()
+                .iter()
+                .find(|s| s.name == GuestServiceName::Pf)
                 .is_some_and(|s| s.detail.contains("timed out"))
         );
         assert!(format!("{h:?}").contains("HealthCollector"));

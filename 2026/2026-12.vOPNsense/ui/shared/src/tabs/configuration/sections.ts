@@ -90,9 +90,12 @@ export const FIELDS = {
     f('proxy.memory_cache', 'Memory cache', 'bytes'),
     f('proxy.hold_window', 'Inspection hold window', 'bytes'),
     f('cache.enabled', 'Disk cache', 'bool'),
+    f('cache.mandatory', 'Require caching', 'bool', {
+      help: 'When Disk cache is enabled, the appliance reports Degraded if caching fails. Proxy inspection continues. Only eligible responses from enrolled clients can be cached.',
+    }),
     f('cache.max_object', 'Maximum object size', 'bytes'),
     f('cache.reserve_override', 'Free-space reserve override', 'optional-bytes'),
-    f('cache.ceiling', 'Cache ceiling', 'optional-bytes'),
+    f('cache.ceiling', 'Cache ceiling', 'optional-bytes', { byteUnit: 'GiB' }),
     f('cache.quarantine_quota_pct', 'Quarantine quota (%)', 'number'),
   ],
   antivirus: [f('av.approved_limits', 'Approved limits', 'json'), f('av.alert_exceeds_max', 'Alert when limits exceed maximum', 'bool')],
@@ -106,7 +109,7 @@ export const FIELDS = {
     f('resources.vcpus', 'vCPUs', 'number', { help: 'New installations start with the physical core count minus two, between 4 and 12 vCPUs.' }),
     f('resources.memory', 'Memory', 'bytes', { byteUnit: 'GiB', help: 'Setup reserves 6 GiB for Ubuntu, limits the proposal to 8–32 GiB and rounds down to the nearest 0.5 GiB. Review antivirus limits after changing memory.' }),
     f('resources.system_disk', 'System disk', 'bytes', { byteUnit: 'GiB', help: 'The initial system disk is 40 GiB. Existing disks can only grow.' }),
-    f('resources.cache_disk', 'Cache disk', 'bytes', { byteUnit: 'GiB', help: 'At 0 GiB the cache can use up to a quarter of the system disk. A separate disk reserves its full size on the host at VM startup.' }),
+    f('resources.cache_disk', 'Cache disk', 'bytes', { byteUnit: 'GiB', help: 'At 0 GiB the cache can use up to a quarter of the system disk. A new disk reserves its full size on the host when you apply. Growth takes effect at VM startup.' }),
     f('resources.cpu_pinning', 'CPU pinning', 'json'),
     f('resources.hugepages', 'Huge pages', 'bool'),
   ],
@@ -372,13 +375,14 @@ function limitsRows(l: AvLimits): [string, string | null][] {
 }
 
 function proxyCacheExtras(ctx: ViewContext): HTMLElement {
-  const cap = resource(ctx.scope, ctx.store, () => ctx.api.cacheCapacity(), { topics: ['cache'] });
+  const cap = resource(ctx.scope, ctx.store, () => ctx.api.cacheCapacity(), { topics: ['cache', 'config'], refreshMs: 30_000 });
   return panel(
     'Cache capacity',
     loaded(ctx, cap, (c) => [
       kv([
         ['Squid cache_dir', val(fmtBytes(c.squid_cache_dir))],
-        ['Cache disk', val(fmtBytes(c.cache_disk))],
+        ['Safe disk maximum', val(fmtBytes(c.cache_disk))],
+        ['Proposed cache disk', val(fmtBytes(ctx.config.proposed()?.resources.cache_disk))],
         ['Quarantine quota', val(fmtBytes(c.quarantine_quota))],
         ['Reserve', `${fmtBytes(c.reserve) ?? ''} (${humanize(c.reserve_basis)})`],
         ['Committed', val(fmtBytes(c.committed))],
@@ -389,6 +393,35 @@ function proxyCacheExtras(ctx: ViewContext): HTMLElement {
       ]),
       c.warnings.length ? h('ul', { class: 'warnings' }, c.warnings.map((w) => h('li', null, humanize(w)))) : null,
     ]),
+    reactive(ctx.scope, (scope) => {
+      const c = cap.data.get();
+      const cfg = ctx.config.proposed();
+      const applied = ctx.config.applied.get();
+      const current = applied.value?.config;
+      if (!c?.admission_allowed || !Number.isSafeInteger(c.cache_disk) || cap.status.get() !== 'fresh' || cap.loading.get()
+        || !cfg?.cache.enabled || !current || applied.status !== 'fresh' || ctx.config.submitted.get() || ctx.config.saving.get()) return null;
+      const gib = Math.floor(c.cache_disk / 2 ** 30);
+      const bytes = gib * 2 ** 30;
+      if (bytes <= cfg.resources.cache_disk) return null;
+      // The controller computes capacity from the applied storage budgets.
+      if (cfg.cache.reserve_override !== current.cache.reserve_override || cfg.cache.ceiling !== current.cache.ceiling
+        || cfg.resources.system_disk !== current.resources.system_disk || cfg.telemetry.ceiling !== current.telemetry.ceiling) {
+        return h('p', { class: 'note' }, 'Apply or discard the changed storage limits before using the safe maximum.');
+      }
+      const draft = ctx.config.draft.get();
+      return actionButton({
+        label: `Use safe maximum (${gib} GiB)`,
+        notify: ctx.notify,
+        run: () => {
+          if (scope.disposed || cap.status.peek() !== 'fresh' || cap.data.peek() !== c || ctx.config.draft.peek() !== draft) {
+            throw new Error('Capacity or draft changed. Review the current proposal before using the maximum.');
+          }
+          return ctx.config.edit('resources.cache_disk', bytes);
+        },
+        onDone: () => ctx.notify.success(`Proposed a ${gib} GiB cache disk in the draft. Review the plan before applying.`),
+      });
+    }),
+    h('p', { class: 'note' }, 'Plan and apply the disk size, then restart the VM to mount the disk. After restart, set Cache ceiling to the disk size and apply it here to resize the Squid cache.'),
     actionButton({
       label: 'Purge cache',
       kind: 'danger',
@@ -804,7 +837,23 @@ function vmExtras(ctx: ViewContext): HTMLElement {
           ['Autostart', s.autostart ? 'yes' : 'no'],
         ]),
       ),
-      toolbar(act('start', 'Start'), act('stop', 'Stop'), act('restart', 'Restart'), act('force-stop', 'Force stop')),
+      toolbar(
+        act('start', 'Start'), act('stop', 'Stop'), act('restart', 'Restart'), act('force-stop', 'Force stop'),
+        actionButton({
+          label: 'Update cache agent and restart',
+          notify: ctx.notify,
+          run: async () => {
+            const ok = await confirmDialog({
+              title: 'Update guest cache support and restart the VM',
+              message: 'Install the guest agent and cache disk startup script from this release. LAN routing and protection will pause during the restart.',
+              danger: true,
+              phrase: PHRASES.update,
+            });
+            if (!ok) return null;
+            return ctx.api.vmAction('restart', { confirmation: PHRASES.update, update_cache_agent: true });
+          },
+        }),
+      ),
     ),
     panel('Other virtual machines', loaded(ctx, foreign, (r) => grid(['Name', 'Hypervisor', 'Running', 'Conflicts'], r.vms.map((x) => [x.name, x.hypervisor, x.running ? 'yes' : 'no', x.conflicts ? badge('conflict', 'conflict') : 'no']), 'Foreign VMs'))),
     panel('Console', loaded(ctx, tail, (t) => [h('pre', { class: 'console' }, t.lines.join('\n')), t.truncated ? h('p', { class: 'muted' }, 'Truncated.') : null])),

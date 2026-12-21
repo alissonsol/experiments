@@ -257,9 +257,11 @@ async fn mount_defaults(server: &MockServer) {
         .await;
     Mock::given(method("POST"))
         .and(path("/v1/cache/admission"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "state": "allow", "since": 0, "changed": true
-        })))
+        .respond_with(|request: &wiremock::Request| {
+            let mut reply: Value = request.body_json().expect("cache admission");
+            reply["changed"] = json!(true);
+            ResponseTemplate::new(200).set_body_json(reply)
+        })
         .mount(server)
         .await;
     Mock::given(wiremock::matchers::any())
@@ -1240,6 +1242,124 @@ async fn capacity_and_admission() {
     );
     let r = fx.call("GET", "/proxy/metrics", None).await;
     assert_eq!(r.status, 200, "{}", r.body);
+}
+
+#[tokio::test]
+async fn failed_admission_transitions_are_retried_and_hysteresis_is_reported() {
+    use proxy_ca_cache::cache::{admission_blocked, capacity_now, check_capacity};
+    let fx = fx().await;
+    mount_defaults(&fx.guest).await;
+    let ctx = fx.ctx();
+    let free = |gib| {
+        ctx.areas.proxy_ca_cache.set_fs_stats(Arc::new(
+            vop_host::storage::FakeFsStats::new().with("/srv/vopnsense", 1000_u64 << 30, gib << 30),
+        ));
+    };
+    free(600_u64);
+    check_capacity(ctx).await.expect("initial allow");
+    assert!(!admission_blocked(ctx));
+    let url = "/v1/cache/admission";
+    Mock::given(method("POST"))
+        .and(path(url))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fx.guest)
+        .await;
+    free(99);
+    assert!(check_capacity(ctx).await.is_err());
+    assert!(admission_blocked(ctx));
+    free(104);
+    assert!(!capacity_now(ctx).expect("capacity").admission_allowed);
+    check_capacity(ctx).await.expect("stop again");
+    assert!(admission_blocked(ctx));
+    free(105);
+    Mock::given(method("POST"))
+        .and(path(url))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"state":"stop", "since":0, "changed":false})),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fx.guest)
+        .await;
+    assert!(check_capacity(ctx).await.is_err());
+    assert!(admission_blocked(ctx));
+    check_capacity(ctx).await.expect("allow again");
+    assert!(!admission_blocked(ctx));
+    let pushes = fx.requests("POST", url).await;
+    let states: Vec<_> = pushes
+        .iter()
+        .map(|entry| entry["state"].as_str().expect("state"))
+        .collect();
+    assert_eq!(states, ["allow", "stop", "stop", "allow", "allow"]);
+}
+
+#[tokio::test]
+async fn capacity_follows_the_measured_mount_after_a_vm_restart() {
+    use proxy_ca_cache::cache::{capacity_now, observe_guest_disks};
+    use vop_contracts::guest::DiskUse;
+    use vopnsensed::areas::config_security::{pipeline::gather_facts, testing::RecordingPorts};
+    use vopnsensed::config_txn::SecretInputs;
+    let fx = fx_bare().await;
+    let ctx = fx.ctx();
+    let mut cfg = config();
+    cfg.resources.cache_disk = Bytes::from_gib(100);
+    apply_config(ctx, cfg.clone()).await;
+    ctx.areas
+        .proxy_ca_cache
+        .set_fs_stats(Arc::new(vop_host::storage::FakeFsStats::new().with(
+            "/srv/vopnsense",
+            1 << 40,
+            1 << 39,
+        )));
+    let grant = || {
+        ctx.areas
+            .config_security
+            .external_facts()
+            .cache_dir_mb
+            .expect("grant")
+    };
+    assert_eq!(
+        capacity_now(ctx).expect("capacity").squid_cache_dir,
+        Bytes::from_gib(10)
+    );
+    let mut h = vopnsensed::areas::config_security::testing::healthy(&[]);
+    h.disks = ["/", "/var/squid/cache"]
+        .map(|path| DiskUse {
+            mount: path.into(),
+            total: Bytes::from_gib(40),
+            used: Bytes::from_gib(5),
+        })
+        .to_vec();
+    assert_eq!(observe_guest_disks(ctx, Some(&h)), None);
+    assert_eq!(grant(), 10 * 1024);
+    h.disks[1].total = Bytes::from_gib(90);
+    // The render can race ahead of the first monitor callback.
+    let ports = RecordingPorts::default();
+    ports.set_health(Ok(h.clone()));
+    let rendered = gather_facts(
+        ctx,
+        &ctx.areas.config_security,
+        &ports,
+        &cfg,
+        &SecretInputs::new(),
+    )
+    .await
+    .expect("post-restart render");
+    assert_eq!(rendered.cache_dir_mb, Some(71 * 1024));
+    assert_eq!(
+        observe_guest_disks(ctx, Some(&h)),
+        Some(Bytes::from_gib(90))
+    );
+    assert_eq!(grant(), 71 * 1024);
+    assert_eq!(
+        capacity_now(ctx).expect("capacity").squid_cache_dir,
+        Bytes::from_gib(71)
+    );
+    observe_guest_disks(ctx, None);
+    assert_eq!(grant(), 10 * 1024);
 }
 
 // ------------------------------------------------------- quarantine/AV

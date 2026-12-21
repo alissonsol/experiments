@@ -61,7 +61,7 @@ vop-guestd enroll-serve --www <dir> --user <name>   (started by guestd only)
 
 | Method + path | Body | Response | Notes |
 |---|---|---|---|
-| `GET /v1/health` | – | `GuestHealth` | 10 services, including `pf`. Also pf state count, interface carrier and speed, disk use, versions. Probes run concurrently with a 700 ms timeout each. `opnsense_version` is the full core package version (`opnsense-version -v`, e.g. `26.7.11_1`; consumers derive the series with `vop_opnsense::compat::series` and match qualification records with `compat::opnsense_version_matches`), re-read when `/usr/local/opnsense/version/core` changes (in-place core update) or every 300 s without it. A running network Suricata with an empty or stub installed rule set is reported not running (see "Network IDS rule set"); otherwise its detail carries the rule count. |
+| `GET /v1/health` | – | `GuestHealth` | 11 checks, including `pf` and `squid_cache`. Also pf state count, interface carrier and speed, disk use, versions. Heartbeat probes run concurrently with a 700 ms timeout each. See “Cache” below for the independent storage check. `opnsense_version` is the full core package version (`opnsense-version -v`, e.g. `26.7.11_1`; consumers derive the series with `vop_opnsense::compat::series` and match qualification records with `compat::opnsense_version_matches`), re-read when `/usr/local/opnsense/version/core` changes (in-place core update) or every 300 s without it. A running network Suricata with an empty or stub installed rule set is reported not running (see "Network IDS rule set"); otherwise its detail carries the rule count. |
 | `POST /v1/config/apply` | `ConfigApply` | `ConfigApplyResult` | See "Config apply" below. |
 | `PUT /v1/aliases/{name}` | `AliasUpdate` | `AliasApplied` (local) | `{name}` must equal `body.name`. See "pf tables" below. |
 | `GET /v1/stream?resume=<Checkpoint::to_query()>` | – | `application/x-ndjson`, one `StreamRecord` per line | See "Stream" below. |
@@ -465,6 +465,20 @@ continues with the next line:
 
 ### Cache
 
+Every 10 seconds, a background task compares the active Squid manager
+`storedir` report against the path and capacity in `vop_cache.conf`.
+It rejects a read-only store. A child running as `squid` checks the
+admission ACL snapshot and the backing filesystem. It creates a private
+file in the initialized store, unlinks it immediately, then writes, syncs
+and reads back 16 random bytes through its open descriptor. The manager
+query and child each have a three-second timeout.
+
+Guest health reports `squid_cache` down if Squid is unavailable, a check
+fails or the last result is more than 25 seconds old. A cache failure
+leaves proxy and inspection health independent. This probe checks the
+store without inserting synthetic client objects. A real HTTP hit still
+requires an enrolled client and an eligible response.
+
 * **Inventory**: Squid `mgr:objects` is reconciled with the store, access
   and icapd logs. Disk-only objects (no method/URL line in `mgr:objects`)
   are joined to `store.log` on Squid's MD5 store key and are `Reusable`
@@ -731,10 +745,14 @@ are rejected. The default for every key is the OPNsense 26.x path. See
 ## rc.d
 
 `vop_guestd` also owns the dedicated cache disk (`/dev/vtbd1`, attached when
-`resources.cache_disk` is set). Before Squid starts it formats the disk when
-its first 16 MiB are readable and zero, checks and grows an existing UFS
-filesystem, and mounts it on `/var/squid/cache`. A disk with other content is
-left alone with a warning, and the store stays on the system disk. A full
+`resources.cache_disk` is set). Before Squid starts it formats a disk
+with no recognized filesystem and 16 MiB of readable zeroes at the start.
+It checks and grows an existing UFS filesystem labeled `vopcache`, mounts
+it on `/var/squid/cache` and initializes the configured Squid store there.
+It leaves other filesystems and failed checks alone with a warning. When
+the second disk is present, a cache directory on the parent filesystem
+fails the storage probe. Guests without a second disk can use a smaller
+store on the system disk. A full
 purge moves the content of `/var/squid/cache` into `.purge-<ms>` inside it
 (a mount point cannot be renamed) and deletes that in the background.
 

@@ -20,6 +20,7 @@
 //! * [`enroll_isolation`] runs the enrollment page in a confined,
 //!   unprivileged child process.
 
+pub mod cache_store;
 pub mod enroll_isolation;
 pub mod fake;
 pub mod icap_client;

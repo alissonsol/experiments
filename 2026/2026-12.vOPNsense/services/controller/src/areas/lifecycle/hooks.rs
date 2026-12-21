@@ -67,6 +67,10 @@ impl LifecycleHooks for Hooks {
         let ctx = self.ctx.upgrade().ok_or("the controller is stopping")?;
         let id = vm::identity(&ctx).ok_or("the VM is not defined")?;
         let root = ctx.runtime_root().ok_or("no runtime root")?;
+        // Activation has already checked and created these disks before boot.
+        if !super::admin_path::checked_by_running_activation(&ctx, cfg) {
+            crate::areas::proxy_ca_cache::cache::validate_cache_allocation(&ctx, cfg)?;
+        }
         // The definition names the cache disk: without its file the next
         // start of the VM fails. Growth waits for that start (bring_up).
         ctx.areas

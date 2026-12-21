@@ -71,7 +71,7 @@ export const DESIRED: T.DesiredConfig = {
   enrollment: { probe_host: 'enroll-probe.vopnsense.internal', managed_networks: [], probe_ttl_secs: 600, conflict_window_secs: 300, stale_after_secs: 86400, trust_fail_threshold: 3, trust_fail_window_secs: 600 },
   exclusions: { version: '1', entries: [], approved_at: null, approved_by: null },
   av: { approved_limits: null, alert_exceeds_max: true },
-  cache: { enabled: true, max_object: 1073741824, reserve_override: null, ceiling: null, quarantine_quota_pct: 5 },
+  cache: { enabled: true, mandatory: true, max_object: 1073741824, reserve_override: null, ceiling: null, quarantine_quota_pct: 5 },
   telemetry: { retention_days: 30, ceiling: 21474836480 },
   updates: { phased: true, check_interval_hours: 24 },
   failure: { policy: 'fail_closed', disclosures_acknowledged: [], acknowledged_at: null, acknowledged_by: null },

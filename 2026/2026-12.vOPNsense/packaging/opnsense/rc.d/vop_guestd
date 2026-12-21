@@ -145,12 +145,16 @@ vop_cache_disk()
 	fi
 	_fs=$(fstyp "${vop_guestd_cache_disk}" 2>/dev/null)
 	if [ "${_fs}" = "ufs" ]; then
+		if [ "$(fstyp -l "${vop_guestd_cache_disk}" 2>/dev/null)" != "ufs vopcache" ]; then
+			warn "unrecognized UFS volume: leaving the cache disk untouched"
+			return 1
+		fi
 		if fsck_ffs -p "${vop_guestd_cache_disk}" >/dev/null 2>&1; then
 			# Fails when the disk was not enlarged.
 			growfs -y "${vop_guestd_cache_disk}" >/dev/null 2>&1
 		else
-			warn "cache filesystem damaged: creating an empty one"
-			_fs=""
+			warn "cache filesystem check failed: retaining it for recovery"
+			return 1
 		fi
 	elif [ -n "${_fs}" ] || ! vop_blank_disk "${vop_guestd_cache_disk}"; then
 		warn "${vop_guestd_cache_disk} holds unknown data: not used for the cache"
@@ -169,6 +173,13 @@ vop_cache_disk()
 	if id squid >/dev/null 2>&1; then
 		chown squid:squid "${vop_guestd_cache_mount}"
 		chmod 0750 "${vop_guestd_cache_mount}"
+		# An existing guest already has its certificates and cache include.
+		# The new mount hides the old cache tree. Initialize the configured
+		# store before Squid starts without clearing any existing objects.
+		if [ -x /usr/local/sbin/squid ] && [ -s /usr/local/etc/squid/vop_cache.conf ] &&
+		    [ -s /usr/local/etc/squid/squid.conf ] && ! pgrep -x squid >/dev/null 2>&1; then
+			/usr/local/sbin/squid -z -N >/dev/null 2>&1 || warn "Squid cache initialization pending"
+		fi
 	fi
 	return 0
 }

@@ -17,7 +17,7 @@
 //! * [`plan_quarantine_reclaim`] picks quarantine items in LRU order.
 
 use serde::{Deserialize, Serialize};
-use vop_contracts::guest::{CacheAdmission, CacheAdmissionState};
+use vop_contracts::guest::{CacheAdmission, CacheAdmissionState, DiskUse};
 use vop_domain::cache::{
     BindingConstraint, CapacityInputs, CapacityReport, CapacityWarning, QuarantineItem,
     QuarantineState, admission_allowed, compute_capacity, resume_threshold,
@@ -85,6 +85,54 @@ pub fn plan(cache: &CacheCfg, telemetry: &TelemetryCfg, host: &HostStorageFacts)
     compute_capacity(&capacity_inputs(cache, telemetry, host))
 }
 
+/// A new raw disk is fully preallocated. The total-based plan alone can
+/// exceed what is free now when unrelated files share the volume. Credit
+/// the already allocated blocks of the cache and the paid part of each
+/// commitment once, leaving the admission resume threshold untouched.
+pub fn limit_to_host_space(
+    mut report: CapacityReport,
+    cache: &CacheCfg,
+    allocated: Bytes,
+    paid: Bytes,
+) -> CapacityReport {
+    let growth = report
+        .host_fs_free
+        .saturating_sub(report.resume_threshold)
+        .saturating_sub(report.committed.saturating_sub(paid));
+    report.host_available = report.host_available.min(allocated.saturating_add(growth));
+    if report.host_available >= report.cache_disk {
+        return report;
+    }
+    report.binding = BindingConstraint::HostCapacity;
+    report.cache_disk = report.host_available;
+    let sizing = guest_store_sizing(report.cache_disk, None, cache.quarantine_quota_pct);
+    report.quarantine_quota = sizing.quarantine_quota;
+    report.squid_cache_dir = sizing.cache_dir_bytes;
+    let minimum = cache
+        .max_object
+        .saturating_add(cache.max_object)
+        .saturating_add(report.quarantine_quota);
+    for (warn, reason) in [
+        (
+            report.cache_disk == Bytes::ZERO,
+            CapacityWarning::NoCapacity,
+        ),
+        (
+            report.cache_disk < minimum,
+            CapacityWarning::BelowTwiceMaxObject,
+        ),
+        (
+            report.squid_cache_dir < cache.max_object,
+            CapacityWarning::MaxObjectExceedsStore,
+        ),
+    ] {
+        if warn && !report.warnings.contains(&reason) {
+            report.warnings.push(reason);
+        }
+    }
+    report
+}
+
 /// Share of the system disk a store without a dedicated cache disk may use
 /// (percent). The rest holds OPNsense, its logs, the signatures, the IDS
 /// rules and the quarantine; a full root filesystem stops the firewall.
@@ -101,15 +149,51 @@ pub fn guest_disk_limit(cache: &CacheCfg, cache_disk: Bytes, system_disk: Bytes)
     }
 }
 
+/// A statvfs sample for the cache path also succeeds when its mount is
+/// missing. The current guest protocol reports totals and usage, not device
+/// IDs. Equal totals are ambiguous, so never grant extra space from them.
+pub fn dedicated_filesystem(disks: &[DiskUse]) -> Option<Bytes> {
+    let total = |mount: &str| {
+        let mut matches = disks.iter().filter(|d| d.mount == mount);
+        let d = matches.next()?;
+        (matches.next().is_none() && d.total > Bytes::ZERO && d.used <= d.total).then_some(d.total)
+    };
+    let root = total("/")?;
+    let store = total(crate::squid_cache_conf::CACHE_MOUNT)?;
+    (root != store).then_some(store)
+}
+
+/// Clamp to the running guest as well as the proposed disk. During a disk
+/// change the VM can still be using the old store until its next start.
+pub fn mounted_store_limit(
+    cache: &CacheCfg,
+    cache_disk: Bytes,
+    system_disk: Bytes,
+    dedicated: Option<Bytes>,
+) -> Bytes {
+    let system_limit = system_disk.percent(SYSTEM_DISK_STORE_PCT);
+    if cache_disk == Bytes::ZERO {
+        return system_limit;
+    }
+    let granted =
+        guest_store_sizing(cache_disk, dedicated, cache.quarantine_quota_pct).cache_dir_bytes;
+    if dedicated.is_some() {
+        granted
+    } else {
+        granted.min(system_limit)
+    }
+}
+
 /// Limits the store of `report`, which the host capacity allows, to the
-/// guest disk that really holds it ([`guest_disk_limit`]).
+/// guest disk currently available ([`mounted_store_limit`]).
 pub fn limit_to_guest_disk(
     mut report: CapacityReport,
     cache: &CacheCfg,
     cache_disk: Bytes,
     system_disk: Bytes,
+    dedicated: Option<Bytes>,
 ) -> CapacityReport {
-    let limit = guest_disk_limit(cache, cache_disk, system_disk);
+    let limit = mounted_store_limit(cache, cache_disk, system_disk, dedicated);
     report.squid_cache_dir = report.squid_cache_dir.min(limit);
     let w = CapacityWarning::MaxObjectExceedsStore;
     if cache.max_object > report.squid_cache_dir && !report.warnings.contains(&w) {
@@ -443,7 +527,7 @@ mod tests {
         let system = Bytes::from_gib(40);
         assert!(big().squid_cache_dir > Bytes::from_gib(1000));
         // No cache disk: a quarter of the system disk.
-        let r = limit_to_guest_disk(big(), &cache, Bytes::ZERO, system);
+        let r = limit_to_guest_disk(big(), &cache, Bytes::ZERO, system, None);
         assert_eq!(r.squid_cache_dir, Bytes::from_gib(10));
         assert_eq!(
             r.warnings
@@ -453,16 +537,68 @@ mod tests {
             1
         );
         // A cache disk: 90 % less the quarantine quota (10 %).
-        let r = limit_to_guest_disk(big(), &cache, Bytes::from_gib(100), system);
+        let disk = Bytes::from_gib(100);
+        let r = limit_to_guest_disk(big(), &cache, disk, system, Some(disk));
         assert_eq!(r.squid_cache_dir, Bytes::from_gib(80));
         assert!(!r.warnings.contains(&CapacityWarning::MaxObjectExceedsStore));
         // The host capacity still limits it.
         let small = plan(&cache, &telemetry, &host(200, 190));
         let allowed = small.squid_cache_dir;
-        let r = limit_to_guest_disk(small, &cache, Bytes::from_gib(4000), system);
+        let large = Bytes::from_gib(4000);
+        let r = limit_to_guest_disk(small, &cache, large, system, Some(large));
         assert_eq!(r.squid_cache_dir, allowed);
     }
 
+    #[test]
+    fn mounting_a_dedicated_disk_requires_distinct_valid_measurements() {
+        let root = DiskUse {
+            mount: "/".into(),
+            total: Bytes::from_gib(40),
+            used: Bytes::from_gib(5),
+        };
+        let mut store = DiskUse {
+            mount: crate::squid_cache_conf::CACHE_MOUNT.into(),
+            ..root.clone()
+        };
+        assert_eq!(dedicated_filesystem(&[]), None);
+        assert_eq!(dedicated_filesystem(std::slice::from_ref(&store)), None);
+        // The cache directory exists on the root volume before mounting.
+        assert_eq!(dedicated_filesystem(&[root.clone(), store.clone()]), None);
+        store.total = Bytes::from_gib(96);
+        assert_eq!(
+            dedicated_filesystem(&[store.clone(), root.clone()]),
+            Some(store.total)
+        );
+        assert_eq!(
+            dedicated_filesystem(&[root.clone(), store.clone(), store.clone()]),
+            None
+        );
+        store.used = Bytes::from_gib(97);
+        assert_eq!(dedicated_filesystem(&[root, store]), None);
+    }
+
+    #[test]
+    fn a_requested_cache_disk_does_not_enlarge_the_store_until_mounted() {
+        let cfg = CacheCfg::default();
+        let disk = Bytes::from_gib(100);
+        let system = Bytes::from_gib(40);
+        let grant = |raw, mounted| mounted_store_limit(&cfg, raw, system, mounted);
+        assert_eq!(grant(disk, None), Bytes::from_gib(10));
+        assert_eq!(grant(Bytes::from_gib(5), None), Bytes::from_gib(4));
+        let usable = Bytes::from_gib(96);
+        let actual = usable.percent(90).saturating_sub(disk.percent(10));
+        assert_eq!(grant(disk, Some(usable)), actual);
+        assert_eq!(grant(Bytes::ZERO, Some(usable)), Bytes::from_gib(10));
+        // Once allocated the raw disk itself takes up host space. Lower
+        // free space gates admission, without shrinking the mounted store.
+        for free in [0, 60, 600] {
+            let r = plan(&cfg, &TelemetryCfg::default(), &host(1000, free));
+            assert_eq!(
+                limit_to_guest_disk(r, &cfg, disk, system, Some(usable)).squid_cache_dir,
+                actual
+            );
+        }
+    }
     fn host(total_gib: u64, free_gib: u64) -> HostStorageFacts {
         HostStorageFacts {
             fs_total: Bytes::from_gib(total_gib),
@@ -492,6 +628,46 @@ mod tests {
         );
         assert_eq!(i.temp, TEMP_BUDGET);
         assert_eq!(i.max_object.get(), 34_359_738_368);
+    }
+
+    #[test]
+    fn live_space_reserves_unpaid_commitments_and_credits_the_existing_raw_disk() {
+        let cache = CacheCfg::default();
+        let grant = |free, disk, paid| {
+            limit_to_host_space(
+                plan(&cache, &TelemetryCfg::default(), &host(1000, free)),
+                &cache,
+                Bytes::from_gib(disk),
+                Bytes::from_gib(paid),
+            )
+        };
+        // 105 GiB to resume, 80 GiB committed of which 20 is paid.
+        let r = grant(265, 0, 20);
+        assert_eq!(r.cache_disk, Bytes::from_gib(100));
+        assert_eq!(r.quarantine_quota, Bytes::from_gib(10));
+        assert_eq!(r.squid_cache_dir, Bytes::from_gib(80));
+        assert_eq!(grant(165, 100, 20).cache_disk, r.cache_disk);
+        assert_eq!(grant(0, 100, 20).cache_disk, r.cache_disk);
+        assert_eq!(grant(265, 0, 0).cache_disk, Bytes::from_gib(80));
+        assert_eq!(grant(165, 0, 20).cache_disk, Bytes::ZERO);
+        assert!(
+            grant(160, 0, 20)
+                .warnings
+                .contains(&CapacityWarning::NoCapacity)
+        );
+        assert_eq!(grant(1000, 0, 80).cache_disk, Bytes::from_gib(820));
+        let capped = CacheCfg {
+            ceiling: Some(Bytes::from_gib(70)),
+            ..cache
+        };
+        let r = limit_to_host_space(
+            plan(&capped, &TelemetryCfg::default(), &host(1000, 265)),
+            &capped,
+            Bytes::ZERO,
+            Bytes::ZERO,
+        );
+        assert_eq!(r.cache_disk, Bytes::from_gib(70));
+        assert_eq!(r.host_available, Bytes::from_gib(80));
     }
 
     #[test]

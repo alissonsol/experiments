@@ -21,7 +21,8 @@ reserve_basis: ReserveBasis,
  */
 committed: Bytes, 
 /**
- * `host_fs_total − reserve − committed` (saturating).
+ * Host budget after reserves and commitments. The controller also
+ * limits new growth to free space above the resume threshold.
  */
 host_available: Bytes, 
 /**
@@ -33,7 +34,8 @@ cache_disk: Bytes,
  */
 quarantine_quota: Bytes, 
 /**
- * Squid `cache_dir` size: `cache_disk × 0.90 − quarantine_quota`.
+ * Squid store budget after filesystem and quarantine reserves,
+ * capped by the storage currently available to the guest.
  */
 squid_cache_dir: Bytes, 
 /**
@@ -41,7 +43,7 @@ squid_cache_dir: Bytes,
  */
 binding: BindingConstraint, 
 /**
- * New admissions allowed now (`host_fs_free ≥ reserve`).
+ * New admissions allowed now, including any active resume threshold.
  */
 admission_allowed: boolean, 
 /**
