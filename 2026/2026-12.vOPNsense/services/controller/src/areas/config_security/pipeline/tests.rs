@@ -14,6 +14,84 @@ fn d(path: &str, before: Option<&str>, after: Option<&str>) -> ConfigDiff {
     }
 }
 
+#[tokio::test]
+async fn activation_cicap_requires_fresh_health_after_a_single_targeted_restart() {
+    use crate::areas::config_security::testing::{RecordingPorts, healthy};
+    use GuestServiceName::{CIcap, Clamd};
+    let ports = Arc::new(RecordingPorts::default());
+    let cx = StepCx::detached(vop_domain::ids::OperationId::new());
+    let step = ActivationCicap {
+        ports: ports.clone(),
+        poll: std::time::Duration::ZERO,
+    };
+    ports.set_health(Ok(healthy(&[Clamd, CIcap])));
+    step.run(&cx).await.expect("already healthy");
+    assert_eq!(ports.calls(), ["guest-health"]);
+
+    ports.reset();
+    ports.set_health(Ok(healthy(&[Clamd])));
+    let recover = async {
+        while ports.rec.lock().applies.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        ports.set_health(Ok(healthy(&[Clamd, CIcap])));
+    };
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        tokio::join!(step.run(&cx), recover)
+    })
+    .await
+    .expect("restart");
+    result.expect("rechecked after restart");
+    assert_eq!(
+        ports.calls(),
+        [
+            "guest-health",
+            "guest-health",
+            "guest-reload",
+            "guest-health"
+        ]
+    );
+    assert_eq!(
+        ports.rec.lock().applies,
+        [ConfigApply {
+            sections: vec![],
+            reloads: vec![vop_malware::cicap_conf::cicap_reload()],
+        }]
+    );
+
+    ports.reset();
+    let mut bad = healthy(&[Clamd, CIcap]);
+    bad.services[1].running = false;
+    bad.services[1].detail = "unverified\nprocess".into();
+    ports.set_health(Ok(bad));
+    let err = step.run(&cx).await.expect_err("still down");
+    assert!(err.0.contains("CIcap: unverifiedprocess"), "{err:?}");
+    assert_eq!(ports.rec.lock().applies.len(), 1);
+    ports.reset();
+    ports.reject_once("guest-reload");
+    assert!(
+        step.run(&cx)
+            .await
+            .expect_err("rejected")
+            .0
+            .contains("restart failed")
+    );
+    ports.reset();
+    ports.set_health(Ok(healthy(&[CIcap])));
+    assert!(
+        step.run(&cx)
+            .await
+            .expect_err("missing scanner")
+            .0
+            .contains("Clamd")
+    );
+    let mut bad = healthy(&[Clamd]);
+    bad.pf_enabled = false;
+    ports.set_health(Ok(bad));
+    assert!(step.run(&cx).await.expect_err("pf").0.contains("pf"));
+    assert!(ports.rec.lock().applies.is_empty());
+}
+
 #[test]
 fn only_the_opted_in_host_depends_on_the_untagged_lan_prefix_and_gateway() {
     let mut cfg = crate::testkit::valid_config();

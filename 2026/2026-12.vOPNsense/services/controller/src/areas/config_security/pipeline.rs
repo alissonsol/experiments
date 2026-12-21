@@ -613,6 +613,21 @@ impl ApplyPipeline for VopPipeline {
             steps.push(Box::new(GuestConfig { run: run.clone() }));
             steps.push(Box::new(GuestFiles { run: run.clone() }));
             steps.push(Box::new(ServiceReloads { run: run.clone() }));
+        }
+        // A reused disk can have identical section digests, even for an
+        // empty diff. They say nothing about this boot's antivirus engine.
+        if in_activation
+            && input.target.av.approved_limits.is_some()
+            && !run
+                .reloads
+                .contains(&vop_malware::cicap_conf::cicap_reload())
+        {
+            steps.push(Box::new(ActivationCicap {
+                ports: run.ports.clone(),
+                poll: std::time::Duration::from_secs(2),
+            }));
+        }
+        if s.guest {
             steps.push(Box::new(EnrollmentAliases { run: run.clone() }));
             steps.push(Box::new(FallbackProfile { run: run.clone() }));
             steps.push(Box::new(Verify { run: run.clone() }));
@@ -1313,6 +1328,90 @@ impl OpStep for ServiceReloads {
     fn undoable(&self) -> bool {
         true
     }
+    async fn undo(&self, _cx: &StepCx) -> Result<(), StepError> {
+        Ok(())
+    }
+}
+
+/// c-icap can start before clamd opens its socket and keep an unusable
+/// scanner. The guest reports it down until that process passes its AV
+/// self-check. Give the guest a chance to finish, then use the existing
+/// overlay-aware restart once with clamd up. Never accept a restart result
+/// in place of a fresh health report.
+struct ActivationCicap {
+    ports: Arc<dyn ApplyPorts>,
+    poll: std::time::Duration,
+}
+
+#[async_trait]
+impl OpStep for ActivationCicap {
+    fn name(&self) -> String {
+        "activation-cicap".into()
+    }
+
+    async fn run(&self, cx: &StepCx) -> Result<(), StepError> {
+        use GuestServiceName::{CIcap, Clamd};
+        const POLLS: u8 = 15;
+        let mut restarted = false;
+        let mut remaining = POLLS;
+        loop {
+            if cx.is_cancelled() {
+                return Err(StepError::new("c-icap readiness check cancelled"));
+            }
+            let health = self.ports.guest_health().await.map_err(port_err)?;
+            if !health.pf_enabled {
+                return Err(StepError::new("pf is not enabled in the guest"));
+            }
+            let clamd = health.is_running(Clamd);
+            if clamd && health.is_running(CIcap) {
+                cx.note_step(if restarted {
+                    "c-icap passed its antivirus self-check after a restart"
+                } else {
+                    "clamd and c-icap ready"
+                });
+                return Ok(());
+            }
+            if remaining == 0 {
+                let missing = if clamd { CIcap } else { Clamd };
+                let detail = health
+                    .services
+                    .iter()
+                    .find(|s| s.name == missing)
+                    .map(|s| s.detail.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("not reported ready");
+                let detail: String = detail
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(240)
+                    .collect();
+                return Err(StepError::new(format!(
+                    "activation antivirus check failed for {missing:?}: {detail}"
+                )));
+            }
+            if !restarted && remaining < POLLS && clamd {
+                cx.report("restarting c-icap to verify its antivirus engine after guest boot");
+                let body = ConfigApply {
+                    sections: Vec::new(),
+                    reloads: vec![vop_malware::cicap_conf::cicap_reload()],
+                };
+                let result = self.ports.guest_apply(&body).await.map_err(port_err)?;
+                check_apply("activation c-icap restart", &result)?;
+                restarted = true;
+                remaining = POLLS;
+            } else if !restarted {
+                cx.report("waiting for clamd and the c-icap antivirus self-check");
+            }
+            remaining -= 1;
+            tokio::time::sleep(self.poll).await;
+        }
+    }
+
+    // No configuration was changed. Activation shuts the VM down on rollback.
+    fn undoable(&self) -> bool {
+        true
+    }
+
     async fn undo(&self, _cx: &StepCx) -> Result<(), StepError> {
         Ok(())
     }
