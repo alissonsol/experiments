@@ -227,13 +227,15 @@ test_guest_bundle_layout_matches_first_boot() {
   printf '#!/bin/sh\n' > "$b/vop-guestd"
   printf '#!/bin/sh\n' > "$b/vop-icapd"
   mapfile -d '' pkg < <(find "$PROJECT/packaging/opnsense" -type f ! -name README.md ! -name BUILD.bazel -print0 | LC_ALL=C sort -z)
-  bash "$script" "$out" 1.2.3 15.0-RELEASE 15 -- "$b/vop-guestd" "$b/vop-icapd" -- "${pkg[@]}" \
+  (umask 002; bash "$script" "$out" 1.2.3 15.0-RELEASE 15 -- "$b/vop-guestd" "$b/vop-icapd" -- "${pkg[@]}") \
     || fail "guest_bundle.sh failed"
   local top
   top="$(zstd -dc "$out" | tar -tf - | cut -d/ -f1 | sort -u)"
   assert_eq "$top" "vop-guest-1.2.3" "single top-level directory"
   mkdir -p "$TEST_TMP/install"
-  zstd -dc "$out" | tar -xf - --strip-components 1 -C "$TEST_TMP/install"
+  zstd -dc "$out" | tar -xpf - --strip-components 1 -C "$TEST_TMP/install"
+  assert_eq "$(stat -c %a "$TEST_TMP/install/bin")" "755" "private to the installing administrator for writes"
+  assert_eq "$(stat -c %a "$TEST_TMP/install/SHA256SUMS")" "644" "manifest must remain read-only to the group"
   [[ -x "$TEST_TMP/install/bin/vop-guestd" ]] || fail "bin/vop-guestd"
   [[ -x "$TEST_TMP/install/bin/vop-icapd" ]] || fail "bin/vop-icapd"
   [[ -x "$TEST_TMP/install/rc.d/vop_guestd" ]] || fail "rc.d/vop_guestd"

@@ -8,6 +8,9 @@
 #
 # Usage: guest_bundle.sh OUT VERSION FREEBSD_RELEASE FREEBSD_MAJOR -- BIN... -- PACKAGING_FILE...
 set -euo pipefail
+# First boot extracts the archive as root. Keep the installed agent path
+# and its integrity manifest independent of the build user's group mask.
+umask 022
 
 out="$1" version="$2" release="$3" major="$4"
 shift 4

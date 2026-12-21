@@ -1212,8 +1212,19 @@ fn cache_agent_commands<'a>(
 ) -> Vec<(&'static str, &'a str)> {
     vec![
         (
+            "check cache agent parent directories",
+            r#"dir_ok() { [ ! -L "$1" ] && case $(stat -f '%u:%Op' "$1") in 0:407[0145][0145]) :;; *) false;; esac; }; base=/usr/local/vopnsense && bin=$base/bin/vop-guestd && rc=/usr/local/etc/rc.d/vop_guestd && (for d in /usr /usr/local /usr/local/etc /usr/local/etc/rc.d; do dir_ok "$d" || exit 1; done)"#,
+        ),
+        // Older bundles inherited umask 002. Tighten only the exact
+        // root:wheel modes from those archives. Check each parent before
+        // descending and recheck the result with the normal guards.
+        (
+            "prepare legacy bundle permissions check",
+            r#"harden() { [ ! -L "$1" ] && if [ "$(stat -f '%u:%g:%Op' "$1")" = "0:0:$2" ]; then { [ "$2" != 100664 ] || [ "$(stat -f %l "$1")" = 1 ]; } && chmod -h "$3" "$1"; fi; }"#,
+        ),
+        (
             "check cache agent installation directories",
-            r#"base=/usr/local/vopnsense && bin=$base/bin/vop-guestd && rc=/usr/local/etc/rc.d/vop_guestd && (for d in /usr /usr/local "$base" "$base/bin" /usr/local/etc /usr/local/etc/rc.d; do [ ! -L "$d" ] || exit 1; case $(stat -f '%u:%Op' "$d") in 0:407[0145][0145]) :;; *) exit 1;; esac; done)"#,
+            r#"harden "$base" 40775 0755 && dir_ok "$base" && harden "$base/bin" 40775 0755 && dir_ok "$base/bin""#,
         ),
         (
             "check installed cache agent files",
@@ -1231,7 +1242,7 @@ fn cache_agent_commands<'a>(
         ),
         (
             "refuse locally modified guest agent or rc script",
-            r#"stamp=$base/.cache-agent.sha256 && if [ -e "$stamp" ] || [ -L "$stamp" ]; then safe "$stamp" && cmp -s old "$stamp"; else safe "$base/SHA256SUMS" && grep -Fx -f old "$base/SHA256SUMS" | cmp -s - old; fi"#,
+            r#"stamp=$base/.cache-agent.sha256 && if [ -e "$stamp" ] || [ -L "$stamp" ]; then safe "$stamp" && cmp -s old "$stamp"; else m=$base/SHA256SUMS && harden "$m" 100664 0644 && safe "$m" && grep -Fx -f old "$m" | cmp -s - old; fi"#,
         ),
         ("check running FreeBSD ABI", abi),
         ("fetch pinned cache agent bundle", fetch),
@@ -1608,6 +1619,52 @@ mod tests {
         assert!(!auto.transcript().render().contains("agent-backup."));
         drop(auto);
         fake.await.unwrap();
+    }
+
+    #[test]
+    fn cache_agent_hardens_only_legacy_root_wheel_entries() {
+        // Run the actual guard with FreeBSD stat/chmod stubs. No test
+        // needs real root ownership or permission to change a system file.
+        let commands = cache_agent_commands("", "", "");
+        let (_, harden) = commands
+            .iter()
+            .find(|(_, cmd)| cmd.starts_with("harden()"))
+            .unwrap();
+        let script = format!(
+            r#"stat() {{ if [ "$2" = %l ]; then echo "$links"; else echo "$mode"; fi; }}
+chmod() {{ [ "$1" = -h ] && [ "$3" = "$target" ] && echo "$2"; }}
+{harden}
+harden "$target" "$old" "$new"
+"#
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        for (old, new) in [("40775", "0755"), ("100664", "0644")] {
+            for (mode, symlink, links, changed) in [
+                (format!("0:0:{old}"), false, "1", true),
+                (format!("0:1:{old}"), false, "1", false),
+                (format!("1:0:{old}"), false, "1", false),
+                (format!("0:0:{old}"), true, "1", false),
+                ("0:0:40777".to_owned(), false, "1", false),
+                ("0:0:100664".to_owned(), false, "2", false),
+            ] {
+                let out = std::process::Command::new("sh")
+                    .args(["-c", &script])
+                    .env("mode", &mode)
+                    .env("target", if symlink { &link } else { dir.path() })
+                    .env("links", links)
+                    .env("old", old)
+                    .env("new", new)
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8(out.stdout).unwrap().trim(),
+                    if changed { new } else { "" },
+                    "{mode}, symlink={symlink}, links={links}"
+                );
+            }
+        }
     }
 
     #[test]
