@@ -446,17 +446,16 @@ impl Harness {
             .collect()
     }
 
-    pub fn transactions(&self) -> Vec<vop_domain::events::ProxyTransaction> {
-        self.events()
-            .into_iter()
-            .filter_map(|e| {
-                if let IcapdEvent::Transaction(t) = e {
-                    Some(t)
-                } else {
-                    None
-                }
-            })
-            .collect()
+    /// The client can receive the final chunk before the server publishes
+    /// the transaction. Use only for the first exchange in a fresh harness.
+    pub async fn first_transaction(&self) -> vop_domain::events::ProxyTransaction {
+        let event = self
+            .wait_event(|e| matches!(e, IcapdEvent::Transaction(_)))
+            .await;
+        let IcapdEvent::Transaction(t) = event else {
+            unreachable!()
+        };
+        t
     }
 
     /// One request to the control socket (HTTP/1.1, connection close).

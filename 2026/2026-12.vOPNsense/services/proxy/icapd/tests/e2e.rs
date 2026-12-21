@@ -105,10 +105,10 @@ async fn clean_exchange_streams_with_preview_records_verdict_and_pcap() {
     assert!(r.http.starts_with("HTTP/1.1 200 OK"), "{}", r.http);
     assert_eq!(r.body, data);
     assert_eq!(h.running.engine.pending(), 0);
-    let t = h.transactions();
-    assert_eq!(t.last().unwrap().result, ProxyResult::Miss);
-    assert_eq!(t.last().unwrap().outcome, InspectionOutcome::Clean);
-    assert_eq!(t.last().unwrap().bytes_to_client, Bytes(100_000));
+    let t = h.first_transaction().await;
+    assert_eq!(t.result, ProxyResult::Miss);
+    assert_eq!(t.outcome, InspectionOutcome::Clean);
+    assert_eq!(t.bytes_to_client, Bytes(100_000));
     // Verdict bound to the versions.
     let v = h.wait_event(|e| matches!(e, IcapdEvent::Verdict(_))).await;
     let IcapdEvent::Verdict(ObjectVerdict {
@@ -195,6 +195,7 @@ async fn ids_mode_alerts_and_delivers() {
     let r = c.read_resp().await;
     assert!(r.complete);
     assert_eq!(r.body, data);
+    let t = h.first_transaction().await;
     let s = h.security();
     let a = s
         .iter()
@@ -204,7 +205,7 @@ async fn ids_mode_alerts_and_delivers() {
     assert_eq!(a.request_id.as_deref(), Some(x.txid.as_str()));
     assert_eq!(a.src.unwrap().to_string(), "192.168.1.20:40002");
     assert_eq!(
-        h.transactions().last().unwrap().outcome,
+        t.outcome,
         InspectionOutcome::Alerted {
             sid: SID_BODY,
             rev: 1
@@ -1046,8 +1047,7 @@ async fn untrusted_txid_variant_still_correlates_without_being_the_key() {
         0,
         "RESPMOD found the REQMOD state"
     );
-    let t = h.transactions();
-    let t = t.last().unwrap();
+    let t = h.first_transaction().await;
     assert!(
         t.txid.starts_with("d-") && t.txid != x.txid,
         "scoped, derived key"
@@ -1077,8 +1077,7 @@ async fn shipped_include_header_set_replays_the_real_client_port() {
         0,
         "RESPMOD found the REQMOD state"
     );
-    let t = h.transactions();
-    let t = t.last().unwrap();
+    let t = h.first_transaction().await;
     // Without Squid's own %>p the id is not trusted as the key ...
     assert!(t.txid.starts_with("d-") && t.txid != x.txid, "{}", t.txid);
     assert_eq!(t.client_addr.unwrap().to_string(), "192.168.1.20");
@@ -1203,8 +1202,9 @@ async fn eve_http_record_ends_the_hold_without_flow_record() {
         t0.elapsed() < Duration::from_millis(2500),
         "did not wait for the deadline"
     );
-    let t = h.transactions();
-    assert_eq!(t.last().unwrap().outcome, InspectionOutcome::Clean);
+    let t = h.first_transaction().await;
+    assert_eq!(t.txid, x.txid);
+    assert_eq!(t.outcome, InspectionOutcome::Clean);
     h.wait_event(|e| matches!(e, IcapdEvent::Verdict(_))).await;
     // A blocking alert still terminates (the http marker never releases it).
     let y = Exchange::get(94, "http://plain.example/evil2");
