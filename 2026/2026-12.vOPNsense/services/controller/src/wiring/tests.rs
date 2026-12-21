@@ -324,7 +324,10 @@ async fn recovered_guest_trust_waits_for_reconnection_without_failed_operations(
     let server = guest(echo.clone()).await;
     Mock::given(method("PUT"))
         .and(path(gp::ENROLL_PAGE))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(vop_contracts::guest::GuestEnrollPageStatus::default()),
+        )
         .mount(&server)
         .await;
     connect(&ctx, &server);
