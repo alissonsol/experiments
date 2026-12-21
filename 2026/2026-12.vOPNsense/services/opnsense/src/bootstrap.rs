@@ -190,8 +190,8 @@ pub enum BootstrapError {
         /// Exit status.
         status: i32,
     },
-    /// A checked offline IDS provisioning command failed.
-    #[error("offline IDS rules: {step} failed (status {status})")]
+    /// A checked offline security content provisioning command failed.
+    #[error("offline security content: {step} failed (status {status})")]
     SecurityContent {
         /// Fixed description of the failed operation.
         step: &'static str,
@@ -928,17 +928,95 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
                 "cd / && rm -rf \"$work\" && trap - EXIT",
             ),
         ];
-        if commands
-            .iter()
-            .any(|(_, c)| c.len() > MAX_DIAGNOSTIC_COMMAND || c.contains(['\n', '\r']))
-        {
-            return Err(BootstrapError::Config("invalid IDS console command".into()));
+        self.install_content(commands).await
+    }
+
+    /// Seeds missing ClamAV databases before the guest has WAN access.
+    /// The digests are in main, daily, bytecode order. Freshclam owns
+    /// subsequent updates, which may replace a CVD with a local CLD.
+    pub async fn install_antivirus_content(
+        &mut self,
+        repo: std::net::SocketAddrV4,
+        sha256: [[u8; 32]; 3],
+    ) -> Result<(), BootstrapError> {
+        let base = format!("http://{repo}{}/clamav", crate::pkgcache::SERVE_PREFIX);
+        let mut commands: Vec<(&str, String)> = vec![
+            (
+                "check ClamAV database parent",
+                "case $(stat -f '%u:%Op' /var/db) in 0:407[0145][0145]) :;; *) false;; esac".into(),
+            ),
+            (
+                "create private ClamAV workspace",
+                "umask 077 && work=$(mktemp -d /var/db/vop-av.XXXXXXXXXX) && \
+                 trap 'cd / && rm -rf \"$work\"' EXIT && cd \"$work\"".into(),
+            ),
+            (
+                "check ClamAV database directory",
+                "dst=/var/db/clamav && uid=$(id -u clamav) && [ ! -L \"$dst\" ] && \
+                 { [ -d \"$dst\" ] || install -d -m 0755 -o clamav -g clamav \"$dst\"; } && \
+                 case $(stat -f '%u:%Op' \"$dst\") in 0:407[0145][0145]|\"$uid\":407[0145][0145]) :;; *) false;; esac".into(),
+            ),
+            (
+                "check ClamAV database paths",
+                "(for n in main daily bytecode; do for f in \"$dst/$n.cvd\" \"$dst/$n.cld\"; do \
+                 [ ! -L \"$f\" ] && { [ ! -e \"$f\" ] || { [ -f \"$f\" ] && [ -s \"$f\" ]; }; } \
+                 || exit 1; done; done)".into(),
+            ),
+        ];
+        for (name, digest) in ["main", "daily", "bytecode"].into_iter().zip(sha256) {
+            // Only fetch inherits the 256 MiB file size limit. Verify the
+            // transfer and the vendor signature before publishing any file.
+            commands.push((
+                "fetch ClamAV database",
+                format!(
+                    "need=no; if [ ! -e \"$dst/{name}.cvd\" ] && [ ! -e \"$dst/{name}.cld\" ]; then need=yes; \
+                     (ulimit -f 524288 && fetch -qAd -T 120 -o {name}.cvd {base}/{name}.cvd); fi"
+                ),
+            ));
+            commands.push((
+                "verify ClamAV database SHA-256",
+                format!(
+                    "if [ \"$need\" = yes ]; then [ \"$(sha256 -q {name}.cvd)\" = {} ]; fi",
+                    hex::encode(digest)
+                ),
+            ));
+            commands.push((
+                "verify ClamAV database signature",
+                format!(
+                    "if [ \"$need\" = yes ]; then sigtool --info {name}.cvd >info 2>&1 && \
+                     grep -Exq 'Verification OK\\.?[[:space:]]*' info; fi"
+                ),
+            ));
+        }
+        // Publish without clobbering a concurrent freshclam download. A
+        // partial run leaves only complete verified files for the next run.
+        commands.push((
+            "install verified ClamAV databases",
+            "(for n in main daily bytecode; do f=$n.cvd; [ -f \"$f\" ] || continue; \
+             [ ! -e \"$dst/$n.cld\" ] && [ ! -L \"$dst/$n.cld\" ] && [ ! -e \"$dst/$f\" ] && \
+             chmod 0644 \"$f\" && chown clamav:clamav \"$f\" && ln -h \"$f\" \"$dst/$f\" && \
+             [ \"$f\" -ef \"$dst/$f\" ] || exit 1; done)"
+                .into(),
+        ));
+        self.install_content(&commands).await
+    }
+
+    async fn install_content(
+        &mut self,
+        commands: &[(&'static str, impl AsRef<str>)],
+    ) -> Result<(), BootstrapError> {
+        if commands.iter().any(|(_, c)| {
+            c.as_ref().len() > MAX_DIAGNOSTIC_COMMAND || c.as_ref().contains(['\n', '\r'])
+        }) {
+            return Err(BootstrapError::Config(
+                "invalid security content console command".into(),
+            ));
         }
         self.login().await?;
         let install = async {
-            for &(step, cmd) in commands {
+            for (step, cmd) in commands {
                 let (status, _) = self
-                    .command(Stage::Execute, None, cmd, self.deadline())
+                    .command(Stage::Execute, None, cmd.as_ref(), self.deadline())
                     .await?;
                 if status != 0 {
                     return Err(BootstrapError::SecurityContent { step, status });
@@ -1314,7 +1392,7 @@ mod tests {
 
     #[tokio::test]
     async fn security_content_verifies_before_installing_and_logs_out() {
-        let (result, sent) = security_session(|_| (0, String::new())).await;
+        let (result, sent) = security_session(false, |_| (0, String::new())).await;
         result.unwrap();
         let index = |text: &str| {
             sent.find(text)
@@ -1338,7 +1416,7 @@ mod tests {
 
     #[tokio::test]
     async fn security_content_rejects_bad_digest_and_logs_out_without_extracting() {
-        let (result, sent) = security_session(|c| {
+        let (result, sent) = security_session(false, |c| {
             (
                 i32::from(c.contains("sha256 -q security.tar")),
                 String::new(),
@@ -1360,7 +1438,56 @@ mod tests {
         assert!(!sent.contains("install -pS"));
     }
 
+    #[tokio::test]
+    async fn antivirus_content_verifies_all_databases_before_publishing_and_logs_out() {
+        let (result, sent) = security_session(true, |_| (0, String::new())).await;
+        result.unwrap();
+        let install = sent.find("ln -h").unwrap();
+        let mut previous = sent.find("mktemp -d /var/db/vop-av.").unwrap();
+        for (name, byte) in [("main", "ab"), ("daily", "cd"), ("bytecode", "ef")] {
+            let url = format!("http://255.255.255.255:65535/pkgcache/clamav/{name}.cvd");
+            let fetch = sent.find(&url).unwrap();
+            let check = sent
+                .find(&format!("sha256 -q {name}.cvd)\" = {}", byte.repeat(32)))
+                .unwrap();
+            let verify = sent.find(&format!("sigtool --info {name}.cvd")).unwrap();
+            assert!(previous < fetch && fetch < check && check < verify && verify < install);
+            assert!(sent.contains(&format!("[ ! -e \"$dst/{name}.cld\" ]")));
+            assert!(sent.contains(&format!("[ ! -e \"$dst/{name}.cvd\" ]")));
+            previous = verify;
+        }
+        assert_eq!(sent.matches("ulimit -f 524288").count(), 3);
+        assert_eq!(sent.matches("grep -Exq 'Verification OK").count(), 3);
+        assert!(sent.contains("[ ! -L \"$dst\" ]"));
+        assert!(sent.contains("[ ! -L \"$f\" ]"));
+        assert!(sent.contains("chmod 0644 \"$f\" && chown clamav:clamav \"$f\""));
+        assert!(!sent.contains("restart"));
+    }
+
+    #[tokio::test]
+    async fn antivirus_content_stops_before_install_on_bad_path_digest_or_signature() {
+        for failure in [
+            |c: &str| (i32::from(c.contains("id -u clamav")), String::new()),
+            |c: &str| (i32::from(c.contains("sha256 -q daily.cvd")), String::new()),
+            |c: &str| {
+                (
+                    i32::from(c.contains("sigtool --info bytecode.cvd")),
+                    String::new(),
+                )
+            },
+        ] {
+            let (result, sent) = security_session(true, failure).await;
+            assert!(matches!(
+                result,
+                Err(BootstrapError::SecurityContent { status: 1, .. })
+            ));
+            assert!(sent.contains("trap 'cd / && rm -rf \"$work\"' EXIT"));
+            assert!(!sent.contains("ln -h"));
+        }
+    }
+
     async fn security_session(
+        antivirus: bool,
         other_command: fn(&str) -> (i32, String),
     ) -> (Result<(), BootstrapError>, String) {
         let (a, b) = tokio::io::duplex(1 << 16);
@@ -1375,9 +1502,13 @@ mod tests {
         let mut c = cfg();
         c.nudge_interval = Duration::from_millis(40);
         let mut auto = Automaton::new(a, c).unwrap();
-        let result = auto
-            .install_security_content("255.255.255.255:65535".parse().unwrap(), [0xab; 32])
-            .await;
+        let repo = "255.255.255.255:65535".parse().unwrap();
+        let result = if antivirus {
+            auto.install_antivirus_content(repo, [[0xab; 32], [0xcd; 32], [0xef; 32]])
+                .await
+        } else {
+            auto.install_security_content(repo, [0xab; 32]).await
+        };
         let sent: String = auto
             .transcript()
             .entries()

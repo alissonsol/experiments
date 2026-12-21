@@ -6,12 +6,8 @@
 //! internet access during preflight. The guest only has its isolated
 //! management link until the entire configuration has verified.
 
-use super::{
-    Automaton, BootstrapConfig, BootstrapRequest, DesiredConfig, HttpFetch, PKGCACHE_DIR,
-    ProvisionError, ProvisionIo, RepoServer, Reporter, caps_of, secret_ids,
-};
+use super::{DesiredConfig, HttpFetch, PKGCACHE_DIR, ProvisionError, Reporter};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -92,40 +88,4 @@ pub(crate) async fn prepare(
         hex::encode(digest)
     ));
     Ok(Some(digest))
-}
-
-/// Runs for first boot and resume, while the guest-only package server is
-/// still available. Send the digest independently over the serial console.
-/// Never fall back to factory credentials or reinitialise a provisioned VM.
-pub(super) async fn install(
-    io: &dyn ProvisionIo,
-    req: &BootstrapRequest,
-    repo: Option<&RepoServer>,
-    digest: [u8; 32],
-    report: &Reporter,
-) -> Result<(), ProvisionError> {
-    let Some(SocketAddr::V4(addr)) = repo.map(|r| r.local_addr) else {
-        return Err(ProvisionError::Ids(
-            "the management repository is unavailable".into(),
-        ));
-    };
-    let mut cfg = BootstrapConfig::new(caps_of(&req.image.version)?.freebsd_major);
-    cfg.stage_timeout = req.stage_timeout;
-    cfg.password = io
-        .secret(&req.runtime_root, secret_ids::ROOT_PASSWORD)
-        .await
-        .map_err(ProvisionError::Store)?
-        .ok_or_else(|| {
-            ProvisionError::Ids("the stored guest console credential is missing".into())
-        })?;
-    report("installing ET Open rules over the guest management link".into());
-    let console = io.open_console().await.map_err(ProvisionError::Ids)?;
-    let mut session =
-        Automaton::new(console, cfg).map_err(|e| ProvisionError::Ids(e.to_string()))?;
-    session
-        .install_security_content(addr, digest)
-        .await
-        .map_err(|e| ProvisionError::Ids(e.to_string()))?;
-    report("guest verified and staged ET Open rules for the IDS reload".into());
-    Ok(())
 }

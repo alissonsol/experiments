@@ -276,6 +276,30 @@ async fn proxy_cache_and_ids_producers_write_their_files() {
 }
 
 #[tokio::test]
+async fn missing_scanners_still_roll_back_with_an_offline_remedy() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let h = Harness::new(dir.path());
+    let mut cfg = valid_config();
+    // The recovered appliance has an applied revision to roll back to.
+    let (_, initial) = h.apply(cfg.clone()).await;
+    assert_eq!(initial.state, OperationState::Succeeded, "{initial:?}");
+    h.ports.reset();
+    cfg.av.approved_limits = Some(vop_domain::config::AvLimits::proposal(Bytes(1 << 30)));
+    h.ports.set_health(Ok(healthy(&[
+        GuestServiceName::Unbound,
+        GuestServiceName::Dhcp,
+        GuestServiceName::SuricataNetwork,
+        GuestServiceName::SuricataPayload,
+        GuestServiceName::Icapd,
+    ])));
+    let (_, op) = h.apply(cfg).await;
+    assert_eq!(op.state, OperationState::RolledBack, "{op:?}");
+    let message = op.message.expect("rollback reason");
+    assert!(message.contains("Clamd, CIcap"), "{message}");
+    assert!(message.contains("prepare-antivirus.sh"), "{message}");
+}
+
+#[tokio::test]
 async fn vm_resources_and_fallback_profile() {
     let dir = tempfile::tempdir().expect("tmp");
     let h = Harness::new(dir.path());

@@ -129,6 +129,8 @@ pub struct PreparedImage {
     pub sha256: String,
     /// SHA-256 of the selected offline IDS files prepared before handoff.
     pub ids_sha256: Option<[u8; 32]>,
+    /// SHA-256 of the main, daily and bytecode ClamAV databases, in order.
+    pub av_sha256: Option<[[u8; 32]; 3]>,
 }
 
 /// Inputs of the unattended bootstrap (design 11.2 step 3).

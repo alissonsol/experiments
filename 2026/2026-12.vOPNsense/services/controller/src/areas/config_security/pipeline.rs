@@ -1438,18 +1438,21 @@ impl OpStep for Verify {
         let required = required_services(self.run.target()?, self.run.scope);
         // A required service missing from the report counts as down: a
         // service that failed to start may not be listed at all.
-        let down: Vec<String> = required
-            .into_iter()
-            .filter(|s| !h.is_running(*s))
-            .map(|s| format!("{s:?}"))
-            .collect();
+        let down: Vec<_> = required.into_iter().filter(|s| !h.is_running(*s)).collect();
         if down.is_empty() {
             Ok(())
         } else {
-            Err(StepError::new(format!(
+            let names = down.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>();
+            let mut reason = format!(
                 "verification failed: guest services not running after the change: {}",
-                down.join(", ")
-            )))
+                names.join(", ")
+            );
+            if down.contains(&GuestServiceName::Clamd) {
+                reason.push_str(
+                    ". Check the ClamAV log and signature databases. For offline activation, run scripts/host/prepare-antivirus.sh on Ubuntu before retrying",
+                );
+            }
+            Err(StepError::new(reason))
         }
     }
     fn undoable(&self) -> bool {

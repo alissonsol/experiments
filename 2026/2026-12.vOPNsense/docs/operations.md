@@ -355,6 +355,23 @@ controller's wizard has the steps, in order:
    approved antivirus limits. Setup warns about missing approvals before
    activation. Without these services, the fail-closed policy can block
    enrolled clients while other clients still reach the internet.
+
+   **Prepare antivirus databases before the first activation.** ClamAV
+   needs signatures to start. The guest's WAN link stays down until its
+   services pass verification. With Ubuntu still online, run
+   `scripts/host/prepare-antivirus.sh` as the operator. It uses FreshClam
+   and sigtool (Ubuntu packages `clamav-freshclam` and `clamav`). Add
+   `--pkexec` for desktop authentication. To use existing official
+   `main.cvd`, `daily.cvd` and `bytecode.cvd` files, add `--from DIR`.
+   Only the copy to `/var/lib/vopnsense/clamav-seed` requires an administrator.
+
+   With antivirus limits approved, the controller stages these files before
+   changing the network. The guest fetches missing databases over its
+   private management link, checks the SHA-256 values sent over the serial
+   console and verifies the vendor signatures before installation. Existing
+   guest databases are preserved. FreshClam handles subsequent updates in
+   the guest. If verification rolls back with `Clamd, CIcap` down, check the
+   databases and the guest service logs before retrying the retained draft.
 7. **Review plan & activate.** Validate, Plan, then **Activate** with
    `ACTIVATE`. **Validate** also lists host warnings for the draft's role
    NICs (severity `warning`; they never make a draft invalid): host

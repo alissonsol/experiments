@@ -654,6 +654,7 @@ impl Provisioner for MtlsProvisioner {
             path: root.join("images/26.7/OPNsense-26.7-nano-amd64.img"),
             sha256: "00".repeat(32),
             ids_sha256: None,
+            av_sha256: None,
         })
     }
 

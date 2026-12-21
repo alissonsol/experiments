@@ -292,6 +292,9 @@ impl Provisioner for SysProvisioner {
         let ids_sha256 = super::provision::ids::prepare(&fetch, root, cfg, &report)
             .await
             .map_err(|e| e.to_string())?;
+        let av_sha256 = super::provision::antivirus::prepare(root, cfg, &report)
+            .await
+            .map_err(|e| e.to_string())?;
         let mirror = reqwest::Url::parse(images::DEFAULT_MIRROR).map_err(|e| e.to_string())?;
         // IMG-001 / PRE-005: only a release of a qualified series (one
         // with a compatibility entry) is provisioned; a newer unqualified
@@ -339,6 +342,7 @@ impl Provisioner for SysProvisioner {
             path: stored.path,
             sha256: stored.sha256,
             ids_sha256,
+            av_sha256,
         };
         super::provision::preflight_packages(
             &self.io,

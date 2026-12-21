@@ -33,6 +33,7 @@
 //! All side effects go through [`ProvisionIo`] (production adapter in
 //! `sys/`).
 
+pub(crate) mod antivirus;
 pub(super) mod ids;
 
 use super::ports::{BootstrapRequest, Reporter};
@@ -135,6 +136,9 @@ pub enum ProvisionError {
     /// Offline network IDS rule preparation or delivery failed.
     #[error("offline IDS rules: {0}")]
     Ids(String),
+    /// Offline ClamAV database preparation or delivery failed.
+    #[error("offline ClamAV databases: {0}")]
+    Antivirus(String),
     /// A provisioning server on the management link failed.
     #[error("the management link server failed: {0}")]
     Server(String),
@@ -1384,8 +1388,56 @@ async fn after_reboot(
         }
     }
     result?;
+    install_offline_content(io, req, repo, report).await
+}
+
+/// After plugin installation, on both first boot and resume, the guest
+/// still has only its management link. Supply the expected digests over
+/// the authenticated console, independently of the package server.
+async fn install_offline_content(
+    io: &dyn ProvisionIo,
+    req: &BootstrapRequest,
+    repo: Option<&RepoServer>,
+    report: &Reporter,
+) -> Result<(), ProvisionError> {
+    if req.image.ids_sha256.is_none() && req.image.av_sha256.is_none() {
+        return Ok(());
+    }
+    let Some(SocketAddr::V4(addr)) = repo.map(|r| r.local_addr) else {
+        return Err(ProvisionError::Server(
+            "the management repository is unavailable for offline content".into(),
+        ));
+    };
+    let mut cfg = BootstrapConfig::new(caps_of(&req.image.version)?.freebsd_major);
+    cfg.stage_timeout = req.stage_timeout;
+    // Guest health already answered. Both installers log out to a login
+    // prompt, so the second login must be able to wake an idle console.
+    cfg.nudge_interval = std::time::Duration::from_secs(1);
+    cfg.password = io
+        .secret(&req.runtime_root, secret_ids::ROOT_PASSWORD)
+        .await
+        .map_err(ProvisionError::Store)?
+        .ok_or_else(|| {
+            ProvisionError::Missing("the stored guest console credential is missing".into())
+        })?;
+    let console = io.open_console().await.map_err(ProvisionError::Console)?;
+    let mut session =
+        Automaton::new(console, cfg).map_err(|e| ProvisionError::Console(e.to_string()))?;
     if let Some(digest) = req.image.ids_sha256 {
-        ids::install(io, req, repo, digest, report).await?;
+        report("installing ET Open rules over the guest management link".into());
+        session
+            .install_security_content(addr, digest)
+            .await
+            .map_err(|e| ProvisionError::Ids(e.to_string()))?;
+        report("guest verified and staged ET Open rules for the IDS reload".into());
+    }
+    if let Some(digests) = req.image.av_sha256 {
+        report("installing ClamAV databases over the guest management link".into());
+        session
+            .install_antivirus_content(addr, digests)
+            .await
+            .map_err(|e| ProvisionError::Antivirus(e.to_string()))?;
+        report("guest prepared ClamAV databases for offline startup".into());
     }
     Ok(())
 }

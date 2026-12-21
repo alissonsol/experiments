@@ -29,7 +29,7 @@ enum Behaviour {
     RefuseLogin,
     SkipBundle,
     WrongWebgui,
-    Ids,
+    OfflineContent,
 }
 
 fn heredoc_after(script: &str, marker: &str) -> Option<String> {
@@ -151,15 +151,21 @@ async fn console(io: DuplexStream, behaviour: Behaviour, password: String) {
                         "VOP-FB-STEP config\r\nVOP-FB-STEP bundle\r\nVOP-FB-WEBGUI-SHA256 {sha}\r\nVOP-FB-RESULT ok\r\n"
                     ));
                 } else if line == "exit" {
+                    state = "login";
+                    echo = true;
                     out.push_str("\r\nlogin: ");
                 } else if let Some(c) = end.captures(&line) {
                     let cmd = c.get(1).map_or("", |m| m.as_str());
                     let n = c.get(2).map_or("0", |m| m.as_str());
                     let (rc, o) = match cmd {
-                        c if behaviour == Behaviour::Ids => {
+                        c if behaviour == Behaviour::OfflineContent => {
                             if let Some(i) = c.find("http://127.0.0.1:") {
-                                let url = c[i..].trim_end_matches(')');
-                                assert!(url.ends_with("/pkgcache/security.tar"));
+                                let url = c[i..].split(')').next().unwrap();
+                                assert!(
+                                    url.ends_with("/pkgcache/security.tar")
+                                        || url.contains("/pkgcache/clamav/")
+                                            && url.ends_with(".cvd")
+                                );
                                 let response = reqwest::Client::builder()
                                     .no_proxy()
                                     .build()
@@ -172,7 +178,7 @@ async fn console(io: DuplexStream, behaviour: Behaviour, password: String) {
                                     .unwrap();
                                 script = response.bytes().await.unwrap().to_vec();
                             }
-                            let bad = c.contains("sha256 -q security.tar")
+                            let bad = c.contains("sha256 -q ")
                                 && (script.is_empty()
                                     || !c.contains(&hex::encode(Sha256::digest(&script))));
                             (i32::from(bad), String::new())
@@ -405,7 +411,7 @@ struct FakeIo {
     api_addrs: Mutex<Vec<SocketAddr>>,
     yaml: String,
     fail_store: bool,
-    ids_console: bool,
+    content_console: bool,
 }
 
 impl FakeIo {
@@ -432,7 +438,7 @@ impl FakeIo {
             api_addrs: Mutex::new(Vec::new()),
             yaml: String::new(),
             fail_store: false,
-            ids_console: false,
+            content_console: false,
         }
     }
 
@@ -469,11 +475,11 @@ impl ProvisionIo for FakeIo {
     }
 
     async fn open_console(&self) -> Result<Box<dyn ConsoleIo>, String> {
-        if self.ids_console && self.console.lock().is_empty() {
+        if self.content_console && self.console.lock().is_empty() {
             let password = self
                 .secret_value(secret_ids::ROOT_PASSWORD)
                 .expect("stored password");
-            self.attach_with(Behaviour::Ids, &password);
+            self.attach_with(Behaviour::OfflineContent, &password);
         }
         self.console
             .lock()
@@ -570,6 +576,7 @@ fn request(root: &Path, cfg: DesiredConfig) -> BootstrapRequest {
             path: root.join("images/26.7/OPNsense-26.7-nano-amd64.img"),
             sha256: "00".repeat(32),
             ids_sha256: None,
+            av_sha256: None,
         },
         stage_timeout: Duration::from_secs(10),
         poll: Duration::from_millis(10),
@@ -1525,7 +1532,7 @@ async fn ids_preflight_filters_the_archive_and_fails_before_publishing_invalid_c
 }
 
 #[tokio::test]
-async fn first_boot_and_resume_deliver_ids_and_reject_changed_repository_bytes() {
+async fn first_boot_and_resume_deliver_ids_and_antivirus_over_the_same_console() {
     let dir = tempfile::tempdir().expect("tmp");
     let root = dir.path();
     let guest = FakeGuest::start().await.expect("guest");
@@ -1533,7 +1540,7 @@ async fn first_boot_and_resume_deliver_ids_and_reject_changed_repository_bytes()
     let (mirror_url, yaml) = mirror(&fetch);
     let mut io = FakeIo::new(root, &guest);
     io.yaml = yaml;
-    io.ids_console = true;
+    io.content_console = true;
     let (report, log) = recorder();
     let mut req = request(root, crate::testkit::valid_config());
     ids_feed(&fetch, "normal");
@@ -1541,6 +1548,12 @@ async fn first_boot_and_resume_deliver_ids_and_reject_changed_repository_bytes()
         .await
         .unwrap();
     assert!(req.image.ids_sha256.is_some());
+    let av = root.join(PKGCACHE_DIR).join("clamav");
+    std::fs::create_dir_all(&av).unwrap();
+    req.image.av_sha256 = Some(["main.cvd", "daily.cvd", "bytecode.cvd"].map(|name| {
+        std::fs::write(av.join(name), name).unwrap();
+        Sha256::digest(name.as_bytes()).into()
+    }));
     preflight_packages(
         &io,
         &fetch,
@@ -1556,7 +1569,7 @@ async fn first_boot_and_resume_deliver_ids_and_reject_changed_repository_bytes()
     for _ in 0..2 {
         bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
             .await
-            .expect("guest receives verified rules");
+            .expect("guest receives both content sets");
     }
     assert_eq!(
         log.lock()
@@ -1565,11 +1578,33 @@ async fn first_boot_and_resume_deliver_ids_and_reject_changed_repository_bytes()
             .count(),
         2
     );
+    assert_eq!(
+        log.lock()
+            .iter()
+            .filter(|msg| msg.contains("guest prepared ClamAV"))
+            .count(),
+        2
+    );
     let before = io.secret_value(secret_ids::ROOT_PASSWORD);
     std::fs::write(root.join(PKGCACHE_DIR).join("security.tar"), b"changed").unwrap();
     let result = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
     assert!(
         matches!(&result, Err(ProvisionError::Ids(e)) if e.contains("SHA-256")),
+        "{result:?}"
+    );
+    assert_eq!(io.secret_value(secret_ids::ROOT_PASSWORD), before);
+
+    // A guest without ET Open still boots with antivirus. Verification
+    // must reject a changed CVD without retrying with factory credentials.
+    req.config.ids.sources.clear();
+    req.image.ids_sha256 = None;
+    bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report)
+        .await
+        .expect("antivirus without IDS");
+    std::fs::write(av.join("daily.cvd"), b"changed").unwrap();
+    let result = bootstrap(&io, &req, &GuestLink::new(), &OpnApiLink::new(), &report).await;
+    assert!(
+        matches!(&result, Err(ProvisionError::Antivirus(e)) if e.contains("SHA-256")),
         "{result:?}"
     );
     assert_eq!(io.secret_value(secret_ids::ROOT_PASSWORD), before);
