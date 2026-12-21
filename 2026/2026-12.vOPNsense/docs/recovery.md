@@ -170,15 +170,31 @@ systemd-networkd, DNS, network service states, forwarding and bridge
 netfilter settings. Files added later in the saved configuration directories
 are removed. Recovery shuts down the identified appliance VM, removes
 appliance bridges and firewall rules, and keeps installed packages, VM disks
-and application data. If shutdown or network restoration fails, correct the
+and application data. The helper waits up to two minutes for graceful guest
+shutdown. If shutdown or network restoration fails, correct the
 reported problem and retry. Other services such as libvirt can change
 forwarding again when they start.
+
+Recovery stops and disables the controller. A missing `/run/vopnsense/api.sock`
+is expected at this point. To reopen the application, run `./run.sh` and
+choose **Start controller** or, if you have a newer tested build, **Upgrade
+and restart**. See [updating an installation](operations.md#23-update-an-existing-installation)
+for terminal commands. These actions leave controller autostart off.
+
+After a successful recovery the helper records the installation ID in
+`/etc/vopnsense/network-restored`. On startup the controller checks that
+the record is newer than the last saved lifecycle state, the VM is shut
+off and the appliance links and network configuration are gone. For older
+helpers without a record, it checks for newer changes to both the recovery
+directory and `/etc/nftables.d`. When recovery is confirmed, the controller
+keeps the saved configuration and asks for activation again. Review the
+settings before activating, since activation takes over the network ports.
 
 The Git-ignored launcher works independently of the checkout. The recovery
 code and backup live in `/var/lib/vopnsense-net-reset/` (root only). The
 backup can contain network credentials. Each checkout on this machine uses
-the same backup. Rerunning `./setup.sh` regenerates the launcher and keeps
-that backup. To replace it, first deactivate the appliance and verify
+the same backup. Rerunning `./setup.sh` updates the helper and launcher and
+keeps that backup. To replace it, first deactivate the appliance and verify
 connectivity, then run `./setup.sh --refresh-snapshot`.
 
 ### Restore from the installed controller

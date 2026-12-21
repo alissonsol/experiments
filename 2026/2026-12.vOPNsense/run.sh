@@ -28,6 +28,7 @@
 set -euo pipefail
 
 readonly EX_USAGE=64
+readonly EX_UNAVAILABLE=69
 readonly EX_TEMPFAIL=75
 readonly EX_CONFIG=78
 
@@ -54,6 +55,8 @@ installed service, the controller starts in setup mode for the current user.
                Install a differing tested build and restart the existing
                service through polkit before opening the GUI. First wait
                for operations to finish and quit the GUI from the tray.
+               After offline recovery a cleanly stopped controller can be
+               upgraded and started once with automatic startup still off.
                Without this flag, only an explicit choice in the graphical
                upgrade prompt can start installation.
   --skeleton   Structural check only (scripts/dev/check-tree.sh); launches
@@ -165,18 +168,59 @@ release_warning() {
   fi
 }
 
-# Check the installed controller, never a setup-mode fallback. The activity
-# overlay in status does not include every running or queued operation.
+# Offline recovery stops and disables the controller and removes its API
+# socket. Absence of a reply alone cannot distinguish that from a busy or
+# unhealthy controller. Require an idle, cleanly stopped systemd unit.
+controller_stopped() {
+  local state field
+  state="$(systemctl show --all --property=LoadState,ActiveState,SubState,UnitFileState,MainPID,Job,Result vopnsensed.service 2>/dev/null)" || return 1
+  for field in LoadState=loaded ActiveState=inactive SubState=dead UnitFileState=disabled MainPID=0 Job= Result=success; do
+    grep -Fqx -- "$field" <<< "$state" || return 1
+  done
+}
+
+# Check the installed controller, never a setup-mode fallback. Keep CLI
+# failure distinct from a successful but malformed operations response.
 check_operations() {
-  VOPNSENSE_API_SOCK=/run/vopnsense/api.sock "$ctl" operations list |
-    /usr/bin/python3 -I -c '
+  local reply rc
+  reply="$(VOPNSENSE_API_SOCK=/run/vopnsense/api.sock "$ctl" operations list 2>&1)" || {
+    rc=$?
+    if [[ $rc -eq $EX_UNAVAILABLE ]] && controller_stopped; then
+      printf '%s\n' 'The controller is stopped and disabled. The upgrade will start it once and keep automatic startup off.' >&2
+      return 0
+    fi
+    printf '%s\n' "$reply" >&2
+    return 1
+  }
+  /usr/bin/python3 -I -c '
 import json, sys
 try:
     ops = json.load(sys.stdin)["operations"]
     terminal = {"succeeded", "failed", "rolled_back", "cancelled"}
     sys.exit(0 if isinstance(ops, list) and all(op["state"] in terminal for op in ops) else 1)
 except (ValueError, KeyError, TypeError):
-    sys.exit(1)'
+    sys.exit(1)' <<< "$reply"
+}
+
+# Avoid a setup-mode fallback after a reboot with automatic startup off.
+# Starting an existing service can resume an activated appliance, so the
+# desktop action requires its own explicit decision.
+offer_controller_start() {
+  controller_stopped || return 0
+  local message="The installed controller is stopped and automatic startup is off.
+Starting it once leaves automatic startup off. An activated appliance can resume its VM. After Ubuntu network recovery, review Setup before activating again."
+  if [[ -n "$graphical" ]] && command -v zenity >/dev/null 2>&1; then
+    if zenity --question --no-markup --default-cancel --title="vOPNsense service" \
+        --ok-label="Start controller" --cancel-label="Cancel" --text="$message"; then
+      systemctl start vopnsensed.service || {
+        release_warning "Controller start failed. Check 'systemctl status vopnsensed.service'."
+        exit "$EX_UNAVAILABLE"
+      }
+      return 0
+    fi
+  fi
+  printf '%s\n' "$message" 'To start it, run sudo systemctl start vopnsensed.service and retry ./run.sh.' >&2
+  exit "$EX_UNAVAILABLE"
 }
 
 check_installed_release() {
@@ -197,6 +241,7 @@ check_installed_release() {
   fi
   if same_release "$installed"; then
     if [[ $upgrade -eq 1 ]]; then printf 'Service release %s is already installed.\n' "$local_id" >&2; fi
+    offer_controller_start
     return 0
   fi
 
@@ -235,7 +280,10 @@ Wait for operations to finish and choose Quit GUI in the tray. Upgrading require
     release_warning "$message
 To upgrade, run $command_line"
   fi
-  if [[ $upgrade -eq 0 ]]; then return 0; fi
+  if [[ $upgrade -eq 0 ]]; then
+    offer_controller_start
+    return 0
+  fi
   if ! check_operations; then
     release_warning "Upgrade deferred. An operation is pending or the controller could not be checked. Review 'vopnsensectl operations list' and 'systemctl status vopnsensed' before retrying."
     exit "$EX_TEMPFAIL"

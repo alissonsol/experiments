@@ -33,8 +33,11 @@
 
 use super::{capabilities, host, recovery, support, vm};
 use crate::app::AppState;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use uuid::Uuid;
 use vop_domain::alarm::AlarmSeverity;
 use vop_domain::capability::CapabilityId;
 use vop_domain::config::DesiredConfig;
@@ -177,8 +180,91 @@ fn stop_with(ctx: &AppState, phase: LifecyclePhase, reason: String) {
     ctx.state.set_phase(LifecyclePhase::Starting, None);
 }
 
+/// Offline recovery stops the controller before restoring Ubuntu. It
+/// cannot use the API to clear the persisted activation for that VM.
+struct ResetHost<'a> {
+    root: &'a Path,
+    owner: u32,
+    install: Uuid,
+}
+
+impl ResetHost<'_> {
+    fn restored(&self, lifecycle: &Path) -> std::io::Result<bool> {
+        use std::fs;
+        use vop_network::model::{BR_LAN, BR_WAN, VM_TAPS};
+
+        let reset = self.root.join("var/lib/vopnsense-net-reset");
+        if !reset.try_exists()? {
+            return Ok(false);
+        }
+        let dir = reset.symlink_metadata()?;
+        if !dir.is_dir() || dir.uid() != self.owner || dir.mode() & 0o7777 != 0o700 {
+            return Ok(false);
+        }
+        let saved = lifecycle.metadata()?.modified()?;
+        let marker = self.root.join("etc/vopnsense/network-restored");
+        match marker.symlink_metadata() {
+            Ok(m) => {
+                if !m.is_file()
+                    || m.uid() != self.owner
+                    || m.mode() & 0o022 != 0
+                    || m.modified()? <= saved
+                    || fs::read_to_string(marker)? != format!("{}\n", self.install)
+                {
+                    return Ok(false);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // Legacy net_reset.py removed its work directory after
+                // deleting the guard files. Require both directory changes
+                // since the last lifecycle write, never just missing NICs.
+                let guards = self.root.join("etc/nftables.d").metadata()?;
+                if dir.modified()? <= saved || guards.modified()? <= saved {
+                    return Ok(false);
+                }
+            }
+            Err(e) => return Err(e),
+        }
+        // A partial restore or an unreadable path is insufficient evidence.
+        for path in [
+            "etc/nftables.d",
+            "etc/systemd/network",
+            "etc/NetworkManager/conf.d",
+        ] {
+            let dir = self.root.join(path);
+            if !dir.try_exists()? {
+                continue;
+            }
+            for entry in fs::read_dir(dir)? {
+                if entry?.file_name().to_string_lossy().contains("vopnsense") {
+                    return Ok(false);
+                }
+            }
+        }
+        let links = self.root.join("sys/class/net");
+        if !links.metadata()?.is_dir() {
+            return Ok(false);
+        }
+        for name in [BR_WAN, BR_LAN].into_iter().chain(VM_TAPS) {
+            if links.join(name).try_exists()? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 /// The startup sequence.
 pub async fn run(ctx: AppState) {
+    let host = ctx.settings.install.as_ref().map(|install| ResetHost {
+        root: Path::new("/"),
+        owner: 0,
+        install: install.runtime_root_uuid,
+    });
+    run_with_host(ctx, host).await;
+}
+
+async fn run_with_host(ctx: AppState, host: Option<ResetHost<'_>>) {
     // Read activation state under the same lock that protects restoration.
     let _guard = ctx.ops.network_guard().await;
     let Some((_, cfg)) = support::applied(&ctx) else {
@@ -189,24 +275,50 @@ pub async fn run(ctx: AppState) {
         );
         return;
     };
-    if support::vm_uuid(&ctx).is_none() {
+    let store = ctx.areas.lifecycle.store(&ctx);
+    let facts = match store.load() {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e.message, "lifecycle state unreadable");
+            Default::default()
+        }
+    };
+    let Some(vm) = facts.vm else {
         stop_with(
             &ctx,
             LifecyclePhase::ConfigurationRequired,
             "activation has not completed (no VM)".into(),
         );
         return;
-    }
+    };
     // The persisted flag is authoritative: activation sets it last, a
     // rollback never sets it and deactivate-and-restore clears it (NET-010,
     // D09). Without it nothing is started, not even the boot guard.
-    let activated = match ctx.areas.lifecycle.store(&ctx).load() {
-        Ok(p) => p.activated,
-        Err(e) => {
-            tracing::error!(error = %e.message, "lifecycle state unreadable");
-            false
+    let mut activated = facts.activated;
+    if activated
+        && let Some(host) = host
+        && host.install == vm.install_id
+        && matches!(host.restored(store.path()), Ok(true))
+        && matches!(
+            ctx.ports.hypervisor.domain_state(vm.uuid).await,
+            Ok(vop_virt::DomainState::ShutOff)
+        )
+    {
+        activated = false;
+        if let Err(e) = store.update(|p| p.activated = false) {
+            ctx.state.raise_alarm(
+                STARTUP_ALARM,
+                AlarmSeverity::Critical,
+                Component::Controller,
+                &format!(
+                    "Could not save deactivation after offline network recovery: {}",
+                    e.message
+                ),
+            );
+        } else {
+            tracing::info!("Ubuntu networking restored offline, activation required");
         }
-    };
+    }
     ctx.setup.write().activated = activated;
     if !activated {
         stop_with(
@@ -324,6 +436,116 @@ mod tests {
         h.vm()
             .and_then(|u| h.app.hypervisor.domain(u))
             .map_or(0, |d| d.starts)
+    }
+
+    fn reset_host<'a>(root: &'a Path, h: &Harness) -> ResetHost<'a> {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let store = h.ctx().areas.lifecycle.store(h.ctx());
+        let vm = store.load().expect("facts").vm.expect("VM");
+        fs::File::open(store.path())
+            .expect("lifecycle")
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+            .expect("older activation");
+        for path in [
+            "var/lib/vopnsense-net-reset",
+            "etc/vopnsense",
+            "etc/nftables.d",
+            "etc/systemd/network",
+            "etc/NetworkManager/conf.d",
+            "sys/class/net",
+        ] {
+            fs::create_dir_all(root.join(path)).expect("directory");
+        }
+        let dir = root.join("var/lib/vopnsense-net-reset");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
+        ResetHost {
+            root,
+            owner: dir.metadata().expect("metadata").uid(),
+            install: vm.install_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_reset_reconciles_only_activation_before_starting_anything() {
+        use std::os::unix::fs::PermissionsExt;
+        for legacy in [true, false] {
+            let dir = tempfile::tempdir().expect("tmp");
+            let h = restarted(dir.path()).await;
+            let host = reset_host(dir.path(), &h);
+            if !legacy {
+                let marker = dir.path().join("etc/vopnsense/network-restored");
+                std::fs::write(&marker, format!("{}\n", host.install)).expect("marker");
+                std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644))
+                    .expect("mode");
+            }
+            let store = h.ctx().areas.lifecycle.store(h.ctx());
+            assert!(
+                host.restored(store.path()).expect("probe"),
+                "legacy={legacy}"
+            );
+            let mut expected = store.load().expect("before");
+            assert!(expected.activated);
+            expected.activated = false;
+            let before = (starts(&h), h.priv_ops().len());
+            run_with_host(h.ctx().clone(), Some(host)).await;
+            assert_eq!(before, (starts(&h), h.priv_ops().len()));
+            store.invalidate();
+            assert_eq!(store.load().expect("persisted"), expected);
+            assert!(!h.ctx().setup.read().activated);
+            assert_eq!(
+                h.ctx().state.snapshot().state,
+                vop_domain::state::AppState::ConfigurationRequired
+            );
+            h.ctx().areas.lifecycle.stop();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_partial_stale_or_ambiguous_reset_does_not_clear_activation() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmp");
+        let root = dir.path();
+        let h = restarted(root).await;
+        let host = reset_host(root, &h);
+        let store = h.ctx().areas.lifecycle.store(h.ctx());
+        for path in [
+            "etc/nftables.d/vopnsense_boot_guard.nft",
+            "etc/nftables.d/vopnsense_failclosed.nft",
+            "etc/systemd/network/00-vopnsense-port-enp1s0.network",
+            "etc/NetworkManager/conf.d/90-vopnsense-unmanaged.conf",
+            "sys/class/net/br-lan",
+            "sys/class/net/br-wan",
+            "sys/class/net/vop-mgmt",
+            "sys/class/net/vop-lan",
+            "sys/class/net/vop-wan",
+        ] {
+            fs::write(root.join(path), "").expect("artifact");
+            assert!(!host.restored(store.path()).expect("probe"), "{path}");
+            fs::remove_file(root.join(path)).expect("remove");
+        }
+        let marker = root.join("etc/vopnsense/network-restored");
+        fs::write(&marker, "other installation\n").expect("foreign");
+        fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).expect("mode");
+        assert!(!host.restored(store.path()).expect("probe"));
+        fs::write(&marker, format!("{}\n", host.install)).expect("marker");
+        assert!(host.restored(store.path()).expect("valid"));
+        fs::File::open(&marker)
+            .expect("marker")
+            .set_modified(std::time::UNIX_EPOCH)
+            .expect("old");
+        assert!(!host.restored(store.path()).expect("stale marker"));
+        fs::remove_file(marker).expect("legacy");
+        h.fakes.host.set_bridge("br-wan", None);
+        h.fakes.host.set_bridge("br-lan", None);
+        h.app
+            .hypervisor
+            .set_state(h.vm().expect("VM"), vop_virt::DomainState::Unknown);
+        run_with_host(h.ctx().clone(), Some(host)).await;
+        assert!(store.load().expect("still active").activated);
+        assert!(alarmed(&h, TOPOLOGY_ALARM));
+        h.ctx().areas.lifecycle.stop();
     }
 
     #[tokio::test]

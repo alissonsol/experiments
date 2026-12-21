@@ -15,6 +15,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bootstrap"))
 import network_snapshot as net
 
+INSTALL_ID = "ac63ef98-9519-44e9-b9ac-8691304ca931"
+
 
 class SnapshotTests(unittest.TestCase):
     def setUp(self):
@@ -58,6 +60,12 @@ class SnapshotTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=self.store) as temp:
             return fn(Path(temp), *args)
 
+    def installation(self):
+        conf = self.write("etc/vopnsense/install.toml", f'runtime_root_uuid = "{INSTALL_ID}"\n')
+        conf.chmod(0o640)
+        conf.parent.chmod(0o750)
+        return conf
+
     def command(self, *args):
         if args[0] in ("tar", "cp"):
             return self.files(*args)
@@ -94,6 +102,7 @@ class SnapshotTests(unittest.TestCase):
         self.active.update(("systemd-networkd.service", "systemd-networkd.socket"))
         self.enabled.add("systemd-networkd.service")
         net.operate("restore")
+        self.assertFalse((self.root / "etc/vopnsense").exists())
         self.assertEqual(self.yaml.read_text(), "original")
         self.assertFalse(added.exists())
         self.assertEqual(self.profile_file.read_text(), "secret")
@@ -177,6 +186,7 @@ class SnapshotTests(unittest.TestCase):
 
     def test_incomplete_restore_keeps_guards(self):
         self.prepare_appliance()
+        receipt = self.installation().with_name("network-restored")
         self.keep_bridge = True
         with self.assertRaisesRegex(ValueError, "bridge still present"):
             self.action(net.restore)
@@ -185,6 +195,40 @@ class SnapshotTests(unittest.TestCase):
             self.action(net.restore)
         self.assertTrue(self.marker.exists() and self.guard.exists())
         self.assertNotIn(("nft", "list", "tables"), self.calls)
+        self.assertFalse(receipt.exists())
+
+    def test_restore_records_only_the_current_installation_after_confirmation(self):
+        conf = self.installation()
+        original = conf.read_bytes()
+        receipt = conf.with_name("network-restored")
+        victim = self.write("unrelated", "keep")
+        receipt.symlink_to(victim)
+        self.confirm.return_value = "no"
+        with self.assertRaises(SystemExit):
+            self.action(net.restore)
+        self.assertTrue(receipt.is_symlink())
+        self.confirm.return_value = "DEACTIVATE"
+        net.operate("restore")
+        self.assertFalse(receipt.is_symlink())
+        self.assertEqual(receipt.read_bytes(), (INSTALL_ID + "\n").encode())
+        self.assertEqual(receipt.stat().st_uid, os.geteuid())
+        self.assertEqual(receipt.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(conf.read_bytes(), original)
+        self.assertEqual(victim.read_text(), "keep")
+
+    def test_uninstalled_service_gets_no_restore_marker(self):
+        conf = self.installation()
+        conf.rename(conf.with_suffix(".toml.removed"))
+        self.action(net.restore)
+        self.assertFalse(conf.with_name("network-restored").exists())
+
+    def test_restore_refuses_symlinked_installation_directory(self):
+        directory = self.installation().parent
+        redirected = directory.rename(self.root / "redirected")
+        directory.symlink_to(redirected)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            self.action(net.restore)
+        self.assertFalse((redirected / "network-restored").exists())
 
     def test_live_guest_links_block_cleanup(self):
         self.prepare_appliance()
@@ -195,23 +239,32 @@ class SnapshotTests(unittest.TestCase):
         self.assertNotIn(("netplan", "apply"), self.calls)
 
     def test_shutdown_requires_matching_identity(self):
-        conf = self.write("etc/vopnsense/install.toml", 'runtime_root_uuid = "ours"')
+        self.installation()
 
         def guest(*args):
             if args == ("list", "--all", "--uuid"):
                 return "foreign\nmanaged"
             if args[0] == "dumpxml":
-                install = "ours" if args[1] == "managed" else "another"
+                install = INSTALL_ID if args[1] == "managed" else "another"
                 return (f'<domain><name>vOPNsense</name><metadata><vop:identity '
                         f'xmlns:vop="urn:vopnsense" install="{install}" id="{args[1]}"/>'
                         '</metadata></domain>')
             if args == ("list", "--uuid"):
-                return "" if ("shutdown", "managed") in self.calls else "managed"
+                return "" if sleep.call_count >= stopped_at else "managed"
             self.calls.append(args)
             return ""
 
-        with patch.object(net, "virsh", guest):
-            net.stop_guest(conf, [])
+        with (patch.object(net, "virsh", guest), patch.object(net.time, "sleep") as sleep,
+              patch.object(net.time, "monotonic", side_effect=lambda: sleep.call_count)):
+            stopped_at = 120
+            net.stop_appliance({"links": []})
+            self.assertEqual(sleep.call_count, 120)
+            sleep.reset_mock()
+            stopped_at = 121
+            with self.assertRaisesRegex(ValueError, "Guest still running"):
+                net.stop_appliance({"links": []})
+            self.assertEqual(sleep.call_count, 120)
+        self.assertNotIn(("destroy", "managed"), self.calls)
         self.assertIn(("autostart", "--disable", "managed"), self.calls)
         self.assertIn(("shutdown", "managed"), self.calls)
         self.assertFalse(any("foreign" in c for c in self.calls))

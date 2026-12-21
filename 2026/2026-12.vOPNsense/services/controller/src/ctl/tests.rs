@@ -571,6 +571,49 @@ async fn area_commands_against_a_stub() {
     assert!(s.sock.exists());
 }
 
+#[test]
+fn stopped_installation_with_restricted_config_directory() {
+    let pointer = vop_storage::bootstrap::InstallToml::default_path();
+    let socket = client::installed_socket();
+    let mut env = CtlEnv {
+        install_toml: pointer.to_owned(),
+        installed_socket: socket.to_owned(),
+        ..CtlEnv::default()
+    };
+    let probe = |marker: &'static str| {
+        move |path: &Path| {
+            if path == pointer {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(path == Path::new(marker))
+            }
+        }
+    };
+    let release = "/opt/vopnsense/current";
+    let unit = "/etc/systemd/system/vopnsensed.service";
+    assert!(installed_with(&env, probe(release)));
+    assert!(installed_with(&env, probe(unit)));
+    assert!(!installed_with(&env, probe("")));
+    // A missing pointer is a first setup even with a staged release.
+    assert!(!installed_with(&env, |p| Ok(p == Path::new(release))));
+    env.api_sock = Some(socket.display().to_string());
+    assert!(installed_with(&env, probe(unit)));
+    env.api_sock = Some("/tmp/custom.sock".into());
+    assert!(!installed_with(&env, probe(unit)));
+    env.api_sock = None;
+    env.installed_socket = "/tmp/custom.sock".into();
+    assert!(!installed_with(&env, probe(release)));
+    env.installed_socket = socket.to_owned();
+    env.install_toml = "/tmp/custom.toml".into();
+    assert!(!installed_with(&env, |path| {
+        if path == env.install_toml {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        } else {
+            Ok(path == Path::new(unit))
+        }
+    }));
+}
+
 #[tokio::test]
 async fn unreachable_controller_and_open_gui() {
     let dir = tempfile::tempdir().expect("tmp");
@@ -740,6 +783,7 @@ async fn unreachable_controller_and_open_gui() {
     let (code, _, err) = exec(parse(&["open-gui"]), &installed, &sys).await;
     assert_eq!(code, exit::UNAVAILABLE);
     assert!(err.contains("unresponsive"));
+    assert!(err.contains("sudo systemctl start vopnsensed"));
     assert_eq!(sys.spawned.lock().len(), before);
     drop(app);
 }

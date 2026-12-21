@@ -270,6 +270,52 @@ async fn wiring_installs_the_ca_and_distributes_it() {
 }
 
 #[tokio::test]
+async fn recovered_guest_trust_waits_for_reconnection_without_failed_operations() {
+    let dir = tempfile::tempdir().expect("tmp");
+    let app = AppContext::fake(&dir.path().join("app")).expect("fake");
+    let ctx = app.ctx.clone();
+    with_root(&app, dir.path());
+    apply_ecdsa(&ctx).await;
+    assert!(try_wire(&ctx, deps()).await);
+    assert!(!ctx.setup.read().activated);
+    assert!(!ctx.ports.guest.is_connected());
+    let before = ctx.ops.list(100).expect("operations").len();
+    for _ in 0..2 {
+        ca::periodic(&ctx).await.expect("offline tick");
+        assert_eq!(ctx.ops.list(100).expect("operations").len(), before);
+        assert_eq!(
+            ctx.areas.proxy_ca_cache.pending_trust_distribution(),
+            Some((vec![1], Some(1)))
+        );
+    }
+
+    let echo = TrustEcho::default();
+    let server = guest(echo.clone()).await;
+    Mock::given(method("PUT"))
+        .and(path(gp::ENROLL_PAGE))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&server)
+        .await;
+    connect(&ctx, &server);
+    ca::periodic(&ctx).await.expect("online tick");
+    let retry = ctx
+        .ops
+        .list(100)
+        .expect("operations")
+        .into_iter()
+        .find(|op| op.kind == "ca.trust.retry")
+        .expect("distribution queued");
+    let op = ctx.ops.wait(retry.id).await.expect("retry");
+    assert_eq!(
+        op.state,
+        vop_domain::operation::OperationState::Succeeded,
+        "{op:?}"
+    );
+    assert_eq!(ctx.areas.proxy_ca_cache.pending_trust_distribution(), None);
+    assert_eq!(echo.seen.lock().expect("updates").len(), 1);
+}
+
+#[tokio::test]
 async fn a_mismatching_guest_answer_keeps_the_distribution_pending() {
     let dir = tempfile::tempdir().expect("tmp");
     let app = AppContext::fake(&dir.path().join("app")).expect("fake");

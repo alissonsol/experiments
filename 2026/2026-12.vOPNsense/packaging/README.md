@@ -70,7 +70,9 @@ followed and a symlinked layout entry is left untouched), add
 the invoking operator (`PKEXEC_UID`) to `vopnsense-admin`, grant QEMU access
 (below), and enable `vopnsense-boot-guard.service`,
 `vopnsense-mgmt-guard.service`, `vopnsense-privileged.socket` and
-`vopnsensed.service`. Only as the last steps does it switch
+`vopnsensed.service` on first install. An upgrade preserves disabled
+controller autostart, including after offline network recovery. Only as
+the last steps does it switch
 `/opt/vopnsense/current` to the new release, write `install.toml`, restart
 the helper socket, start the management-link guard (a no-op when it is
 already active; it may be inactive on an upgrade from a release without it,

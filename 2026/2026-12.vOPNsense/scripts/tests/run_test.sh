@@ -18,6 +18,8 @@ mk_run_root() {
   mkdir -p "$TEST_TMP/bin"
   printf '#!/usr/bin/env bash\nexit 2\n' > "$TEST_TMP/bin/getent"
   chmod 0755 "$TEST_TMP/bin/getent"
+  # Never query or start the test host's real services.
+  fake_cmd "$TEST_TMP/bin/systemctl" 1
   export PATH="$TEST_TMP/bin:$PATH"
   export VOP_INSTALLED_PREFIX="$TEST_TMP/opt/current"
   unset VOPNSENSE_RUN_SG VOPNSENSE_API_SOCK VOP_UPGRADE_FROM DISPLAY WAYLAND_DISPLAY
@@ -62,6 +64,7 @@ printf 'release=%s\n' "\$VOPNSENSE_RELEASE_DIR" >> "$TEST_TMP/ctl.log"
 printf 'project=%s\n' "\$VOPNSENSE_PROJECT_DIR" >> "$TEST_TMP/ctl.log"
 if [[ "\$*" == "operations list" ]]; then
   [[ "\$VOPNSENSE_API_SOCK" == /run/vopnsense/api.sock ]] || exit 69
+  if [[ -e "$TEST_TMP/ctl-error" ]]; then exit "\$(cat "$TEST_TMP/ctl-error")"; fi
   cat "$TEST_TMP/operations.json" || exit 69
 fi
 exit ${1:-0}
@@ -277,6 +280,83 @@ test_upgrade_deferred_on_queued_running_or_unknown_operations() {
   done
   rm "$TEST_TMP/operations.json"
   assert_rc 75 "$R/run.sh" --upgrade-service
+  assert_no_path "$VOP_PKEXEC.log"
+}
+
+mk_stopped_controller() {
+  cat > "$TEST_TMP/unit" <<'STATE'
+LoadState=loaded
+ActiveState=inactive
+SubState=dead
+UnitFileState=disabled
+Job=
+MainPID=0
+Result=success
+STATE
+  cat > "$TEST_TMP/bin/systemctl" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$TEST_TMP/systemctl.log"
+case "\$1" in
+  show) cat "$TEST_TMP/unit" ;;
+  start) [[ "\$2" == vopnsensed.service && ! -e "$TEST_TMP/start-denied" ]] ;;
+  *) exit 99 ;;
+esac
+STUB
+  printf '%s\n' 69 > "$TEST_TMP/ctl-error"
+}
+
+test_upgrade_after_offline_restore_starts_the_installed_controller() {
+  mk_older_install
+  mk_stopped_controller
+  fake_cmd "$TEST_TMP/bin/zenity" 0
+  WAYLAND_DISPLAY=wayland-0 assert_rc 0 "$R/run.sh"
+  assert_contains "$OUT" "start it once"
+  assert_line "$VOP_PKEXEC.log" "$VOP_INSTALLED_PREFIX/libexec/vopnsense-install --release $REL --start"
+  assert_line "$TEST_TMP/ctl.log" "argv=open-gui"
+  assert_not_contains "$(cat "$TEST_TMP/systemctl.log")" "start vopnsensed"
+}
+
+test_stopped_upgrade_requires_clean_systemd_state_and_unreachable_api() {
+  mk_older_install
+  local change response
+  for change in LoadState=not-found ActiveState=active ActiveState=activating SubState=running UnitFileState=enabled MainPID=32 Job=27 Result=exit-code; do
+    mk_stopped_controller
+    sed -i "s/^${change%%=*}=.*/$change/" "$TEST_TMP/unit"
+    assert_rc 75 "$R/run.sh" --upgrade-service
+  done
+  mk_stopped_controller
+  sed -i '/^Job=/d' "$TEST_TMP/unit"
+  assert_rc 75 "$R/run.sh" --upgrade-service
+  mk_stopped_controller
+  printf '%s\n' 77 > "$TEST_TMP/ctl-error"
+  assert_rc 75 "$R/run.sh" --upgrade-service
+  rm "$TEST_TMP/ctl-error"
+  for response in '{"operations":[{"state":"running"}]}' '{"operations":[{"state":"queued"}]}' '{}' invalid; do
+    printf '%s\n' "$response" > "$TEST_TMP/operations.json"
+    assert_rc 75 "$R/run.sh" --upgrade-service
+  done
+  assert_no_path "$VOP_PKEXEC.log"
+  assert_not_contains "$(cat "$TEST_TMP/ctl.log")" "open-gui"
+}
+
+test_stopped_matching_install_needs_consent_for_one_time_start() {
+  mk_older_install
+  ln -sfn "$REL" "$VOP_INSTALLED_PREFIX"
+  mk_stopped_controller
+  assert_rc 69 "$R/run.sh"
+  assert_contains "$OUT" "sudo systemctl start vopnsensed.service"
+  DISPLAY=:0 assert_rc 69 "$R/run.sh"
+  assert_not_contains "$(cat "$TEST_TMP/systemctl.log")" "start vopnsensed"
+  assert_no_path "$TEST_TMP/ctl.log"
+  fake_cmd "$TEST_TMP/bin/zenity" 0
+  touch "$TEST_TMP/start-denied"
+  DISPLAY=:0 assert_rc 69 "$R/run.sh"
+  assert_contains "$OUT" "Controller start failed"
+  assert_no_path "$TEST_TMP/ctl.log"
+  rm "$TEST_TMP/start-denied"
+  DISPLAY=:0 assert_rc 0 "$R/run.sh"
+  assert_line "$TEST_TMP/systemctl.log" "start vopnsensed.service"
+  assert_line "$TEST_TMP/ctl.log" "argv=open-gui"
   assert_no_path "$VOP_PKEXEC.log"
 }
 

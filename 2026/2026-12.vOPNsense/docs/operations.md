@@ -112,9 +112,20 @@ launch, `./run.sh` compares the installed release directory, build metadata
 and checksum manifest with the local build. When they differ it warns you.
 On desktops with Zenity, **Upgrade and restart** requests an authorized
 installation and **Open existing service** keeps recovery available.
-The upgrade requires a tested build and defers if the service reports
-pending operations or cannot be checked. Avoid starting another operation
-while the installer runs. Check that **Restore Ubuntu networking**
+The upgrade requires a tested build. Pending operations, a failed unit or
+an unverifiable controller state defer the upgrade. Avoid starting another
+operation while the installer runs.
+
+[Offline recovery](recovery.md#offline-recovery-from-setup) stops and disables
+the controller, so its API socket disappears. If systemd confirms a clean
+stop with autostart disabled, no process and no job queued, an explicit
+upgrade can proceed. It starts the controller once and leaves autostart
+disabled. For an already installed matching release, choose **Start
+controller** in the desktop prompt or run `sudo systemctl start vopnsensed.service`
+and retry `./run.sh`. Check the running state with `systemctl is-active vopnsensed`
+and the boot setting with `systemctl is-enabled vopnsensed`.
+
+Check that **Restore Ubuntu networking**
 appears in the header. On older installations, [check the backup dates](recovery.md#4-deactivate-and-restore)
 before relying on the default.
 
@@ -404,8 +415,9 @@ does the following:
   `/etc/vopnsense/master.cred`;
 - prepares the runtime root, creates missing `vm/`, `cache/` and `images/`
   directories and adds you to `vopnsense-admin`;
-- enables `vopnsense-boot-guard.service`, `vopnsense-privileged.socket` and
-  `vopnsensed.service`;
+- enables `vopnsense-boot-guard.service`, `vopnsense-mgmt-guard.service`
+  and `vopnsense-privileged.socket`. The first install also enables
+  `vopnsensed.service`. Upgrades preserve disabled controller autostart.
 - as its last step, switches `/opt/vopnsense/current` and writes
   `install.toml`.
 

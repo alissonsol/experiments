@@ -126,6 +126,41 @@ test_dry_run_reinstall_keeps_keys_and_runtime_root() {
   assert_not_contains "$(cat "$DEST/.vopnsense-install-plan")" "systemctl start vopnsensed.service" "--start restarts"
 }
 
+test_upgrade_preserves_disabled_controller_autostart() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  local plan="$DEST/.vopnsense-install-plan"
+  local enable="systemctl enable vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket"
+  assert_line "$plan" "$enable vopnsensed.service"
+  # Offline restoration leaves the installed unit and removes its enablement link.
+  REL="$TEST_TMP/dist/releases/20261215T000000Z-def456"
+  make_release "$REL"
+  assert_rc 0 dry_install --start
+  assert_line "$plan" "$enable"
+  assert_not_contains "$(cat "$plan")" "enable vopnsensed.service"
+  assert_line "$plan" "systemctl restart vopnsense-privileged.socket"
+  assert_line "$plan" "systemctl start vopnsense-mgmt-guard.service"
+  assert_line "$plan" "systemctl reload vopnsense-mgmt-guard.service"
+  assert_line "$plan" "systemctl restart vopnsensed.service"
+  assert_rc 0 dry_install
+  assert_line "$plan" "$enable"
+  assert_line "$plan" "systemctl try-restart vopnsensed.service"
+}
+
+test_upgrade_enables_controller_when_previously_enabled_or_missing() {
+  setup_release
+  assert_rc 0 dry_install --runtime-root "$RR"
+  local dir="$DEST/etc/systemd/system" plan="$DEST/.vopnsense-install-plan"
+  local enable="systemctl enable vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsensed.service"
+  mkdir -p "$dir/multi-user.target.wants"
+  ln -s ../vopnsensed.service "$dir/multi-user.target.wants/vopnsensed.service"
+  assert_rc 0 dry_install
+  assert_line "$plan" "$enable"
+  rm "$dir/multi-user.target.wants/vopnsensed.service" "$dir/vopnsensed.service"
+  assert_rc 0 dry_install
+  assert_line "$plan" "$enable"
+}
+
 test_dry_run_handover_queues_the_start() {
   setup_release
   assert_rc 0 dry_install --runtime-root "$RR" --handover

@@ -286,6 +286,24 @@ to verify forwarding and inspection separately. The regression test
 `reviewed_ipv4_setup_delivers_the_scanner_and_proxy_chain` checks the
 rendered LAN, scanner budget and restart order using a simulated guest.
 
+### Offline build and relaunch after network recovery (2026-12-21)
+
+On the MS-A2 the 00:09 UTC build failed in both the workspace test and
+coverage runs. The positive control in `no_outbound_telemetry.rs` tried to
+connect a UDP socket to `192.0.2.1` before starting the controller. With
+no route the kernel returned `ENETUNREACH`. The failure reproduced in a
+loopback-only namespace. The replacement test passed there using a real
+loopback socket and a copy of its sampled record with an external peer.
+
+The Ubuntu journal shows a clean controller stop at 01:02:45 during
+offline recovery. Guest shutdown took about 45 seconds, exceeding the old
+30-second wait. After the second recovery invocation at 01:03:50,
+`enp4s0` regained `192.168.7.204/24` via DHCP at 01:03:58. The 01:05 build
+succeeded, but the installed controller remained disabled and stopped.
+The launcher could not query pending operations through the absent API
+socket. The [upgrade procedure](operations.md#23-update-an-existing-installation)
+now covers this state and preserves disabled controller autostart.
+
 ## Live VM pre-validation (2026-12-14, stage 4 early)
 
 This is not a qualification run. It is a developer pre-validation of the guest side on a real

@@ -1016,7 +1016,10 @@ pub async fn periodic(ctx: &AppState) -> Result<(), ApiError> {
             },
         ));
         ctx.ops.submit(spec)?;
-    } else if pending && idle {
+    } else if pending && idle && (ctx.setup.read().activated || ctx.ports.guest.is_connected()) {
+        // Offline recovery retains the applied configuration and CA but
+        // deliberately leaves the guest disconnected. Keep delivery pending
+        // until it returns. An active appliance still reports link failures.
         let c2 = ctx.clone();
         let spec = OpSpec::new("ca.trust.retry", ResourceDomain::Ca).step(step(
             "Distribute the pending guest trust store",

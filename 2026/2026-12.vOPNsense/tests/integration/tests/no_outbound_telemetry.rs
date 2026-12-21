@@ -5,15 +5,16 @@
 //! No outbound telemetry (REQ-006, design 24.1): while the controller
 //! activates the appliance (real helper, mTLS fake guest agent), serves
 //! its API and SSE, and exports telemetry, the test process opens no
-//! internet socket with a peer outside this machine. The only peers are
-//! the configured fakes on 127.0.0.1 (the fake guest agent and a wiremock
-//! server standing in for a configured endpoint).
+//! internet socket with a peer outside this machine. The fake guest agent,
+//! wiremock endpoint and UDP control all use 127.0.0.1.
 //!
 //! The check samples `/proc/self/net/{tcp,tcp6,udp,udp6}` for this
 //! process's socket inodes (a network namespace would need root). A
-//! positive control proves the sampler sees a non-loopback peer: a UDP
-//! socket `connect`ed to TEST-NET-1 (192.0.2.1), which sends no packet.
+//! connected UDP control verifies peer sampling on loopback. Substituting
+//! TEST-NET-1 in the observed record exercises outbound detection even on
+//! a host with no default route.
 
+use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 use vop_domain::operation::OperationState;
 use vop_itest::Itest;
@@ -25,10 +26,13 @@ use vopnsensed::testkit::valid_config;
 async fn controller_opens_no_outbound_connection() {
     let watcher = Watcher::start(Duration::from_millis(2));
 
-    // Positive control (no traffic: UDP connect only sets the peer).
-    let control = std::net::UdpSocket::bind("0.0.0.0:0").expect("udp");
-    control.connect("192.0.2.1:9").expect("udp connect");
+    // UDP connect sends no traffic, but the kernel still needs a route.
+    let control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("udp");
+    control
+        .connect((Ipv4Addr::LOCALHOST, 9))
+        .expect("udp connect");
     let control_local = control.local_addr().expect("local");
+    let control_peer = control.peer_addr().expect("peer");
 
     // A configured fake endpoint on loopback.
     let fake_endpoint = vop_itest::netwatch::loopback_endpoint().await;
@@ -78,15 +82,15 @@ async fn controller_opens_no_outbound_connection() {
 
     let (samples, seen) = watcher.finish();
     assert!(samples > 10, "{samples} samples");
-    assert!(
-        seen.iter()
-            .any(|s| s.local.port() == control_local.port() && s.is_outbound()),
-        "positive control not observed: {seen:?}"
-    );
-    let outbound: Vec<_> = seen
+    let mut positive = seen
         .iter()
-        .filter(|s| s.is_outbound() && s.local.port() != control_local.port())
-        .collect();
+        .find(|s| s.proto == "udp" && s.local == control_local && s.remote == control_peer)
+        .unwrap_or_else(|| panic!("UDP control not observed: {seen:?}"))
+        .clone();
+    positive.remote.set_ip([192, 0, 2, 1].into());
+    assert!(positive.is_outbound(), "missed outbound peer: {positive:?}");
+
+    let outbound: Vec<_> = seen.iter().filter(|s| s.is_outbound()).collect();
     assert!(outbound.is_empty(), "outbound sockets: {outbound:?}");
     assert!(
         seen.iter()

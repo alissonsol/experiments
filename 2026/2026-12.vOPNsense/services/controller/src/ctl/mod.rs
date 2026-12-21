@@ -589,7 +589,35 @@ async fn trust_admin_cert(
 }
 
 fn installed(env: &CtlEnv) -> bool {
-    env.install_toml.exists() || env.installed_socket.exists()
+    installed_with(env, Path::try_exists)
+}
+
+fn installed_with(env: &CtlEnv, exists: impl Fn(&Path) -> std::io::Result<bool>) -> bool {
+    if exists(&env.installed_socket).unwrap_or(false) {
+        return true;
+    }
+    match exists(&env.install_toml) {
+        Ok(found) => found,
+        // Ordinary operators cannot traverse /etc/vopnsense (0750). When
+        // the service is stopped its runtime socket is also absent.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::PermissionDenied
+                && env.install_toml == vop_storage::bootstrap::InstallToml::default_path()
+                && env.installed_socket == client::installed_socket()
+                && env
+                    .api_sock
+                    .as_deref()
+                    .is_none_or(|s| s.is_empty() || Path::new(s) == client::installed_socket()) =>
+        {
+            [
+                "/opt/vopnsense/current",
+                "/etc/systemd/system/vopnsensed.service",
+            ]
+            .iter()
+            .any(|path| exists(Path::new(path)).unwrap_or(false))
+        }
+        Err(_) => false,
+    }
 }
 
 async fn ensure_controller(
@@ -607,7 +635,7 @@ async fn ensure_controller(
             );
             emit(
                 io.err,
-                "Check `systemctl status vopnsensed`; a second controller is never started.",
+                "Check `systemctl status vopnsensed`. If stopped, run `sudo systemctl start vopnsensed` and retry open-gui. A second controller is never started.",
             );
             return Err(exit::UNAVAILABLE);
         }

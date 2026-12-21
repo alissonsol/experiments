@@ -27,7 +27,7 @@ is in a temporary directory.
 | `sse_fanout_resync.rs` | fan-out to several subscribers, kind filter, `?since=` replay, `resync` after lag and then live events |
 | `auth.rs` | peercred and a configurable admin group (live lookup), OTT login (single use, socket only), 401/403 CSRF/421 Host/403 Origin, logout |
 | `instance_lock.rs` | lock and abstract socket held by a child process ⇒ `prepare` exits 75; released when the holder dies |
-| `no_outbound_telemetry.rs` | no socket with a non-loopback peer during activation, API, SSE and export (`/proc/self/net` sampler with a positive control) |
+| `no_outbound_telemetry.rs` | no socket with a non-loopback peer during activation, API, SSE and export (live loopback UDP socket in `/proc/self/net` and a synthetic external peer, works without a default route) |
 | `attention_flow.rs` | long operator operation ⇒ attention item ⇒ SSE to two subscribers ⇒ browser ack ⇒ broadcast; idempotent |
 | `openapi_drift.rs` | served `/api/v1/openapi.json` == `docs/api/openapi.json` == generated; documented GETs are routed |
 | `guest_contract.rs` | controller `GuestLink` against the real guest agent over mTLS; foreign or missing client certificates are refused |

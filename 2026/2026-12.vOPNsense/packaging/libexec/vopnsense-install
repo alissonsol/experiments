@@ -36,7 +36,8 @@
 #     of the runtime root is not searchable by that user), and makes sure the
 #     controller user is in the QEMU group (VM serial console socket);
 #   * enables vopnsense-boot-guard.service, vopnsense-mgmt-guard.service,
-#     vopnsense-privileged.socket and vopnsensed.service;
+#     vopnsense-privileged.socket and, unless disabled on an existing
+#     installation, vopnsensed.service;
 #   * only then, as the last steps, points /opt/vopnsense/current at the new
 #     release, writes /etc/vopnsense/install.toml and (re)starts the units
 #     (the management-link guard is started if inactive, then reloaded).
@@ -114,7 +115,7 @@ readonly LIBVIRT_UNITS=(libvirtd.service virtqemud.service)
 readonly LIBVIRT_DROPIN="50-vopnsense-runtime-acl.conf"
 readonly MARKER_FILE=".vopnsense-root"
 readonly UNITS=(vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsense-privileged.service vopnsensed.service)
-readonly ENABLE_UNITS=(vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket vopnsensed.service)
+readonly ENABLE_UNITS=(vopnsense-boot-guard.service vopnsense-mgmt-guard.service vopnsense-privileged.socket)
 readonly REQUIRED_RELEASE_FILES=(
   bin/vopnsensed bin/vopnsensectl bin/vopnsense-privileged libexec/vopnsense-install
   packaging/systemd/vopnsensed.service packaging/systemd/vopnsense-privileged.service
@@ -142,7 +143,8 @@ as root through pkexec (polkit action com.vopnsense.install).
                        it is ready: a running controller is restarted on the
                        new release. Without --start, a running controller is
                        restarted too (systemctl try-restart) and a stopped one
-                       stays stopped.
+                       stays stopped. An upgrade preserves disabled controller
+                       autostart even with --start.
   --handover           Like --start, but queue the start without waiting
                        (systemctl start --no-block). Used by the setup-mode
                        controller, which still holds the instance socket and
@@ -914,9 +916,33 @@ add_operator() {
   log "operator $OPERATOR_USER is a member of vopnsense-admin (effective at the next login)"
 }
 
+# APP-005: read the old unit before replacing it. Offline network recovery
+# disables the controller at boot, as can the operator in Startup.
+controller_autostart() {
+  local state
+  if [[ ! -f "$(p "$INSTALL_TOML")" || ! -f "$(p "$UNIT_DIR/vopnsensed.service")" ]]; then
+    return 0
+  fi
+  if [[ $DRY_RUN -eq 1 ]]; then
+    # Use only the simulated root's multi-user.target enablement link.
+    state=disabled
+    if [[ -L "$(p "$UNIT_DIR/multi-user.target.wants/vopnsensed.service")" ]]; then
+      state=enabled
+    fi
+  else
+    # is-enabled reports disabled with a nonzero exit status.
+    state="$(systemctl is-enabled vopnsensed.service)" || true
+  fi
+  case "$state" in
+    enabled) return 0 ;;
+    disabled|enabled-runtime) return 1 ;;
+    *) die "$EX_SOFTWARE" "could not determine vopnsensed.service autostart (state: ${state:-unknown})" ;;
+  esac
+}
+
 enable_units() {
   priv systemctl daemon-reload
-  priv systemctl enable "${ENABLE_UNITS[@]}"
+  priv systemctl enable "${ENABLE_UNITS[@]}" "$@"
 }
 
 # start_units: the last step, after `current` and install.toml are switched.
@@ -944,7 +970,7 @@ start_units() {
   else
     # only a running controller is restarted; a stopped one stays stopped
     priv systemctl try-restart vopnsensed.service
-    log "vopnsensed.service is enabled and starts at boot (or: systemctl start vopnsensed.service); if it was running, it was restarted on this release"
+    log "vopnsensed.service was restarted on this release if it was running"
   fi
 }
 
@@ -953,6 +979,7 @@ start_units() {
 # the runtime root are in place; `current`, install.toml and the unit
 # (re)start come last.
 do_install() {
+  local controller=()
   resolve_release
   resolve_operator
   copy_release
@@ -960,6 +987,11 @@ do_install() {
   resolve_runtime_root
   resolve_qemu_identity
   check_qemu_reach
+  if controller_autostart; then
+    controller+=(vopnsensed.service)
+  else
+    log "preserving disabled vopnsensed.service autostart"
+  fi
   install_integration_files
   create_accounts_and_dirs
   create_keys
@@ -967,7 +999,7 @@ do_install() {
   prepare_runtime_root
   grant_qemu_access
   add_operator
-  enable_units
+  enable_units "${controller[@]}"
   switch_current
   write_install_toml
   start_units

@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from uuid import UUID
 from xml.etree import ElementTree
 
 ROOT = Path("/")
@@ -182,11 +183,21 @@ def virsh(*args):
     return run("virsh", "-c", "qemu:///system", *args)
 
 
-def stop_guest(installation, links):
-    # VM-001: the display name alone does not identify our VM.
+def installation_id(installation):
+    if installation.resolve() != installation:
+        raise ValueError(f"Unexpected symlink in {installation}")
+    for path in (installation.parent, installation):
+        attrs = path.stat()
+        if attrs.st_uid != os.geteuid() or attrs.st_mode & 0o022:
+            raise ValueError(f"Unsafe owner or permissions on {path}")
     install_id = tomllib.loads(installation.read_text()).get("runtime_root_uuid")
-    if not install_id:
+    if not isinstance(install_id, str) or str(UUID(install_id)) != install_id.lower():
         raise ValueError(f"Cannot verify VM ownership from {installation}")
+    return install_id
+
+
+def stop_guest(install_id, links):
+    # VM-001: the display name alone does not identify our VM.
     for uuid in virsh("list", "--all", "--uuid").split():
         xml = ElementTree.fromstring(virsh("dumpxml", uuid))
         identity = xml.find("metadata/{urn:vopnsense}identity")
@@ -195,12 +206,11 @@ def stop_guest(installation, links):
         virsh("autostart", "--disable", uuid)
         if uuid in virsh("list", "--uuid").split():
             virsh("shutdown", uuid)
-            for _ in range(30):
-                if uuid not in virsh("list", "--uuid").split():
-                    break
+            deadline = time.monotonic() + 120
+            while uuid in virsh("list", "--uuid").split():
+                if time.monotonic() >= deadline:
+                    raise ValueError("Guest still running. Stop it and retry. No forced shutdown performed.")
                 time.sleep(1)
-            else:
-                raise ValueError("Guest still running. Stop it and retry. No forced shutdown performed.")
 
     name = "vopnsense-mgmt"
     if "vopmgmt0" not in links and name in virsh("net-list", "--all", "--name").split():
@@ -234,13 +244,32 @@ def stop_appliance(info):
     stop_units("vopnsense-fallback-dnsmasq.service", "vopnsense-fallback-pppd.service")
 
     installation = ROOT / "etc/vopnsense/install.toml"
-    if not installation.exists():
+    installed = installation.exists()
+    if not installed:
         installation = installation.with_suffix(".toml.removed")
-    if installation.exists() and shutil.which("virsh"):
-        stop_guest(installation, info["links"])
+    install_id = installation_id(installation) if installation.exists() else None
+    if install_id and shutil.which("virsh"):
+        stop_guest(install_id, info["links"])
     for tap in ("vop-wan", "vop-lan", "vop-mgmt"):
         if tap not in info["links"] and (ROOT / "sys/class/net" / tap).exists():
             raise ValueError(f"{tap} is still present. Verify the appliance VM is stopped and retry")
+    return install_id if installed else None
+
+
+def record_restoration(install_id):
+    # The stopped controller still has its previous activation state. Give
+    # it a root-owned receipt without writing into its runtime directory.
+    installation = ROOT / "etc/vopnsense/install.toml"
+    if installation_id(installation) != install_id:
+        raise ValueError("The installation changed during network recovery")
+    with tempfile.TemporaryDirectory(dir=installation.parent) as temp:
+        receipt = Path(temp) / "network-restored"
+        with receipt.open("x", encoding="ascii") as stream:
+            stream.write(install_id + "\n")
+            stream.flush()
+            os.fchmod(stream.fileno(), 0o644)
+            os.fsync(stream.fileno())
+        receipt.replace(installation.parent / receipt.name)
 
 
 def restore_managers(info):
@@ -299,7 +328,7 @@ def restore(work):
     if input("Type DEACTIVATE to restore: ") != "DEACTIVATE":
         sys.exit("Cancelled. No network changes made.")
 
-    stop_appliance(info)
+    install_id = stop_appliance(info)
     for path in paths:
         restore_path(work / path.relative_to(ROOT), path)
     # Netplan leaves old virtual devices behind. Keep guards in place until
@@ -318,6 +347,8 @@ def restore(work):
         if dest.exists() and dest.read_text().strip() != value:
             dest.write_text(value + "\n")
     remove_guards()
+    if install_id:
+        record_restoration(install_id)
     print("Ubuntu network settings restored. Check cabling, ip -brief address, ip route and DNS.")
 
 
