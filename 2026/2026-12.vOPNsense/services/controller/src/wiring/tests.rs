@@ -270,6 +270,37 @@ async fn wiring_installs_the_ca_and_distributes_it() {
 }
 
 #[tokio::test]
+async fn inspection_identity_is_rechecked_while_active() {
+    use vop_domain::capability::{CapStatus, CapabilityId};
+    let dir = tempfile::tempdir().expect("tmp");
+    let app = AppContext::fake(&dir.path().join("app")).expect("fake");
+    let ctx = &app.ctx;
+    let root = with_root(&app, dir.path());
+    apply_ecdsa(ctx).await;
+    assert!(try_wire(ctx, deps()).await);
+    ca::startup_check(ctx).await.expect("startup");
+    let identity = || {
+        ctx.state
+            .capability(CapabilityId::CaIdentity)
+            .expect("identity")
+    };
+    assert_eq!(identity().status, CapStatus::Verified);
+    app.clock.advance_ms(26_000);
+    ctx.setup.write().activated = true;
+    let _ = ca::periodic(ctx).await;
+    assert_eq!(identity().last_verified, Some(ctx.clock.now()));
+    // A tick may also submit the pending guest trust distribution.
+    if let Some(id) = ctx.ops.busy(vop_domain::operation::ResourceDomain::Ca) {
+        ctx.ops.wait(id).await.expect("trust distribution");
+    }
+    let store = root.dir(Subdir::CaInspection);
+    std::fs::rename(&store, dir.path().join("saved-ca")).expect("move test store");
+    let _ = ca::periodic(ctx).await;
+    assert_eq!(identity().status, CapStatus::Failed);
+    assert!(!store.exists());
+}
+
+#[tokio::test]
 async fn recovered_guest_trust_waits_for_reconnection_without_failed_operations() {
     let dir = tempfile::tempdir().expect("tmp");
     let app = AppContext::fake(&dir.path().join("app")).expect("fake");

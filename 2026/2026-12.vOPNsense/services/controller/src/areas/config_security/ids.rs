@@ -363,6 +363,14 @@ impl IdsState {
     ) -> Result<Option<RuleUpdateReport>, ApiError> {
         let files = parse_texts(texts);
         let candidate = Inventory::from_rule_files(&files, now);
+        // An empty reply during guest startup cannot configure payload
+        // Suricata. Keep any existing inventory and its reviewed decisions.
+        if candidate.rules.is_empty() {
+            return Err(ApiError::new(
+                ApiErrorCode::ServiceUnavailable,
+                "guest IDS inventory contains no usable rules",
+            ));
+        }
         if let Some(cur) = self.inventory()
             && cur.content_hash == candidate.content_hash
         {
@@ -792,6 +800,11 @@ alert tcp any any -> any 443 (msg:\"ET TEST alert\"; sid:2000002; rev:3; classty
         assert_eq!(rep.rules, 2);
         let version = rep.version.clone();
         assert!(dir.path().join(rule_texts_file(&version)).exists());
+        for empty in [vec![], texts("# no active rules yet\n")] {
+            assert!(ids.update_rule_texts(&db, &empty, now).is_err());
+            assert_eq!(ids.inventory().map(|i| i.version), Some(version.clone()));
+            assert_eq!(ids.parsed_rules().len(), 2);
+        }
         // The same content later changes nothing: pending reviews stay valid.
         let later = UtcTimestamp::from_millis(now.0 + 3_600_000);
         assert!(

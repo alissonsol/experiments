@@ -51,15 +51,20 @@ fn file_texts(h: &Itest, target: GuestFileTarget) -> Vec<String> {
         .collect()
 }
 
-/// A harness activated with the runtime wired (ECDSA CA, no RSA keys
-/// generated in tests).
-async fn wired() -> Itest {
+async fn before_activation() -> Itest {
     let h = Itest::new().await.expect("harness");
     h.init_runtime_root().expect("root");
     h.ctx
         .secrets
         .set_master_key(vop_storage::secrets::MasterKey::from_bytes([0x42; 32]));
     wiring::wire_runtime(&h.ctx, WiringDeps::in_process()).expect("wire");
+    h
+}
+
+/// A harness activated with the runtime wired (ECDSA CA, no RSA keys
+/// generated in tests).
+async fn wired() -> Itest {
+    let h = before_activation().await;
     let op = h.activate(ecdsa_config()).await.expect("activate");
     assert_eq!(
         op.state,
@@ -85,6 +90,82 @@ async fn wait_until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     f()
+}
+
+fn guest_rules() -> IdsRuleFiles {
+    let now = UtcTimestamp::now();
+    IdsRuleFiles::new(
+        now,
+        Some("2026.12.1".into()),
+        Some(now),
+        vec![IdsRuleFile::new(
+            "emerging-test.rules",
+            "alert tcp any any -> any 80 (msg:\"vop itest\"; sid:2000001; rev:1;)\n",
+        )],
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn activation_verifies_the_first_ids_policy_before_recovery() {
+    let h = before_activation().await;
+    let area = &h.ctx.areas.config_security;
+    area.install_live_ports(&h.ctx);
+    assert!(area.ids.inventory().is_none());
+    h.guest.set_ids_rules(Some(guest_rules()));
+    let mut cfg = ecdsa_config();
+    cfg.av.approved_limits = Some(vop_domain::config::AvLimits::proposal(
+        vop_domain::units::Bytes(64 << 20),
+    ));
+    let op = h.activate(cfg).await.expect("activate");
+    assert_eq!(op.state, OperationState::Succeeded, "{op:?}");
+    let sync = op
+        .steps
+        .windows(3)
+        .find(|steps| {
+            steps[0].name == "apply configuration"
+                && steps[1].name == "synchronize IDS rules"
+                && steps[2].name == "check recovery status"
+        })
+        .expect("IDS sync between apply and recovery");
+    let pushes: Vec<_> = h
+        .ctx
+        .ops
+        .list(100)
+        .expect("operations")
+        .into_iter()
+        .filter(|o| o.kind == "ids.policy")
+        .collect();
+    assert_eq!(pushes.len(), 1, "{op:?}");
+    let policy = &pushes[0];
+    assert_eq!(policy.state, OperationState::Succeeded, "{policy:?}");
+    assert_eq!(
+        sync[1].message,
+        Some(format!("IDS policy operation {} succeeded", policy.id))
+    );
+    let inventory = area.ids.inventory().expect("inventory");
+    assert_eq!(inventory.rules.len(), 1);
+    let applies = h.guest.config_applies();
+    assert!(
+        applies
+            .iter()
+            .flat_map(|a| &a.sections)
+            .any(|s| s.xpath == "OPNsense/IDS")
+    );
+    assert!(
+        applies
+            .iter()
+            .flat_map(|a| &a.reloads)
+            .any(|r| r.command_line() == "configctl ids restart")
+    );
+    let yaml = file_texts(&h, GuestFileTarget::PayloadSuricataYaml);
+    assert_eq!(yaml.len(), 1);
+    assert!(yaml[0].contains("vop-payload.rules"));
+    let rules = file_texts(&h, GuestFileTarget::PayloadSuricataRules);
+    assert_eq!(rules.len(), 1);
+    assert!(rules[0].contains(&inventory.version));
+    assert!(rules[0].contains("sid:2000001;"));
+    assert!(rules[0].contains("vop_action alert"));
+    h.stop();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -142,16 +223,7 @@ async fn activation_distributes_the_ca_and_syncs_ids_rules() {
     assert_eq!(file_texts(&h, GuestFileTarget::ProbeKey).len(), 1);
 
     // IDS rules from the guest (rule update path of the maintenance area).
-    let now = UtcTimestamp::now();
-    h.guest.set_ids_rules(Some(IdsRuleFiles::new(
-        now,
-        Some("2026.12.1".into()),
-        Some(now),
-        vec![IdsRuleFile::new(
-            "emerging-test.rules",
-            "alert tcp any any -> any 80 (msg:\"vop itest\"; sid:2000001; rev:1;)\n",
-        )],
-    )));
+    h.guest.set_ids_rules(Some(guest_rules()));
     h.ctx.areas.config_security.install_live_ports(&h.ctx);
     let report = vopnsensed::areas::config_security::sync_ids_rules(&h.ctx)
         .await

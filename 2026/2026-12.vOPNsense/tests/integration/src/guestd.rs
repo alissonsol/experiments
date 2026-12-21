@@ -29,10 +29,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use vop_contracts::api;
 use vop_contracts::guest::{
-    AliasUpdate, CacheAdmission, CacheAdmissionStatus, ConfigApplyResult, GuestFileWriteRequest,
-    GuestFileWriteResult, GuestHealth, GuestServiceName, IdsRuleFiles, InspectionCaEntry,
-    InspectionTrustResult, InspectionTrustStatus, InspectionTrustUpdate, Leases, PfKillStates,
-    PfKillStatesResult,
+    AliasUpdate, CacheAdmission, CacheAdmissionStatus, ConfigApply, ConfigApplyResult,
+    GuestFileWriteRequest, GuestFileWriteResult, GuestHealth, GuestServiceName, IdsRuleFiles,
+    InspectionCaEntry, InspectionTrustResult, InspectionTrustStatus, InspectionTrustUpdate, Leases,
+    PfKillStates, PfKillStatesResult,
 };
 use vop_domain::config::{DesiredConfig, VmResources};
 use vopnsensed::areas::lifecycle::fakes::healthy_guest;
@@ -146,6 +146,7 @@ struct GuestState {
     import_notes: Vec<serde_json::Value>,
     trust: InspectionTrustStatus,
     trust_updates: Vec<InspectionTrustUpdate>,
+    config_applies: Vec<ConfigApply>,
     files: Vec<GuestFileWriteRequest>,
     ids_rules: Option<IdsRuleFiles>,
 }
@@ -329,6 +330,20 @@ async fn g_set_trust(
     .into_response()
 }
 
+async fn g_config_apply(
+    State(s): State<Shared>,
+    axum::Json(request): axum::Json<ConfigApply>,
+) -> Response {
+    if let Some(r) = s.enter(&Method::POST, vop_contracts::guest::paths::CONFIG_APPLY) {
+        return r;
+    }
+    if request.validate().is_err() {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    }
+    s.lock().config_applies.push(request);
+    axum::Json(applied()).into_response()
+}
+
 async fn g_files(
     State(s): State<Shared>,
     axum::Json(req): axum::Json<GuestFileWriteRequest>,
@@ -411,6 +426,7 @@ impl FakeGuestd {
             .route(gp::LEASES, get(g_leases))
             .route(gp::CACHE_ADMISSION, post(g_admission))
             .route(gp::INSPECTION_CA, get(g_trust).put(g_set_trust))
+            .route(gp::CONFIG_APPLY, post(g_config_apply))
             .route(gp::FILES, post(g_files))
             .route(gp::IDS_RULES, get(g_ids_rules))
             .fallback(g_other)
@@ -551,6 +567,11 @@ impl FakeGuestd {
     /// The emulated vOPNsense CA entries.
     pub fn trust(&self) -> InspectionTrustStatus {
         self.shared.lock().trust.clone()
+    }
+
+    /// Configuration sections and reloads accepted (`POST /v1/config/apply`).
+    pub fn config_applies(&self) -> Vec<ConfigApply> {
+        self.shared.lock().config_applies.clone()
     }
 
     /// File writes accepted (`POST /v1/files`).

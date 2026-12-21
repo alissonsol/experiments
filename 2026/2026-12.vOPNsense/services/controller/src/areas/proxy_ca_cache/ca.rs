@@ -374,14 +374,18 @@ pub async fn startup_check_for(ctx: &AppState, cfg: &DesiredConfig) -> Result<()
     if !ctx.areas.proxy_ca_cache.ca.is_installed() {
         return Ok(());
     }
-    let result = startup_check_inner(ctx, cfg).await;
+    let result = check_identity(ctx, cfg, ctx.areas.proxy_ca_cache.ca.startup_pending()).await;
     if result.is_ok() {
         ctx.areas.proxy_ca_cache.ca.rt.lock().startup_pending = false;
     }
     result
 }
 
-async fn startup_check_inner(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), ApiError> {
+async fn check_identity(
+    ctx: &AppState,
+    cfg: &DesiredConfig,
+    provision: bool,
+) -> Result<(), ApiError> {
     let enrolled = u32::try_from(active_clients(ctx).map_err(|f| f.0)?.len()).unwrap_or(u32::MAX);
     let now = ctx.clock.now();
     let c2 = ctx.clone();
@@ -394,7 +398,7 @@ async fn startup_check_inner(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), 
                 ca_cfg.expiry_warning_days,
                 enrolled,
             )?;
-            if out == StartupOutcome::NeedsInitialGeneration {
+            if provision && out == StartupOutcome::NeedsInitialGeneration {
                 vop_certs::ca::provision_initial(
                     &mut *b.store,
                     &b.keygen,
@@ -460,7 +464,18 @@ async fn startup_check_inner(ctx: &AppState, cfg: &DesiredConfig) -> Result<(), 
                 &format!("the inspection CA is not usable ({error}); interception is disabled under the failure policy. It is never regenerated automatically: restore the authorized pair from a backup, or rotate."),
             );
         }
-        StartupOutcome::NeedsInitialGeneration => {}
+        StartupOutcome::NeedsInitialGeneration => {
+            let detail = "inspection CA generation missing after provisioning";
+            ctx.state.update_capability(CapabilityId::CaIdentity, |c| {
+                c.mark(CapStatus::Failed, detail);
+            });
+            ctx.state.raise_alarm(
+                "ca-identity-failed",
+                AlarmSeverity::Critical,
+                Component::Certificates,
+                detail,
+            );
+        }
     }
     let recs = records(ctx).map_err(|f| f.0)?;
     let compromised_unreplaced = find_state(&recs, CaGenerationState::Active).is_none()
@@ -987,11 +1002,14 @@ pub async fn sync_enroll_page(ctx: &AppState) -> Result<(), ApiError> {
 /// enrollment page sync.
 pub async fn periodic(ctx: &AppState) -> Result<(), ApiError> {
     let ca = &ctx.areas.proxy_ca_cache.ca;
+    // Revalidate the actual pair during operation. A health tick after
+    // provisioning must never create a replacement for a missing generation.
     if ca.is_installed()
-        && ca.startup_pending()
+        && (ca.startup_pending() || ctx.setup.read().activated || ctx.ports.guest.is_connected())
+        && ctx.ops.busy(ResourceDomain::Ca).is_none()
         && let Err(e) = startup_check(ctx).await
     {
-        tracing::warn!(error = %e, "inspection CA start-up check failed");
+        tracing::warn!(error = %e, "inspection CA check failed");
     }
     seed_trust(ctx);
     let (due, pending) = {

@@ -462,7 +462,15 @@ completed steps in reverse order:
 | VM start with links down | VM stopped |
 | unattended bootstrap over the serial console (config.xml, guest bundle, `vop-guestd`) | guest link dropped |
 | configuration apply | — (revision stays applied) |
+| synchronize IDS rules and wait for the guest to apply the policy | — (policy follows the applied revision) |
 | links up once the guest is healthy | recovery stopped |
+
+The first network IDS restart installs the rules that payload Suricata
+needs. **Synchronize IDS rules** reads them from the guest and waits for
+any resulting `ids.policy` operation before recovery checks the services.
+New rules only raise alerts until reviewed. If this step reports a warning,
+check the operation details and **Monitoring › Overview**. A completed
+activation can still have forwarding blocked under the fail-closed policy.
 
 Activation saves Ubuntu network settings before taking over the NICs.
 A later **Apply** that changes the host bridge topology also takes a

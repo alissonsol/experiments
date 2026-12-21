@@ -459,6 +459,37 @@ pub fn prepare(args: &Args, accounts: Arc<dyn Accounts>) -> Result<Prepared, Dae
     }
 }
 
+/// Check that a local GUI can still reach this controller's listener.
+/// The socket path can disappear or be replaced while the listener stays open.
+async fn check_api_socket(ctx: &AppState, socket: &SocketName) {
+    let probe = crate::server::connect(socket);
+    let live = match tokio::time::timeout(std::time::Duration::from_secs(1), probe).await {
+        Ok(Ok(stream)) => stream
+            .peer_cred()
+            .is_ok_and(|peer| peer.pid() == Some(nix::unistd::getpid().as_raw())),
+        _ => false,
+    };
+    ctx.state.update_capability(CapabilityId::Gui, |c| {
+        if live {
+            c.mark_verified(ctx.clock.now(), format!("API on {socket}"));
+        } else {
+            c.mark(
+                CapStatus::Failed,
+                format!("controller API unreachable on {socket}"),
+            );
+        }
+    });
+}
+
+async fn monitor_api_socket(ctx: AppState, socket: SocketName) {
+    loop {
+        tokio::select! {
+            () = ctx.shutdown.cancelled() => return,
+            () = tokio::time::sleep(crate::ticks::HEALTH_TICK) => check_api_socket(&ctx, &socket).await,
+        }
+    }
+}
+
 /// Serves until `shutdown` is cancelled. `ready` is called once every
 /// listener is bound.
 pub async fn serve(
@@ -534,11 +565,8 @@ pub async fn serve(
     if let Some((pointer, initial)) = prepared.install_pointer.clone() {
         tasks.spawn(watch_install_pointer(ctx.clone(), pointer, initial));
     }
-    ctx.state.update_capability(CapabilityId::Gui, |c| {
-        c.status = CapStatus::Verified;
-        c.detail = format!("API on {}", prepared.socket);
-        c.last_verified = Some(ctx.clock.now());
-    });
+    check_api_socket(&ctx, &prepared.socket).await;
+    tasks.spawn(monitor_api_socket(ctx.clone(), prepared.socket.clone()));
     crate::ticks::check_runtime_root(&ctx);
     if !ctx.is_setup() {
         crate::areas::start_all(ctx.clone()).await;
@@ -675,6 +703,27 @@ mod tests {
         std::fs::write(&file, b"x").expect("write");
         assert_eq!(code(secure_private_dir(&file, uid)), 78);
         assert_eq!(code(secure_private_dir(&file.join("sub"), uid)), 78);
+    }
+
+    #[tokio::test]
+    async fn gui_health_checks_the_current_listener_and_expires_without_it() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(&dir.path().join("app")).expect("fake");
+        let path = dir.path().join("api.sock");
+        let socket = SocketName::Path(path.clone());
+        let listener = bind_socket(&socket, None).expect("bind");
+        let gui = || app.ctx.state.capability(CapabilityId::Gui).expect("gui");
+        check_api_socket(&app.ctx, &socket).await;
+        let first = gui().last_verified.expect("verified");
+        app.clock.advance_ms(26_000);
+        check_api_socket(&app.ctx, &socket).await;
+        let refreshed = gui().last_verified.expect("refreshed");
+        assert!(refreshed > first);
+        std::fs::remove_file(path).expect("unlink");
+        check_api_socket(&app.ctx, &socket).await;
+        assert_eq!(gui().status, CapStatus::Failed);
+        assert_eq!(gui().last_verified, Some(refreshed));
+        drop(listener);
     }
 
     #[tokio::test]

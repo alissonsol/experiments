@@ -113,6 +113,15 @@ async fn activation_happy_path() {
     );
     assert!(h.vm_running());
     assert!(h.links_up());
+    // The start event can precede registration and the libvirt subscription.
+    // The initial domain query must supply both observations on its own.
+    for id in [
+        vop_domain::capability::CapabilityId::Hypervisor,
+        vop_domain::capability::CapabilityId::Vm,
+    ] {
+        let cap = h.ctx().state.capability(id).expect("registered");
+        assert!(cap.is_fresh_verified(h.ctx().clock.now(), 0), "{cap:?}");
+    }
     assert_eq!(
         h.fakes.provisioner.calls(),
         vec!["prepare_image", "prepare_disks", "bootstrap"]

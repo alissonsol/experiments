@@ -373,17 +373,6 @@ async fn an_unsupported_guest_release_refuses_rendering() {
     );
 }
 
-/// Waits for the single operation of `now` that is not in `before`.
-async fn settle(
-    ctx: &AppContext,
-    before: &[vop_domain::ids::OperationId],
-    now: &[vop_domain::ids::OperationId],
-) -> vop_domain::operation::Operation {
-    let new: Vec<_> = now.iter().filter(|id| !before.contains(id)).collect();
-    assert_eq!(new.len(), 1, "one new operation: {new:?}");
-    ctx.ops.wait(*new[0]).await.expect("operation")
-}
-
 /// A rule inventory whose policy push did not succeed (live OPNsense
 /// 26.7: the push's render was refused; here the `ids.policy` operation
 /// fails at guest-files) is pushed again by the next sync even though the
@@ -416,9 +405,11 @@ async fn an_unsucceeded_policy_push_is_retried_by_the_next_sync() {
     };
     // 1. The first push fails at guest-files: still pending.
     h.ports.fail_once("guest-files");
-    assert!(sync_ids_rules(ctx).await.expect("sync").is_some());
-    let first_ids = policy_ops(ctx);
-    let first = settle(ctx, &[], &first_ids).await;
+    let (report, push) = sync_ids_rules_with_operation(ctx).await.expect("sync");
+    assert!(report.is_some());
+    let push = push.expect("initial push");
+    assert_eq!(policy_ops(ctx), [push]);
+    let first = ctx.ops.wait(push).await.expect("initial operation");
     assert_ne!(
         first.state,
         vop_domain::operation::OperationState::Succeeded
@@ -427,9 +418,12 @@ async fn an_unsucceeded_policy_push_is_retried_by_the_next_sync() {
     assert!(!texts.path().join(ids::PUSHED_VERSION_FILE).exists());
 
     // 2. The next sync with unchanged files pushes again and succeeds.
-    assert!(sync_ids_rules(ctx).await.expect("sync").is_none());
+    let (report, retry) = sync_ids_rules_with_operation(ctx).await.expect("sync");
+    assert!(report.is_none());
+    let retry = retry.expect("pending push has its own operation even without a report");
+    assert_ne!(push, retry);
     assert_eq!(policy_ops(ctx).len(), 2, "the pending push is retried");
-    let second = settle(ctx, &first_ids, &policy_ops(ctx)).await;
+    let second = ctx.ops.wait(retry).await.expect("retry operation");
     assert_eq!(
         second.state,
         vop_domain::operation::OperationState::Succeeded
@@ -442,7 +436,8 @@ async fn an_unsucceeded_policy_push_is_retried_by_the_next_sync() {
     );
 
     // 3. Nothing pending: an unchanged sync is a no-op.
-    assert!(sync_ids_rules(ctx).await.expect("sync").is_none());
+    let (report, push) = sync_ids_rules_with_operation(ctx).await.expect("sync");
+    assert!(report.is_none() && push.is_none());
     assert_eq!(policy_ops(ctx).len(), 2, "unchanged files, nothing pending");
 
     // 4. After a restart the persisted marker is read back.

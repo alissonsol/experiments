@@ -9,6 +9,20 @@
 # to them.
 # shellcheck shell=bash
 
+test_payload_stop_preserves_the_icapd_listener() {
+  local rc="$PROJECT/packaging/opnsense/rc.d/vop_payload_suricata"
+  mkdir -p "$TEST_TMP/vopnsense"
+  touch "$TEST_TMP/vopnsense/payload-eve.sock" "$TEST_TMP/vop_payload_suricata.pid"
+  {
+    printf 'load_rc_config() { :; }\nrun_rc_command() { :; }\n'
+    sed -e '/^\. \/etc\/rc.subr/d' -e "s#/var/run/#$TEST_TMP/#g" "$rc"
+    printf 'vop_payload_suricata_postcmd\n'
+  } > "$TEST_TMP/rc.sh"
+  assert_rc 0 sh "$TEST_TMP/rc.sh"
+  assert_no_path "$TEST_TMP/vop_payload_suricata.pid"
+  assert_file "$TEST_TMP/vopnsense/payload-eve.sock"
+}
+
 # cache_disk DEVICE FSTYPE: runs vop_cache_disk of the rc script; the stubs
 # log to $TEST_TMP/bin/<command>.log.
 cache_disk() {

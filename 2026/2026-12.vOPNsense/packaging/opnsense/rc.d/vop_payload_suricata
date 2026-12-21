@@ -106,7 +106,9 @@ vop_payload_suricata_dirs()
 
 vop_payload_suricata_postcmd()
 {
-	rm -f "${vop_payload_suricata_child_pidfile}" /var/run/vopnsense/payload-eve.sock
+	# vop-icapd owns the EVE listener. A rules-only restart must be
+	# able to reconnect to that same socket.
+	rm -f "${vop_payload_suricata_child_pidfile}"
 }
 
 vop_payload_suricata_configtest()

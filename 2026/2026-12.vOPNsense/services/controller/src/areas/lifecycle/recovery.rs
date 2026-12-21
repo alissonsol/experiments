@@ -566,6 +566,37 @@ fn libvirt_state(s: DomainState) -> VmRunState {
     }
 }
 
+/// A successful libvirt query verifies the hypervisor. Only a definite
+/// domain state verifies or fails the VM. Sampling never drives recovery
+/// transitions or consumes expected stops.
+pub(crate) fn observe_domain(
+    ctx: &AppState,
+    runtime: &tokio::sync::watch::Receiver<RecoveryStatus>,
+    state: Option<DomainState>,
+) {
+    use vop_domain::capability::CapabilityId;
+
+    // A slow probe can outlive the runtime it was taken for.
+    if !ctx
+        .areas
+        .lifecycle
+        .subscribe_recovery()
+        .is_some_and(|active| active.same_channel(runtime))
+    {
+        return;
+    }
+    capabilities::mark(ctx, CapabilityId::Hypervisor, true, "libvirt answers");
+    match state {
+        None | Some(DomainState::Unknown | DomainState::NoState) => {}
+        Some(state) => capabilities::mark(
+            ctx,
+            CapabilityId::Vm,
+            libvirt_state(state) == VmRunState::Running,
+            &format!("libvirt domain state: {state:?}"),
+        ),
+    }
+}
+
 /// Applies a recovery status to the state service and the area flags.
 pub fn apply_status(ctx: &AppState, s: &RecoveryStatus) {
     let l = &ctx.areas.lifecycle;
@@ -656,6 +687,7 @@ pub async fn start(ctx: &AppState, cfg: &DesiredConfig, boot: bool) -> Result<()
     apply_status(ctx, &rx.borrow());
     *l.recovery.write() = Some(handle);
     drop(forward);
+    let initial = rx.clone();
     let w = weak.clone();
     let watcher = tokio::spawn(async move {
         while rx.changed().await.is_ok() {
@@ -680,15 +712,13 @@ pub async fn start(ctx: &AppState, cfg: &DesiredConfig, boot: bool) -> Result<()
     ctx.areas.lifecycle.spawn_task(runtime);
     // Initial libvirt state (the pump reports only transitions).
     if let Some(uuid) = support::vm_uuid(ctx) {
-        let st = ctx
-            .ports
-            .hypervisor
-            .domain_state(uuid)
-            .await
-            .unwrap_or(DomainState::Unknown);
+        let observed = ctx.ports.hypervisor.domain_state(uuid).await;
+        if let Ok(state) = observed {
+            observe_domain(ctx, &initial, Some(state));
+        }
         let _ = events
             .send(Event::Libvirt(LibvirtEvent {
-                state: libvirt_state(st),
+                state: libvirt_state(observed.unwrap_or(DomainState::Unknown)),
                 expected: true,
                 detail: "initial state".into(),
             }))
@@ -1072,6 +1102,63 @@ mod tests {
         let (events, receiver) = tokio::sync::mpsc::channel(4);
         let (_, status) = tokio::sync::watch::channel(status);
         (vop_recovery::RecoveryHandle { events, status }, receiver)
+    }
+
+    #[tokio::test]
+    async fn libvirt_stats_refresh_capabilities_without_replaying_events() {
+        use crate::wiring::metrics;
+        use vop_domain::capability::{CapStatus, CapabilityId};
+
+        let dir = tempfile::tempdir().expect("tmp");
+        let app = AppContext::fake(dir.path()).expect("fake");
+        let ctx = &app.ctx;
+        let l = &ctx.areas.lifecycle;
+        let uuid = Uuid::new_v4();
+        l.store(ctx)
+            .update(|p| {
+                p.vm = Some(store::VmRecord {
+                    uuid,
+                    install_id: Uuid::new_v4(),
+                })
+            })
+            .expect("vm");
+        capabilities::register(ctx, &crate::testkit::valid_config());
+        let (runtime, mut events) = isolated_runtime();
+        *l.recovery.write() = Some(runtime);
+        app.hypervisor.add_foreign_domain(
+            vop_virt::domain_xml::DOMAIN_NAME,
+            uuid,
+            DomainState::Running,
+        );
+        let cap = |id| ctx.state.capability(id).expect("registered");
+        let window = crate::state::DEFAULT_HEALTH_TICK_MS + vop_domain::state::FRESHNESS_GRACE_MS;
+        for state in [DomainState::Running, DomainState::Blocked] {
+            app.clock.advance_ms(window + 1);
+            app.hypervisor.set_state(uuid, state);
+            metrics::tick(ctx).await;
+            for id in [CapabilityId::Hypervisor, CapabilityId::Vm] {
+                assert!(cap(id).is_fresh_verified(ctx.clock.now(), window));
+            }
+        }
+
+        app.clock.advance_ms(window + 1);
+        app.hypervisor
+            .fail_next("domstats", 1, "libvirt unavailable");
+        metrics::tick(ctx).await;
+        assert!(!cap(CapabilityId::Hypervisor).is_fresh_verified(ctx.clock.now(), window));
+        app.hypervisor.set_state(uuid, DomainState::Unknown);
+        metrics::tick(ctx).await;
+        assert!(cap(CapabilityId::Hypervisor).is_fresh_verified(ctx.clock.now(), window));
+        assert!(!cap(CapabilityId::Vm).is_fresh_verified(ctx.clock.now(), window));
+        app.hypervisor.set_state(uuid, DomainState::Paused);
+        metrics::tick(ctx).await;
+        assert_eq!(cap(CapabilityId::Vm).status, CapStatus::Failed);
+        assert!(events.try_recv().is_err());
+
+        let old = l.subscribe_recovery().expect("runtime");
+        *l.recovery.write() = Some(isolated_runtime().0);
+        observe_domain(ctx, &old, Some(DomainState::Running));
+        assert_eq!(cap(CapabilityId::Vm).status, CapStatus::Failed);
     }
 
     #[tokio::test]

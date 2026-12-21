@@ -57,7 +57,7 @@ use vop_contracts::api::paths;
 use vop_contracts::errors::ApiError;
 use vop_contracts::guest::{AliasUpdate, StreamRecord};
 use vop_contracts::names::{VOP_ENROLLED4, VOP_ENROLLED6};
-use vop_domain::ids::ClientId;
+use vop_domain::ids::{ClientId, OperationId};
 use vop_filtering::net::Cidr;
 use vop_storage::secrets::KdfParams;
 use vop_telemetry::{IngestHandle, Store};
@@ -377,8 +377,16 @@ pub fn enrolled_aliases(db: &Db) -> Result<Vec<AliasUpdate>, ApiError> {
 /// Reads the guest's rule files and, when their content changed, rebuilds
 /// the inventory (new rules alert only), refreshes the attribution
 /// context and pushes the IDS part of the applied revision. `Ok(None)`:
-/// nothing changed.
+/// no inventory change, even if a pending push was retried.
 pub async fn sync_ids_rules(ctx: &AppContext) -> Result<Option<ids::RuleUpdateReport>, ApiError> {
+    Ok(sync_ids_rules_with_operation(ctx).await?.0)
+}
+
+/// Activation must wait for the exact policy push, including a retry
+/// with no inventory change, before recovery checks guest health.
+pub(crate) async fn sync_ids_rules_with_operation(
+    ctx: &AppContext,
+) -> Result<(Option<ids::RuleUpdateReport>, Option<OperationId>), ApiError> {
     let area = &ctx.areas.config_security;
     let texts = area.ports().ids_rule_files().await.map_err(|e| {
         ApiError::new(
@@ -409,10 +417,10 @@ pub async fn sync_ids_rules(ctx: &AppContext) -> Result<Option<ids::RuleUpdateRe
             "IDS policy push retried: the push of the current rule inventory has not succeeded"
                 .to_owned()
         }
-        None => return Ok(None),
+        None => return Ok((None, None)),
     };
-    handlers::submit_policy_push(ctx, None, crate::ops::Origin::System, &what).await?;
-    Ok(report)
+    let id = handlers::submit_policy_push(ctx, None, crate::ops::Origin::System, &what).await?;
+    Ok((report, Some(id)))
 }
 
 /// Configuration & security endpoints.

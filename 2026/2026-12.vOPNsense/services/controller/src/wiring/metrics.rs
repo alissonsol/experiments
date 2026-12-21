@@ -358,7 +358,16 @@ pub async fn count_events(ctx: std::sync::Arc<AppContext>) {
 pub async fn tick(ctx: &crate::app::AppState) -> Vec<MetricSample> {
     let now = ctx.clock.now();
     let cur = match crate::areas::lifecycle::support::vm_uuid(ctx) {
-        Some(uuid) => ctx.ports.hypervisor.domstats(uuid).await.ok(),
+        Some(uuid) => {
+            // A healthy domain can run indefinitely without a libvirt
+            // transition. Refresh the evidence from this existing poll.
+            let runtime = ctx.areas.lifecycle.subscribe_recovery();
+            let stats = ctx.ports.hypervisor.domstats(uuid).await.ok();
+            if let (Some(runtime), Some(sample)) = (runtime, &stats) {
+                crate::areas::lifecycle::recovery::observe_domain(ctx, &runtime, sample.state);
+            }
+            stats
+        }
         None => None,
     };
     let available =

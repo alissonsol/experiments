@@ -28,6 +28,7 @@
 //! | VM start, links down         | VM stopped                             |
 //! | unattended bootstrap         | guest link dropped                     |
 //! | configuration apply          | – (revision stays applied)             |
+//! | synchronize IDS rules        | – (policy follows applied revision)    |
 //! | check recovery status        | recovery stopped                       |
 //!
 //! The boot guard step also loads the route guard `inet
@@ -66,6 +67,7 @@ use super::support::{self, invalid_state, read_only, step, step_fn};
 use super::{admin_path, capabilities, exclusivity, host, network, recovery, startup, vm};
 use crate::api::{self, extract::Json as JsonBody, extract::Operator};
 use crate::app::AppState;
+use crate::areas::config_security;
 use crate::config_txn::{ActivationApproval, ActivationGrant};
 use crate::confirm;
 use crate::error::{ApiFailure, ApiResult};
@@ -81,6 +83,7 @@ use vop_contracts::privileged::{PrivOp, PrivOutput};
 use vop_domain::approval::ApprovalKind;
 use vop_domain::capability::{CapStatus, CapabilityId};
 use vop_domain::config::DesiredConfig;
+use vop_domain::ids::RevisionId;
 use vop_domain::operation::{OperationState, ResourceDomain};
 use vop_domain::policy::FailurePolicy;
 use vop_domain::state::LifecyclePhase;
@@ -282,7 +285,7 @@ pub async fn activate(
         }
     };
     let failed = on_failure.clone();
-    let spec = plan(&ctx, &op, draft.config, approval).on_finish(move |result| {
+    let spec = plan(&ctx, &op, revision, draft.config, approval).on_finish(move |result| {
         if result.state != OperationState::Succeeded {
             failed(Some(result.id));
         }
@@ -560,8 +563,58 @@ fn recovery_outcome(
     Some(note)
 }
 
+/// The first IDS restart makes the guest's rule files available. Without
+/// them the initial apply cannot render payload Suricata's configuration.
+async fn sync_activation_ids(
+    ctx: &AppState,
+    revision: RevisionId,
+    cx: &StepCx,
+) -> Result<String, String> {
+    // The operation becomes terminal before the configuration finish hook
+    // records the applied revision and releases its reservation. Refreshing
+    // earlier could push the previous policy or record a no-op as success.
+    let t = ctx.areas.lifecycle.tuning();
+    if !support::wait_until(t.activation_health_timeout, t.poll, || {
+        std::future::ready(ctx.config_txn.applying().is_none())
+    })
+    .await
+    {
+        return Err(format!(
+            "timed out waiting for revision {revision} to be recorded"
+        ));
+    }
+    let applied = ctx.config_txn.applied().map_err(|e| e.message)?;
+    if applied.is_none_or(|(id, _, _)| id != revision) {
+        return Err(format!("revision {revision} is not the applied revision"));
+    }
+    let (_, push) = config_security::sync_ids_rules_with_operation(ctx)
+        .await
+        .map_err(|e| config_security::sys::sync_error_text(&e))?;
+    let Some(id) = push else {
+        return Ok("IDS rule inventory and policy already current".into());
+    };
+    cx.report(format!("waiting for IDS policy operation {id}"));
+    match ctx.ops.wait(id).await {
+        Some(op) if op.state == OperationState::Succeeded => {
+            Ok(format!("IDS policy operation {id} succeeded"))
+        }
+        Some(op) => Err(format!(
+            "IDS policy operation {id} {:?}: {}",
+            op.state,
+            op.message.unwrap_or_default()
+        )),
+        None => Err(format!("IDS policy operation {id} vanished")),
+    }
+}
+
 /// The activation plan (D09).
-fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, approval: ActivationApproval) -> OpSpec {
+fn plan(
+    ctx: &AppState,
+    op: &Operator,
+    revision: RevisionId,
+    cfg: DesiredConfig,
+    approval: ActivationApproval,
+) -> OpSpec {
     let sh = Arc::new(Shared::default());
     let cfg = Arc::new(cfg);
     let mut spec = OpSpec::new("setup.activate", ResourceDomain::Network)
@@ -963,6 +1016,23 @@ fn plan(ctx: &AppState, op: &Operator, cfg: DesiredConfig, approval: ActivationA
                 ))),
                 None => Err(StepError::new("configuration apply vanished")),
             }
+        }
+    }));
+
+    let c = ctx.clone();
+    spec = spec.step(read_only("synchronize IDS rules", move |cx| {
+        let c = c.clone();
+        async move {
+            match sync_activation_ids(&c, revision, &cx).await {
+                Ok(note) => cx.note_step(note),
+                Err(error) => {
+                    // The revision is applied. Recovery still has to verify
+                    // guest health and enforce the selected outage policy.
+                    tracing::warn!(%revision, %error, "activation IDS rule sync failed");
+                    cx.note_step(format!("Warning. IDS rule sync failed. {error}"));
+                }
+            }
+            Ok(())
         }
     }));
 
