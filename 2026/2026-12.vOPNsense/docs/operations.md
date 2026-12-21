@@ -627,7 +627,7 @@ lose connectivity.
 
 - **Setup wizard** (Section 3.3).
 - **Network**, **Firewall & Segmentation**, **Inspection & Exclusions**,
-  **Clients & Enrollment** (including the LAN download page). **Approve
+  **Clients & Enrollment** (including the [LAN setup page and optional PAC](client-enrollment.md#5-lan-device-setup-and-optional-pac)). **Approve
   exclusions** and **Enable/Disable download page** change the draft; use
   **Plan** and **Apply** on the same page to make them effective. To serve
   a page again that was disabled automatically, disable it, apply, then
@@ -694,7 +694,7 @@ unchanged.
 
 | View | Content |
 |---|---|
-| Clients | select active LAN or VLAN DHCPv4 leases, review any new reservations and choose **Authorize selected**. Complete the [trust probe](client-enrollment.md#3-operator-workflow) for each device. Configured clients show routing, binding, CA generation and last probe. |
+| Clients | Share the setup URL and independent CA fingerprint from **Set up a device**. Select active LAN or VLAN DHCPv4 leases, review any new reservations and choose **Authorize selected**. Complete the [trust probe](client-enrollment.md#3-operator-workflow) for each device. Configured clients show routing, binding, CA generation and last probe. |
 | Cache inventory | verified residents only, with verification time and an uncertainty banner |
 | Quarantine | quarantined objects, reinspection |
 | Transactions | hits, misses, exclusions, rejections, incomplete, quarantine, with reasons |
@@ -784,10 +784,10 @@ privileged helper requests keep their own expiry checks.
   enrolled clients can be cached. A healthy cache can have zero hits.
 - **Upgrading an existing VM.** Older guest agents cannot verify the
   store. With the upgraded controller and the VM running, choose
-  **Update cache agent and restart** under **VM lifecycle** and type
+  **Update guest tools and restart** under **VM lifecycle** and type
   `UPDATE`. Schedule a LAN interruption. The controller checks the guest
-  release and installed files, backs up the agent and startup script and
-  stages their replacements before stopping the VM. A failed staging
+  release and installed files, backs up the guest agent, its startup script
+  and the ICAP service, then stages their replacements before stopping the VM. A failed staging
   check leaves the VM running. An ordinary restart skips installation.
   Check **Proxy & cache health** after startup.
 - **WAN MAC address.** A change redefines the VM and takes effect at its

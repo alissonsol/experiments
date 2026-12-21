@@ -9,7 +9,7 @@ export type VmActionRequest = {
  */
 confirmation: string | null, 
 /**
- * On restart only, install this release's cache-aware guest agent
- * before shutdown. Requires the UPDATE confirmation.
+ * On restart only, stage this release's guest agent, startup script
+ * and ICAP responder. Requires the UPDATE confirmation.
  */
 update_cache_agent?: boolean, };

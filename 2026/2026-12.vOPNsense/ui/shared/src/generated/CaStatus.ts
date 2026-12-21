@@ -8,6 +8,14 @@ import type { OperationId } from "./OperationId";
  */
 export type CaStatus = { 
 /**
+ * SHA-256 of the active enrollment ZIP, for independent comparison.
+ */
+zip_sha256: string | null, 
+/**
+ * SHA-256 of the active PowerShell installer.
+ */
+install_script_sha256: string | null, 
+/**
  * Generations.
  */
 generations: Array<CaGenerationView>, 

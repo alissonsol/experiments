@@ -6,10 +6,9 @@ payload IDS, antivirus, cache). Normative sources: spec PRX-003, PRX-006,
 PRX-007, CERT-002–CERT-006; design sections 15.3–15.7 and 16.2–16.4,
 operator decisions D13, D14 and D19.
 
-> **Status.** The enrollment flow, the PowerShell utility (with Pester
-> tests) and the LAN download page are implemented and tested hermetically.
-> The AT-34–AT-39 client matrix (Windows, Ubuntu, macOS) has **not** been
-> run, and the trust probe has not run through a real Squid (FG-04).
+> **Scope.** The client qualification matrix AT-34–AT-39 covers Windows,
+> Ubuntu and macOS. Automated browser checks do not substitute for tests
+> on each physical client and in each application.
 
 ## 1. Direct routing is the default
 
@@ -90,13 +89,24 @@ For stronger separation, put enrolled devices on a managed network
    Each authorized device appears under **Configured clients** as
    `authorized_unverified`. Traffic stays direct until the device passes
    the trust check. Repeat the following steps for each device.
-4. **Arm the probe** (Proxy ▸ Clients ▸ "Arm probe"). The controller
+4. **Install the public CA with the device owner's consent.** In **Proxy ▸
+   Clients ▸ Set up a device**, share the setup URL with the device. Compare
+   the certificate's SHA-256 fingerprint against the administrator's screen
+   over a separate trusted channel. Select the operating system on the LAN
+   page. Ubuntu users can follow the native steps without PowerShell.
+   For the desktop utility, verify the ZIP digest now and run the installer
+   after arming the probe instead (Section 4).
+5. **Arm the probe** (Proxy ▸ Clients ▸ "Arm probe"). The controller
    generates a 128-bit nonce. The guest then redirects **only** this client's
    connections to `enroll-probe.vopnsense.internal:443` through Squid, for
    at most 15 minutes. Its other traffic stays direct.
-5. **The client installs the CA and runs the probe** (Section 4). The
-   utility prints `Verification code: XXXX-XXXX`.
-6. **Type the code** (Proxy ▸ Clients ▸ "Verify code"). The controller
+6. On that device, choose **Open browser check** and **Check this browser**.
+   Use the LAN DNS service and allow JavaScript for the HTTPS check.
+   **Stop on any certificate warning.** Never bypass it. If the browser
+   does not use the system trust store, check that browser's CA settings.
+   Reopen the browser after installing the CA if needed. The browser or
+   the desktop utility displays a code in the form `XXXX-XXXX`.
+7. **Type the code** (Proxy ▸ Clients ▸ "Verify code"). The controller
    recomputes the HMAC from its own nonce, the client's nonce, the client
    address and the active CA fingerprint, and compares in constant time. It
    also checks that the address belongs to this client. On success the client
@@ -104,6 +114,12 @@ For stronger separation, put enrolled devices on a managed network
    connection to some origin cannot produce a valid code: the probe host
    exists only in appliance DNS, and the HMAC key is known only to the
    controller and `vop-icapd`.
+
+The browser check demonstrates that this browser reached the inspection
+service over HTTPS. It cannot detect a warning bypass or attest to other
+applications' trust stores. Verification applies interception to **the
+device**, so check its essential apps before relying on this setup.
+A pinned application can still reject the proxy.
 
 **Trust failures.** After 3 TLS handshake failures from an enrolled client
 within 5 minutes, the client is marked `trust_failed` and an alarm is raised
@@ -180,31 +196,39 @@ store. For other trust stores:
 
 Restart browsers after Install or Remove. No reboot is needed.
 
-## 5. LAN enrollment download page (D19)
+## 5. LAN device setup and optional PAC
 
-Configuration ▸ Clients & Enrollment ▸ "Enrollment download page" (an approved
-configuration change, off by default):
+Choose **Configuration ▸ Clients & Enrollment ▸ Enable download page**,
+select the protected networks and apply the plan. The page is off by default.
+The default time limit is 24 hours. Clear **Disable download page after (h)**
+to keep the page available until explicitly disabled. To turn it off, use
+**Disable download page** and apply the change.
 
-- **What is served.** The page is plain HTTP on the gateway address of each
-  **selected** protected network, port 8089 by default, at
-  `http://enroll.vopnsense.internal:8089/enroll/`. That name resolves only on
-  the selected networks.
-- **Exposure.** pf allows the port only on the selected networks, and only
-  to that network's gateway. WAN, management and the other networks are
-  explicitly blocked. The page is never published through port forwards.
-- **Automatic switch-off.** The page turns itself off after 24 h by
-  default.
-- **Content.** Only the active package files, plus the next generation's
-  package during a rotation. There are no forms, no state changes and no
-  authentication.
-- **Logging.** Each download is logged as an `Enrollment` event and counted.
-  A download does not change enrollment state.
+When the VM confirms its listeners, **Proxy ▸ Clients ▸ Set up a device**
+shows the addresses and independent SHA-256 values. Use the gateway address
+for the device's LAN, for example `http://10.10.10.1:8089/enroll/`.
+The name `enroll.vopnsense.internal` requires appliance DNS. For an existing
+VM without guided setup, use **Update guest tools and restart** during a
+maintenance window.
 
-The page deliberately shows **no fingerprint and no hash as an authority**.
-Its text tells the user to compare the zip's SHA-256 with the
-administrator's screen before trusting anything. Because the script requires
-`-ExpectedSha256` from that screen, a tampered page cannot supply its own
-fingerprint.
+The page serves public certificates, desktop packages and instructions for
+Linux, Windows, macOS, iOS, Android and other systems. Opening it or fetching
+a file never authorizes a client. There are no administrative actions.
+The listener binds only to selected protected gateway addresses. Use an
+independent trusted channel to confirm the certificate, download checksums
+and any privileged commands. The initial page uses plain HTTP and anyone
+able to modify LAN traffic could replace its instructions or downloads.
+
+**Proxy and cache.** Verified clients automatically use transparent
+inspection and caching for eligible requests. A cache hit depends on the
+object and HTTP caching rules. If an application requires an explicit proxy
+and the administrator has enabled one, enter the **PAC URL** in its automatic
+proxy configuration setting **after verification**. An example is
+`http://10.10.10.1:8089/enroll/proxy.pac`. The file sends ordinary web
+requests to this gateway's configured proxy and leaves local destinations
+and the trust probe direct. It grants no permission to use the proxy.
+Use this HTTP file only on a trusted LAN. Remove the setting before leaving
+that network or disabling the page. No automatic proxy discovery is required.
 
 ## 6. Removal
 
@@ -275,11 +299,10 @@ profile in Settings ▸ General ▸ VPN & Device Management, then enable full
 trust in Settings ▸ General ▸ About ▸ Certificate Trust Settings.
 
 **Android.** Settings ▸ Security ▸ Encryption & credentials ▸ Install a
-certificate ▸ CA certificate. Since Android 7, apps ignore user-installed CAs
-unless they opt in, so most apps fail under interception. Only browsers and
-apps that trust user CAs work.
+certificate ▸ CA certificate. Apps targeting Android 7 or later may ignore
+user-installed CAs unless they opt in. Test each essential application.
 
-Phones and tablets cannot run the trust probe: a browser does not show the
-`X-Vop-Probe` header. **Without a verified probe, such a device cannot become
-`active`.** Leave such devices direct-routed. That is the supported mode for
-them.
+Use the browser check in Section 3 on phones and tablets. Leave the device
+direct-routed if it cannot complete the check safely or essential applications
+cannot work with inspection. See [Apple's certificate trust instructions](https://support.apple.com/en-us/102390)
+and [Android's application trust changes](https://developer.android.com/about/versions/nougat/android-7.0).

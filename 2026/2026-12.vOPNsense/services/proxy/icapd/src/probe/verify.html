@@ -1,0 +1,111 @@
+<!doctype html>
+<!-- COPYRIGHT (c) 2026 by Alisson Sol et al. · GUID 42fb0532-19bc-415b-b424-67cdf59fd99f -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Browser check · vOPNsense</title>
+  <style nonce="{{nonce}}">
+    * { box-sizing: border-box }
+    body { margin: 0; padding: clamp(1rem, 6vw, 5rem) 1rem; background: #f2f6f6; color: #102d40; font: 1rem/1.55 system-ui, sans-serif }
+    main { margin: auto; max-width: 34rem }
+    header { display: flex; align-items: center; gap: .6rem; margin-bottom: 1.2rem; font-weight: 720 }
+    svg { color: #00695c }
+    article { background: white; border: 1px solid #d3e0e3; border-radius: 1rem; padding: clamp(1.25rem, 5vw, 2.25rem) }
+    h1 { font-size: clamp(1.6rem, 6vw, 2.1rem); line-height: 1.2; margin: 0 }
+    p { margin: 1rem 0 0 }
+    button { margin-top: 1.25rem; background: #00695c; color: white; border: 0; border-radius: .6rem; padding: .8rem 1rem; font: inherit; font-weight: 650; width: 100%; cursor: pointer }
+    button:hover { background: #005448 }
+    button:focus-visible { outline: 3px solid #102d40; outline-offset: 3px }
+    button:disabled { opacity: .75; cursor: wait }
+    #message:not(:empty) { margin-top: 1rem; color: #942d18; font-weight: 600 }
+    #result { margin-top: 1.25rem; text-align: center; border-radius: .65rem; background: #e6f6f1; padding: 1rem }
+    output { display: block; color: #005448; font: 700 clamp(1.4rem, 7vw, 2.3rem)/1.5 ui-monospace, monospace; letter-spacing: .06em; user-select: all }
+    footer { color: #415b68; font-size: .94rem; padding: 1rem .25rem }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <svg aria-hidden="true" width="26" height="30" viewBox="0 0 26 30" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round">
+        <path d="M13 2 24 6v8q0 8-11 14Q2 22 2 14V6z"/><path d="m8 14 3.5 3.5 6.5-7"/>
+      </svg>
+      vOPNsense
+    </header>
+    <article>
+      <h1>Browser check</h1>
+      <div id="start">
+        <p>Check that this browser can reach the appliance over HTTPS. Other apps may need their own certificate setup.</p>
+        <p><strong>Stop if you saw a certificate warning.</strong> Close this page and ask the operator to check your certificate. Never bypass a warning.</p>
+        <button id="check" type="button" data-fingerprint="{{fingerprint}}" hidden>Check this browser</button>
+        <noscript><p>This check needs JavaScript. Ask the operator for the enrollment utility if you prefer to use a terminal.</p></noscript>
+      </div>
+      <div id="message" role="alert">{{message}}</div>
+      <div role="status" aria-live="polite" aria-atomic="true">
+        <div id="result" hidden>
+          <strong>Verification code</strong>
+          <output id="code"></output>
+        </div>
+        <p id="next" hidden>Give this code only to the operator. In vOPNsense, open <strong>Proxy → Clients → Verify code</strong> for this device and enter it before the probe expires.</p>
+      </div>
+    </article>
+    <footer>Enrollment is complete when the operator sees <strong>Enrolled (verified)</strong>. Eligible traffic then uses the proxy and cache automatically.</footer>
+  </main>
+  <script nonce="{{nonce}}">
+    (() => {
+      'use strict';
+      const byId = id => document.getElementById(id);
+      const button = byId('check');
+      const message = byId('message');
+      const fingerprint = button.dataset.fingerprint;
+      if (!/^[0-9a-f]{64}$/.test(fingerprint)) return;
+      if (location.protocol !== 'https:' || !window.isSecureContext || window.top !== window.self) {
+        message.textContent = 'Open the HTTPS check in a trusted browser window. Stop if you see a certificate warning.';
+        return;
+      }
+      button.hidden = false;
+      button.addEventListener('click', async () => {
+        if (button.disabled) return;
+        button.disabled = true;
+        button.textContent = 'Checking…';
+        message.textContent = '';
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        try {
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          const nonce = Array.from(bytes, n => n.toString(16).padStart(2, '0')).join('');
+          const response = await fetch('/probe?nonce=' + nonce, {
+            mode: 'same-origin', credentials: 'omit', redirect: 'error', cache: 'no-store',
+            signal: controller.signal
+          });
+          const data = await response.json();
+          const header = response.headers.get('X-Vop-Probe');
+          if (response.status === 403 && (data.error === 'expired' || data.error === 'not_armed')) {
+            message.textContent = (data.error === 'expired' ? 'The check expired. ' : 'This device is not armed. ') +
+              'Ask the operator to select Arm probe under Proxy → Clients, then try again.';
+          } else if (response.status !== 200 || data.vop_probe !== 1 || data.nonce !== nonce ||
+                     data.inspected !== true || data.ca_fp !== fingerprint || !/^[0-9a-f]{64}$/i.test(header)) {
+            message.textContent = 'The appliance could not confirm this check. Ask the operator to check the active certificate and arm the probe again.';
+          } else {
+            byId('code').textContent = (header.slice(0, 4) + '-' + header.slice(4, 8)).toUpperCase();
+            byId('start').hidden = true;
+            byId('result').hidden = false;
+            byId('next').hidden = false;
+          }
+        } catch {
+          message.textContent = 'The check could not finish. Stay on the appliance LAN and ask the operator to check the connection and rearm the probe.';
+        } finally {
+          clearTimeout(timeout);
+          if (byId('result').hidden) {
+            button.textContent = 'Try again';
+            button.disabled = false;
+          }
+        }
+      });
+      window.addEventListener('pageshow', event => {
+        if (event.persisted) location.reload();
+      });
+    })();
+  </script>
+</body>
+</html>

@@ -39,7 +39,7 @@ vop-icapd [--config /usr/local/vopnsense/etc/icapd.toml] [run|check-config]
 | `verdict::{DropPolicy, DropPolicyFile, TailHold, FinalVerdict}` | IDS = alert only. IPS blocks only if `(source, sid)` is in the approved drop set. Tail hold |
 | `block_page` | The vOPNsense HTML block page (`packaging/opnsense/templates/block-page/block-page.html`, shared with c-icap's `VIRUS_FOUND` template): reason, signature (IPS: `<rule> (<message>)`) and transaction reference (the request's `X-Vop-Txid`, a plain token of at most 128 characters), HTML-escaped; never the URL, client or secrets. Every body-carrying `403` is `text/html; charset=utf-8` |
 | `oversize`, `quarantine::QuarantineStore`, `verdicts::VerdictStore` | Oversize decisions and block pages; quarantine files with `meta.json`, quota and LRU; SQLite verdict store and reuse decision |
-| `probe::answer` | Probe responder (pure) |
+| `probe::answer` | Enrollment probe and HTTPS browser check |
 | `control::{route, serve_control_conn, probe_limits, scan_fixture}` | guestd control API |
 | `telemetry::{EventLog, EventSink, MemoryEvents}` | `IcapdEvent` JSON lines with size rotation |
 | `txn::{TxnContext, parse_squid_txid, derive_txid}` | Transaction correlation |
@@ -120,7 +120,7 @@ HTTP/1.1 over `/var/run/vopnsense/icapd-control.sock` (mode 0660), JSON bodies. 
 
 - **REQMOD:** the steps run in this order:
   0. A CONNECT that Squid marks as a connection setup (ICAP headers `X-Vop-Connect-Plain`, `X-Vop-Connect-Step1` or `X-Vop-Connect-Splice` = `1`, rendered by the proxy include's `adaptation_meta`: explicit tunnel request, intercepted TLS before its bump, spliced exclusion) gets `204` (`txn::connect_setup`). Every other CONNECT, above all one inside a bumped TLS connection, is refused in step 4 (design 14.3 item 6).
-  1. The probe host is answered by icapd.
+  1. The probe host is answered by icapd. Opening `https://<probe-host>/verify` displays a browser check without issuing a code. **Check this browser** makes a same-origin HTTPS request to `/probe?nonce=…` using the same endpoint as the enrollment utility. Only the probe response to an armed client produces a `ProbeCompleted` event. The operator enters the code in **Proxy → Clients → Verify code**. The check covers this browser only. Stop on any certificate warning.
   2. A quarantined object (also for Range requests) gets `403` with a zero-length body (`X-Vop-Reason: quarantined`).
   3. For `GET`/`HEAD`: a stale or blocking verdict triggers a PURGE. Under `mandatory_scope` a key **without** a verdict is purged too, because a hit cannot be told from a miss at `reqmod_precache` (Squid answers 404 on a real miss, which counts as success). If the purge fails, the request gets `403 scan-error`. A current verdict lets a hit be reported as `CachedVerdict`.
   4. Uninspectable requests (unmarked CONNECT tunnels, Upgrade/WebSocket, gRPC) get `403`.

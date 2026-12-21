@@ -1075,6 +1075,7 @@ impl Engine {
             ca_fp: fp.as_deref(),
         };
         match crate::probe::answer(&self.cfg.probe.host, req, ctx.client_ip, now, &inputs) {
+            ProbeAnswer::Browser { head, body } => tx.respond_http(&head, Some(&body)).await,
             ProbeAnswer::Answer {
                 head,
                 body,

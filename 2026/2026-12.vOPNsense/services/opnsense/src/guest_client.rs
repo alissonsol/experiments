@@ -34,9 +34,10 @@ use vop_contracts::guest::{
     AliasUpdate, CacheAdmission, CacheAdmissionStatus, CacheInventoryPage, CachePurgeAll,
     CachePurgeRequest, CachePurgeResult, CacheRemove, Checkpoint, ConfigApply, ConfigApplyResult,
     ConfigExport, ConfigExportQuery, EffectiveLimits, EnrollPageUpdate, GuestContentVersions,
-    GuestContractError, GuestFileWriteRequest, GuestFileWriteResult, GuestHealth, IdsRuleFiles,
-    InspectionTrustResult, InspectionTrustStatus, InspectionTrustUpdate, Leases, PfKillStates,
-    PfKillStatesResult, PkgAuditReport, ProbeArm, QuarantineList, StreamKind, StreamRecord, paths,
+    GuestContractError, GuestEnrollPageStatus, GuestFileWriteRequest, GuestFileWriteResult,
+    GuestHealth, IdsRuleFiles, InspectionTrustResult, InspectionTrustStatus, InspectionTrustUpdate,
+    Leases, PfKillStates, PfKillStatesResult, PkgAuditReport, ProbeArm, QuarantineList, StreamKind,
+    StreamRecord, paths,
 };
 use vop_domain::QuarantineId;
 
@@ -317,11 +318,18 @@ impl GuestClient {
     }
 
     /// `PUT /v1/enroll-page` (validated).
-    pub async fn enroll_page(&self, update: &EnrollPageUpdate) -> Result<(), GuestClientError> {
+    pub async fn enroll_page(
+        &self,
+        update: &EnrollPageUpdate,
+    ) -> Result<GuestEnrollPageStatus, GuestClientError> {
         update.validate()?;
-        self.with_body::<_, serde_json::Value>(reqwest::Method::PUT, paths::ENROLL_PAGE, update)
+        self.with_body(reqwest::Method::PUT, paths::ENROLL_PAGE, update)
             .await
-            .map(|_| ())
+    }
+
+    /// Confirms the active listeners without rewriting files or restarting them.
+    pub async fn enroll_page_status(&self) -> Result<GuestEnrollPageStatus, GuestClientError> {
+        self.get(paths::ENROLL_PAGE).await
     }
 
     /// `POST /v1/cache/purge` with a [`CachePurgeRequest`] (validated):
@@ -865,11 +873,15 @@ mod tests {
             .respond_with(ok())
             .mount(&server)
             .await;
-        Mock::given(method("PUT"))
-            .and(path("/v1/enroll-page"))
-            .respond_with(ok())
-            .mount(&server)
-            .await;
+        for verb in ["PUT", "GET"] {
+            Mock::given(method(verb))
+                .and(path("/v1/enroll-page"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(GuestEnrollPageStatus::default()),
+                )
+                .mount(&server)
+                .await;
+        }
         let limits = vop_domain::config::AvLimits::proposal(DBytes::from_mib(100));
         let eff = EffectiveLimits {
             configured: limits.clone(),
@@ -967,12 +979,14 @@ mod tests {
         assert!(c.probe_arm(&ProbeArm { ttl_secs: 0, ..arm }).await.is_err());
         let page_upd = EnrollPageUpdate {
             enabled: false,
+            setup: None,
             networks: vec![],
             port: 8089,
             files: vec![],
             disable_at: None,
         };
         c.enroll_page(&page_upd).await.expect("page");
+        assert!(!c.enroll_page_status().await.expect("page status").enabled);
         assert!(
             c.enroll_page(&EnrollPageUpdate {
                 port: 0,

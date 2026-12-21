@@ -286,9 +286,10 @@ export function defaultResponses(): Record<string, unknown> {
     'GET /ca': {
       generations: [{ generation: 1, state: 'active', subject: 'CN=vOPNsense CA 1', serial_hex: '5f3a9c01', fp_sha256: 'AA:BB', not_before: NOW - 1e6, not_after: NOW + 1e9, clients: 1 }],
       rotation: 'op-rot',
-      enroll_page: { enabled: false, networks: [], port: 8080, urls: [], disable_at: null, downloads: 0 },
+      zip_sha256: null, install_script_sha256: null,
+      enroll_page: { enabled: false, setup_ready: false, setup_issue: null, pac_urls: [], networks: [], port: 8080, urls: [], disable_at: null, downloads: 0 },
     } satisfies T.CaStatus,
-    'GET /ca/download-page': { enabled: true, networks: ['lan'], port: 8080, urls: ['http://192.168.1.1:8080/'], disable_at: null, downloads: 2 } satisfies T.EnrollPageStatus,
+    'GET /ca/download-page': { enabled: true, setup_ready: true, setup_issue: null, pac_urls: [], networks: ['lan'], port: 8080, urls: ['http://192.168.1.1:8080/'], disable_at: null, downloads: 2 } satisfies T.EnrollPageStatus,
     'GET /cache/inventory': { objects: [cacheObject, { ...cacheObject, key_hash: 'k2', residency_verified_at: null }], next_cursor: null, reconciled_at: null, uncertain: true } satisfies T.CacheInventoryResponse,
     'GET /cache/capacity': capacity(),
     'GET /cache/quarantine': {

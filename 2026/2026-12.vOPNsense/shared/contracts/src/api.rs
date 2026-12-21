@@ -1969,8 +1969,8 @@ pub struct VmStatus {
 pub struct VmActionRequest {
     /// Typed confirmation for disruptive actions.
     pub confirmation: Option<String>,
-    /// On restart only, install this release's cache-aware guest agent
-    /// before shutdown. Requires the UPDATE confirmation.
+    /// On restart only, stage this release's guest agent, startup script
+    /// and ICAP responder. Requires the UPDATE confirmation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub update_cache_agent: Option<bool>,
@@ -2713,8 +2713,17 @@ pub struct CaGenerationView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct EnrollPageStatus {
-    /// Serving.
+    /// Selected and within the configured time window.
     pub enabled: bool,
+    /// The guest recently confirmed all expected setup page listeners.
+    #[serde(default)]
+    pub setup_ready: bool,
+    /// Reason a requested page is unavailable, if known.
+    #[serde(default)]
+    pub setup_issue: Option<String>,
+    /// PAC addresses for explicit proxy clients on confirmed networks.
+    #[serde(default)]
+    pub pac_urls: Vec<String>,
     /// Networks.
     pub networks: Vec<String>,
     /// Port.
@@ -2744,6 +2753,12 @@ pub struct SetEnrollPage {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS, utoipa::ToSchema)]
 #[ts(export, export_to = vop_domain::TS_EXPORT_DIR)]
 pub struct CaStatus {
+    /// SHA-256 of the active enrollment ZIP, for independent comparison.
+    #[serde(default)]
+    pub zip_sha256: Option<String>,
+    /// SHA-256 of the active PowerShell installer.
+    #[serde(default)]
+    pub install_script_sha256: Option<String>,
     /// Generations.
     pub generations: Vec<CaGenerationView>,
     /// Rotation in progress.
@@ -3582,6 +3597,8 @@ mod tests {
             clients: 0,
         };
         let s = CaStatus {
+            zip_sha256: None,
+            install_script_sha256: None,
             generations: vec![
                 g(1, CaGenerationState::Retired),
                 g(2, CaGenerationState::Active),
@@ -3589,6 +3606,9 @@ mod tests {
             ],
             rotation: None,
             enroll_page: EnrollPageStatus {
+                setup_ready: false,
+                setup_issue: None,
+                pac_urls: vec![],
                 enabled: false,
                 networks: vec![],
                 port: 8089,

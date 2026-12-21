@@ -131,6 +131,6 @@ export function dhcpClients(ctx: ViewContext): HTMLElement {
       return h('p', { class: 'error-text', role: 'alert' }, 'DHCP clients unavailable. ', t.error);
     }),
     table.el,
-    h('p', { class: 'note' }, 'Traffic stays direct until verification. Choose Arm probe below, run the enrollment utility from Configuration → CA on the device, then enter its code with Verify code.'),
+    h('p', { class: 'note' }, 'Traffic stays direct until verification. After installing the certificate, choose Arm probe below. Use the browser check or desktop utility on the device, then enter its code with Verify code.'),
   );
 }

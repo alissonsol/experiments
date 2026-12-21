@@ -1002,9 +1002,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
         self.install_content(&commands).await
     }
 
-    /// Stage the cache-aware agent and its startup script on an existing
-    /// installation. The running process keeps its old executable until the
-    /// operator restarts the guest. No configuration or service is changed.
+    /// Stage guestd, its startup script, and the ICAP trust probe responder.
+    /// Running processes keep their old executables until the operator
+    /// restarts the guest. Configuration and trust material are unchanged.
     pub async fn stage_cache_agent(
         &mut self,
         bundle: &crate::bundle_server::BundleServer,
@@ -1028,7 +1028,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Automaton<S> {
                         .is_ok_and(|b| b.len() == 32)
             })
         {
-            return Err(BootstrapError::Config("invalid cache agent bundle".into()));
+            return Err(BootstrapError::Config("invalid guest agent bundle".into()));
         }
         let fetch = format!(
             "(ulimit -f 524288 && curl -q --fail --silent --insecure --noproxy '*' \
@@ -1212,8 +1212,8 @@ fn cache_agent_commands<'a>(
 ) -> Vec<(&'static str, &'a str)> {
     vec![
         (
-            "check cache agent parent directories",
-            r#"dir_ok() { [ ! -L "$1" ] && case $(stat -f '%u:%Op' "$1") in 0:407[0145][0145]) :;; *) false;; esac; }; base=/usr/local/vopnsense && bin=$base/bin/vop-guestd && rc=/usr/local/etc/rc.d/vop_guestd && (for d in /usr /usr/local /usr/local/etc /usr/local/etc/rc.d; do dir_ok "$d" || exit 1; done)"#,
+            "check guest agent parent directories",
+            r#"dir_ok() { [ ! -L "$1" ] && case $(stat -f '%u:%Op' "$1") in 0:407[0145][0145]) :;; *) false;; esac; }; base=/usr/local/vopnsense && bin=$base/bin/vop-guestd && icap=$base/bin/vop-icapd && rc=/usr/local/etc/rc.d/vop_guestd && (for d in /usr /usr/local /usr/local/etc /usr/local/etc/rc.d; do dir_ok "$d" || exit 1; done)"#,
         ),
         // Older bundles inherited umask 002. Tighten only the exact
         // root:wheel modes from those archives. Check each parent before
@@ -1223,30 +1223,41 @@ fn cache_agent_commands<'a>(
             r#"harden() { [ ! -L "$1" ] && if [ "$(stat -f '%u:%g:%Op' "$1")" = "0:0:$2" ]; then { [ "$2" != 100664 ] || [ "$(stat -f %l "$1")" = 1 ]; } && chmod -h "$3" "$1"; fi; }"#,
         ),
         (
-            "check cache agent installation directories",
+            "check guest agent installation directories",
             r#"harden "$base" 40775 0755 && dir_ok "$base" && harden "$base/bin" 40775 0755 && dir_ok "$base/bin""#,
         ),
         (
-            "check installed cache agent files",
-            r#"safe() { [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ] && case $(stat -f '%u:%Op' "$1") in 0:100[4567][0145][0145]) :;; *) false;; esac; }; safe "$bin" && safe "$rc" && [ -x "$bin" ] && [ -x "$rc" ]"#,
+            "check installed guest agent and ICAP files",
+            r#"safe() { [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ] && case $(stat -f '%u:%Op' "$1") in 0:100[4567][0145][0145]) :;; *) false;; esac; }; (for f in "$bin" "$icap" "$rc"; do safe "$f" && [ -x "$f" ] || exit 1; done)"#,
         ),
         (
-            "create private cache agent workspace",
+            "create private guest agent workspace",
             r#"umask 077 && work=$(mktemp -d "$base/.agent-stage.XXXXXXXXXX") && trap 'cd / && rm -rf "$work"' EXIT && cd "$work""#,
         ),
-        // First boot installs SHA256SUMS for the entire bundle. A targeted
-        // upgrade records only the two files it owns in a separate receipt.
+        // Keep the same order and relative names as the bundle manifest.
+        // A separate receipt covers only the three files being updated.
         (
-            "identify cache agent files",
-            r#"pair() { b=$(sha256 -q "$1") && r=$(sha256 -q "$2") && printf '%s  ./bin/vop-guestd\n%s  ./rc.d/vop_guestd\n' "$b" "$r"; }; pair "$bin" "$rc" > old"#,
+            "identify guest agent and ICAP files",
+            r#"receipt() { b=$(sha256 -q "$1") && i=$(sha256 -q "$2") && r=$(sha256 -q "$3") && printf '%s  ./bin/vop-guestd\n%s  ./bin/vop-icapd\n%s  ./rc.d/vop_guestd\n' "$b" "$i" "$r"; }; receipt "$bin" "$icap" "$rc" > old"#,
         ),
         (
-            "refuse locally modified guest agent or rc script",
-            r#"stamp=$base/.cache-agent.sha256 && if [ -e "$stamp" ] || [ -L "$stamp" ]; then safe "$stamp" && cmp -s old "$stamp"; else m=$base/SHA256SUMS && harden "$m" 100664 0644 && safe "$m" && grep -Fx -f old "$m" | cmp -s - old; fi"#,
+            "prepare guest bundle manifest check",
+            r#"manifest() { grep -E '  \./(bin/vop-(guestd|icapd)|rc\.d/vop_guestd)$' "$1"; }; original() { m=$base/SHA256SUMS && harden "$m" 100664 0644 && safe "$m" && manifest "$m" > initial; }"#,
+        ),
+        // Earlier cache upgrades recorded guestd and its rc script only.
+        // Verify that exact pair against the old receipt. The untouched
+        // ICAP executable must still match its first-boot digest.
+        (
+            "prepare legacy two-file receipt check",
+            r#"legacy() { sed '2d' old > pair && cmp -s pair "$stamp" && original && sed -n '2p' old > probe && grep -F '  ./bin/vop-icapd' initial > installed && cmp -s probe installed; }"#,
+        ),
+        (
+            "refuse locally modified guest agent, ICAP responder or rc script",
+            r#"stamp=$base/.cache-agent.sha256 && if [ -e "$stamp" ] || [ -L "$stamp" ]; then safe "$stamp" && { cmp -s old "$stamp" || legacy; }; else original && cmp -s initial old; fi"#,
         ),
         ("check running FreeBSD ABI", abi),
-        ("fetch pinned cache agent bundle", fetch),
-        ("verify cache agent bundle SHA-256", verify),
+        ("fetch pinned guest agent bundle", fetch),
+        ("verify guest agent bundle SHA-256", verify),
         (
             "identify guest bundle directory",
             r#"tar -tf bundle.tar > names && root=$(head -n 1 names) && printf '%s\n' "$root" | grep -Eq '^vop-guest-[0-9][a-zA-Z0-9.+_-]*/$'"#,
@@ -1254,36 +1265,36 @@ fn cache_agent_commands<'a>(
         // Extract to stdout only. No archive path, symlink, permission or
         // owner is ever installed by tar.
         (
-            "extract cache agent files",
-            r#"(ulimit -f 524288 && for f in BUNDLE_INFO SHA256SUMS bin/vop-guestd rc.d/vop_guestd; do [ "$(grep -Fxc "$root$f" names)" = 1 ] && tar -xOf bundle.tar "$root$f" > "${f##*/}" && [ -s "${f##*/}" ] || exit 1; done)"#,
+            "extract guest agent and ICAP files",
+            r#"(ulimit -f 524288 && for f in BUNDLE_INFO SHA256SUMS bin/vop-guestd bin/vop-icapd rc.d/vop_guestd; do [ "$(grep -Fxc "$root$f" names)" = 1 ] && tar -xOf bundle.tar "$root$f" > "${f##*/}" && [ -s "${f##*/}" ] || exit 1; done)"#,
         ),
         (
-            "verify cache agent ABI",
+            "verify guest agent ABI",
             r#"version=${root#vop-guest-} && [ "$(wc -l < BUNDLE_INFO)" -eq 4 ] && grep -Fxq "VOP_VERSION=${version%/}" BUNDLE_INFO && grep -Fxq "FREEBSD_MAJOR=$major" BUNDLE_INFO && grep -Eq "^FREEBSD_RELEASE=$major\.[0-9]+-" BUNDLE_INFO && grep -Fxq ARCH=amd64 BUNDLE_INFO"#,
         ),
         (
-            "verify cache agent and rc script",
-            r#"pair vop-guestd vop_guestd > next && grep -Fx -f next SHA256SUMS | cmp -s - next && sh -n vop_guestd && grep -Fxq "vop_guestd_bin=\"$bin\"" vop_guestd"#,
+            "verify guest agent, ICAP responder and rc script",
+            r#"receipt vop-guestd vop-icapd vop_guestd > next && manifest SHA256SUMS > staged && cmp -s staged next && sh -n vop_guestd && grep -Fxq "vop_guestd_bin=\"$bin\"" vop_guestd"#,
         ),
         (
-            "prepare cache agent permissions",
-            r#"chown root:wheel vop-guestd vop_guestd next && chmod 0755 vop-guestd && chmod 0555 vop_guestd && chmod 0600 next"#,
+            "prepare guest agent and ICAP permissions",
+            r#"chown root:wheel vop-guestd vop-icapd vop_guestd next && chmod 0755 vop-guestd vop-icapd && chmod 0555 vop_guestd && chmod 0600 next"#,
         ),
         // Hard links preserve the old files and prove that both target
         // directories share the workspace filesystem for atomic renames.
         (
-            "back up cache agent and rc script",
-            r#"if ! cmp -s old next; then save=$(mktemp -d "$base/agent-backup.XXXXXXXXXX") && ln "$bin" "$save/vop-guestd" && ln "$rc" "$save/vop_guestd" && cp old "$save/SHA256SUMS"; fi"#,
+            "back up guest agent, ICAP responder and rc script",
+            r#"if ! cmp -s old next; then save=$(mktemp -d "$base/agent-backup.XXXXXXXXXX") && ln "$bin" "$save/vop-guestd" && ln "$icap" "$save/vop-icapd" && ln "$rc" "$save/vop_guestd" && cp old "$save/SHA256SUMS"; fi"#,
         ),
         (
-            "prepare cache agent rollback",
-            r#"rollback() { [ -e next ] || return 0; [ -e vop-guestd ] || mv -f "$save/vop-guestd" "$bin"; [ -e vop_guestd ] || mv -f "$save/vop_guestd" "$rc"; }"#,
+            "prepare guest agent and ICAP rollback",
+            r#"rollback() { [ -e next ] || return 0; [ -e vop-guestd ] || mv -f "$save/vop-guestd" "$bin"; [ -e vop-icapd ] || mv -f "$save/vop-icapd" "$icap"; [ -e vop_guestd ] || mv -f "$save/vop_guestd" "$rc"; }"#,
         ),
         // Publish the receipt last. If a rename fails or the shell exits
         // before that point, put the originals back before cleaning up.
         (
-            "publish cache agent and rc script",
-            r#"if ! cmp -s old next; then (trap 'rollback' EXIT && trap 'exit 1' HUP INT TERM && mv -f vop-guestd "$bin" && mv -f vop_guestd "$rc" && mv -f next "$stamp" && trap - EXIT); fi"#,
+            "publish guest agent, ICAP responder and rc script",
+            r#"if ! cmp -s old next; then (trap 'rollback' EXIT && trap 'exit 1' HUP INT TERM && mv -f vop-guestd "$bin" && mv -f vop-icapd "$icap" && mv -f vop_guestd "$rc" && mv -f next "$stamp" && trap - EXIT); fi"#,
         ),
     ]
 }
@@ -1590,7 +1601,8 @@ mod tests {
         assert!(position("tar -xOf") < position("FREEBSD_MAJOR="));
         assert!(position("FREEBSD_MAJOR=") < position("agent-backup."));
         assert!(position("agent-backup.") < position("mv -f vop-guestd"));
-        assert!(!sent.contains("restart") && !sent.contains("vop-icapd"));
+        assert!(position("mv -f vop-icapd") < position("mv -f next"));
+        assert!(!sent.contains("restart"));
         assert!(sent.ends_with("exit\n"));
         assert_eq!(
             auto.diagnose(&["uname -r".into()]).await.unwrap()[0].status,
@@ -1612,7 +1624,7 @@ mod tests {
         assert!(matches!(
             auto.stage_cache_agent(&bundle).await,
             Err(BootstrapError::SecurityContent {
-                step: "verify cache agent ABI",
+                step: "verify guest agent ABI",
                 status: 1,
             })
         ));
@@ -1668,13 +1680,130 @@ harden "$target" "$old" "$new"
     }
 
     #[test]
-    fn cache_agent_publication_restores_the_pair_if_any_rename_fails() {
+    fn cache_agent_upgrade_checks_legacy_and_current_receipts() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        // Exercise the staging commands in a temporary prefix. Substitute
+        // only console paths, FreeBSD tools, ownership and the download.
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        let bin = base.join("bin/vop-guestd");
+        let icap = base.join("bin/vop-icapd");
+        let rc = base.join("rc.d/vop_guestd");
+        let stamp = base.join(".cache-agent.sha256");
+        let folder = base.join("vop-guest-1.0");
+        for root in [base, folder.as_path()] {
+            fs::create_dir_all(root.join("bin")).unwrap();
+            fs::create_dir_all(root.join("rc.d")).unwrap();
+        }
+        let contents =
+            |name: &str, value: &str| format!("{}  ./{name}\n", hex::encode(Sha256::digest(value)));
+        let guest = contents("bin/vop-guestd", "old agent");
+        let responder = contents("bin/vop-icapd", "old ICAP");
+        let startup = contents("rc.d/vop_guestd", "old rc");
+        let first = base.join("SHA256SUMS");
+        fs::write(&first, format!("{guest}{responder}{startup}")).unwrap();
+        for (file, value) in [(&bin, "old agent"), (&icap, "old ICAP"), (&rc, "old rc")] {
+            fs::write(file, value).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let rc_text = format!("vop_guestd_bin=\"{}\"\n", bin.display());
+        let mut next = String::new();
+        for (file, value) in [
+            ("bin/vop-guestd", "new agent"),
+            ("bin/vop-icapd", "new ICAP"),
+            ("rc.d/vop_guestd", rc_text.as_str()),
+        ] {
+            fs::write(folder.join(file), value).unwrap();
+            next.push_str(&contents(file, value));
+        }
+        fs::write(folder.join("SHA256SUMS"), &next).unwrap();
+        fs::write(
+            folder.join("BUNDLE_INFO"),
+            "FREEBSD_RELEASE=15.1-RELEASE\nFREEBSD_MAJOR=15\nARCH=amd64\nVOP_VERSION=1.0\n",
+        )
+        .unwrap();
+        let mut script = String::from(
+            r#"base="$PWD"
+bin="$base/bin/vop-guestd"
+icap="$base/bin/vop-icapd"
+rc="$base/rc.d/vop_guestd"
+stat() { echo 0:100755; }
+sha256() { sha256sum "$2" | cut -d ' ' -f1; }
+chown() { :; }
+harden() { [ ! -L "$1" ]; }
+"#,
+        );
+        for (_, cmd) in cache_agent_commands(
+            r#"tar -C "$base" -cf bundle.tar vop-guest-1.0"#,
+            "true",
+            "major=15",
+        )
+        .into_iter()
+        .skip_while(|(step, _)| *step != "check installed guest agent and ICAP files")
+        {
+            // The console checks the final status of each line, including
+            // failed tests before && which set -e would otherwise ignore.
+            script.push_str(cmd);
+            script.push_str("\n[ \"$?\" = 0 ] || exit 1\n");
+        }
+        let check = |case: &str, ok| {
+            let out = Command::new("sh")
+                .args(["-c", &script])
+                .current_dir(base)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.success(), ok, "{case}: {out:?}");
+        };
+        // First-boot checks cover all three files before any backup.
+        fs::write(&icap, "unexpected").unwrap();
+        check("first boot modified responder", false);
+        fs::write(&icap, "old ICAP").unwrap();
+        fs::write(folder.join("bin/vop-icapd"), "bad archive content").unwrap();
+        check("tampered replacement", false);
+        fs::write(folder.join("bin/vop-icapd"), "new ICAP").unwrap();
+        // The legacy receipt supersedes only the agent and rc digests.
+        fs::write(&stamp, format!("{guest}{startup}")).unwrap();
+        fs::write(
+            &first,
+            format!("earlier  ./bin/vop-guestd\n{responder}earlier  ./rc.d/vop_guestd\n"),
+        )
+        .unwrap();
+        fs::write(&icap, "unexpected").unwrap();
+        check("legacy modified responder", false);
+        fs::write(&icap, "old ICAP").unwrap();
+        fs::write(&bin, "unexpected").unwrap();
+        check("legacy modified guest agent", false);
+        fs::write(&bin, "old agent").unwrap();
+        check("legacy upgrade", true);
+        assert_eq!(fs::read_to_string(&stamp).unwrap(), next);
+        assert_eq!(fs::read_to_string(&icap).unwrap(), "new ICAP");
+        check("idempotent repeat", true);
+        let backups = fs::read_dir(base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("agent-backup."))
+            .collect::<Vec<_>>();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            fs::read_to_string(backups[0].path().join("vop-icapd")).unwrap(),
+            "old ICAP"
+        );
+        fs::write(&icap, "old ICAP").unwrap();
+        check("modified after upgrade", false);
+    }
+
+    #[test]
+    fn cache_agent_publication_restores_all_files_if_any_rename_fails() {
         // Exercise the real shell transaction against disposable files.
         // None of the installation paths or network commands are run.
         let mut script = String::from(
             r#"set -e
 base="$PWD"
 bin="$base/current-bin"
+icap="$base/current-icap"
 rc="$base/current-rc"
 stamp="$base/receipt"
 mv() { [ "$2" != "$FAIL" ] && command mv "$@"; }
@@ -1682,16 +1811,17 @@ mv() { [ "$2" != "$FAIL" ] && command mv "$@"; }
         );
         for (_, command) in cache_agent_commands("", "", "")
             .into_iter()
-            .skip_while(|(step, _)| *step != "back up cache agent and rc script")
+            .skip_while(|(step, _)| *step != "back up guest agent, ICAP responder and rc script")
         {
             script.push_str(command);
             script.push('\n');
         }
-        for fail in ["", "vop-guestd", "vop_guestd", "next"] {
+        for fail in ["", "vop-guestd", "vop-icapd", "vop_guestd", "next"] {
             let dir = tempfile::tempdir().unwrap();
             let base = dir.path();
             let files = [
                 ("current-bin", "vop-guestd"),
+                ("current-icap", "vop-icapd"),
                 ("current-rc", "vop_guestd"),
                 ("receipt", "next"),
             ];

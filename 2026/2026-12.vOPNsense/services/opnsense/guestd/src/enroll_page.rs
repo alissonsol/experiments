@@ -3,13 +3,14 @@
 // GUID 4283a248-fec2-4cda-95c4-cbba036fa681
 //!
 //! LAN enrollment download page (design 16.2.1, D19). `PUT /v1/enroll-page`
-//! replaces the content and enablement:
+//! replaces the content and enablement. A `GET` reports listener readiness.
 //!
 //! * every file is checked by the contract ([`EnrollPageFile::decode_checked`]:
 //!   safe name, SHA-256 match, no private-key material) and the whole set is
 //!   written to a staging directory and swapped in atomically, together with
-//!   a generated `index.html` ([`render_index`]) that deliberately shows no
-//!   fingerprint or hash (no trust bootstrap from the page);
+//!   a legacy `index.html` ([`render_index`]). With active setup metadata
+//!   each listener renders the guided page and optional PAC using its
+//!   bound address. All trust checks rely on the separate administrator GUI.
 //! * plain-HTTP listeners are bound **only** to the gateway address of each
 //!   selected network, on the configured port; WAN and management
 //!   interfaces are refused by the contract validation, and guestd itself
@@ -20,12 +21,13 @@
 //!   [`parse_iface_addrs`]); otherwise that network is reported in
 //!   `errors` and not served;
 //! * the server is read-only: `GET`/`HEAD` only, no directory listing, only
-//!   names from the current manifest under `/enroll/` (path confinement, no
+//!   the setup page, optional listener-specific proxy.pac and names from
+//!   the current manifest under `/enroll/` (path confinement, no
 //!   symlinks), `Content-Disposition: attachment` for `.ps1`, `.crt`,
 //!   `.cer` and `.zip`;
 //! * every download is logged (`Enrollment` telemetry via the stream);
-//! * the optional `disable_at` switches the page off automatically
-//!   ([`EnrollPage::tick`]);
+//! * the optional `disable_at` blocks requests at expiry. The next
+//!   [`EnrollPage::tick`] shuts down the listeners.
 //! * privilege separation (design 16.2.1): in production guestd checks
 //!   the networks and starts a separate `vop-guestd enroll-serve` process
 //!   ([`PageIsolation`], real adapter in `sys::enroll_isolation`) that
@@ -51,8 +53,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use vop_contracts::guest::{EnrollPageNetwork, EnrollPageUpdate};
+pub use vop_contracts::guest::GuestEnrollPageStatus as EnrollPageStatus;
+use vop_contracts::guest::{EnrollPageNetwork, EnrollPageSetup, EnrollPageUpdate};
 use vop_domain::units::UtcTimestamp;
+
+mod portal;
 
 /// URL prefix of the page.
 pub const PREFIX: &str = "/enroll/";
@@ -85,23 +90,11 @@ pub struct EnrollPageState {
     pub port: u16,
     /// Files.
     pub files: Vec<FileMeta>,
+    /// Guided setup settings. Older guest state contains only downloads.
+    #[serde(default)]
+    pub setup: Option<EnrollPageSetup>,
     /// Automatic switch-off.
     pub disable_at: Option<UtcTimestamp>,
-}
-
-/// Response of `PUT /v1/enroll-page`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnrollPageStatus {
-    /// Serving.
-    pub enabled: bool,
-    /// Bound listener addresses.
-    pub listening: Vec<String>,
-    /// Files served.
-    pub files: Vec<String>,
-    /// Automatic switch-off.
-    pub disable_at: Option<UtcTimestamp>,
-    /// Listener errors (e.g. gateway address not configured yet).
-    pub errors: Vec<String>,
 }
 
 /// Download event written to the enrollment log.
@@ -221,6 +214,8 @@ pub enum Target {
     Redirect,
     /// The index page.
     Index,
+    /// Generated only when the operator enables the explicit proxy.
+    Pac,
     /// A manifest file.
     File(String),
     /// Anything else.
@@ -232,6 +227,7 @@ pub fn resolve(path: &str, manifest: &[FileMeta]) -> Target {
     match path {
         "/" | "/enroll" => Target::Redirect,
         "/enroll/" | "/enroll/index.html" => Target::Index,
+        "/enroll/proxy.pac" => Target::Pac,
         p => match p.strip_prefix(PREFIX) {
             Some(name) if manifest.iter().any(|f| f.name == name) => Target::File(name.to_owned()),
             _ => Target::NotFound,
@@ -391,6 +387,12 @@ pub struct ChildSpec {
     pub listeners: Vec<ListenSpec>,
     /// Manifest served.
     pub files: Vec<FileMeta>,
+    /// Guided setup settings for every listener.
+    #[serde(default)]
+    pub setup: Option<EnrollPageSetup>,
+    /// Enforce this deadline even between the parent's periodic checks.
+    #[serde(default)]
+    pub disable_at: Option<UtcTimestamp>,
 }
 
 /// First line the isolated server writes: what it bound.
@@ -463,8 +465,17 @@ pub fn accept_child_event(
     }
     let ev: DownloadEvent = serde_json::from_str(line.trim_end()).ok()?;
     let client: IpAddr = ev.client.parse().ok()?;
-    let file = spec.files.iter().find(|f| f.name == ev.file)?;
-    if !spec.listeners.iter().any(|l| l.network == ev.network) || ev.size > file.size {
+    let mut matches = spec.listeners.iter().filter(|l| l.network == ev.network);
+    let valid = if ev.file == "proxy.pac" {
+        let setup = spec.setup.as_ref()?;
+        matches.any(|l| {
+            portal::pac(l.addr.ip(), setup).is_some_and(|body| body.len() as u64 == ev.size)
+        })
+    } else {
+        let file = spec.files.iter().find(|f| f.name == ev.file)?;
+        matches.next().is_some() && ev.size <= file.size
+    };
+    if !valid {
         return None;
     }
     Some(DownloadEvent {
@@ -484,7 +495,7 @@ fn to_tokio(l: std::net::TcpListener) -> std::io::Result<tokio::net::TcpListener
 /// `/` after its chroot); tests run it in-process.
 pub async fn serve_confined(
     listeners: Vec<(std::net::TcpListener, ListenSpec)>,
-    files: Vec<FileMeta>,
+    manifest: ChildSpec,
     www: &Path,
     sink: Arc<dyn DownloadSink>,
     clock: Arc<dyn Clock>,
@@ -492,7 +503,9 @@ pub async fn serve_confined(
 ) -> Result<(), GuestdError> {
     let state = Arc::new(tokio::sync::RwLock::new(EnrollPageState {
         enabled: true,
-        files,
+        files: manifest.files,
+        setup: manifest.setup,
+        disable_at: manifest.disable_at,
         ..EnrollPageState::default()
     }));
     let mut tasks = Vec::with_capacity(listeners.len());
@@ -500,6 +513,7 @@ pub async fn serve_confined(
         let listener = to_tokio(l).map_err(|e| GuestdError::io(Path::new("listener"), e))?;
         let ctx = Arc::new(ListenerCtx {
             www: www.to_path_buf(),
+            addr: spec.addr,
             network: spec.network.clone(),
             state: state.clone(),
             sink: sink.clone(),
@@ -538,6 +552,7 @@ async fn serve_listener(
 
 struct ListenerCtx {
     www: PathBuf,
+    addr: SocketAddr,
     network: String,
     state: Arc<tokio::sync::RwLock<EnrollPageState>>,
     sink: Arc<dyn DownloadSink>,
@@ -553,7 +568,7 @@ fn base_headers(resp: &mut Response) {
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'"),
+        HeaderValue::from_static("default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"),
     );
     h.insert(
         header::REFERRER_POLICY,
@@ -583,7 +598,7 @@ async fn handle(
         r
     } else {
         let st = ctx.state.read().await;
-        if !st.enabled {
+        if !st.enabled || st.disable_at.is_some_and(|t| t <= ctx.clock.now()) {
             (StatusCode::NOT_FOUND, "not found\n").into_response()
         } else {
             match resolve(uri.path(), &st.files) {
@@ -594,7 +609,7 @@ async fn handle(
                     r
                 }
                 Target::Index => {
-                    let body = render_index(&st.files);
+                    let body = portal::index(&st, ctx.addr);
                     let mut r = (StatusCode::OK, body).into_response();
                     r.headers_mut().insert(
                         header::CONTENT_TYPE,
@@ -602,6 +617,29 @@ async fn handle(
                     );
                     r
                 }
+                Target::Pac => match st
+                    .setup
+                    .as_ref()
+                    .and_then(|setup| portal::pac(ctx.addr.ip(), setup))
+                {
+                    Some(body) => {
+                        if method == Method::GET {
+                            ctx.sink.record(&DownloadEvent {
+                                ts: ctx.clock.now(),
+                                client: peer.ip().to_string(),
+                                network: ctx.network.clone(),
+                                file: "proxy.pac".into(),
+                                size: body.len() as u64,
+                            });
+                        }
+                        (
+                            [(header::CONTENT_TYPE, "application/x-ns-proxy-autoconfig")],
+                            body,
+                        )
+                            .into_response()
+                    }
+                    None => (StatusCode::NOT_FOUND, "not found\n").into_response(),
+                },
                 Target::NotFound => (StatusCode::NOT_FOUND, "not found\n").into_response(),
                 Target::File(name) => match read_confined(&ctx.www, &name) {
                     None => (StatusCode::NOT_FOUND, "not found\n").into_response(),
@@ -644,6 +682,7 @@ async fn handle(
 struct Serving {
     addrs: Vec<SocketAddr>,
     stops: Vec<(watch::Sender<bool>, JoinHandle<()>)>,
+    errors: Vec<String>,
 }
 
 /// Enrollment page service.
@@ -766,6 +805,7 @@ impl EnrollPage {
             let _ = task.await;
         }
         sv.addrs.clear();
+        sv.errors.clear();
     }
 
     /// Binds one listener per address (network name per address) and
@@ -814,6 +854,7 @@ impl EnrollPage {
                     };
                     let ctx = Arc::new(ListenerCtx {
                         www: self.www.clone(),
+                        addr: l.addr,
                         network: l.network.clone(),
                         state: self.state.clone(),
                         sink: sink.clone(),
@@ -836,9 +877,14 @@ impl EnrollPage {
         iso: &dyn PageIsolation,
         listeners: Vec<ListenSpec>,
     ) -> Result<(ChildReady, watch::Sender<bool>, JoinHandle<()>), String> {
-        let spec = ChildSpec {
-            listeners,
-            files: self.state.read().await.files.clone(),
+        let spec = {
+            let st = self.state.read().await;
+            ChildSpec {
+                listeners,
+                files: st.files.clone(),
+                setup: st.setup.clone(),
+                disable_at: st.disable_at,
+            }
         };
         let IsolatedChild {
             ready,
@@ -896,29 +942,47 @@ impl EnrollPage {
 
     async fn activate(&self, st: EnrollPageState) -> Result<EnrollPageStatus, GuestdError> {
         self.persist(&st)?;
-        let files = st.files.iter().map(|f| f.name.clone()).collect();
-        let (enabled, disable_at) = (st.enabled, st.disable_at);
+        let enabled = st.enabled;
         let (addrs, mut errors) = if st.enabled {
             self.bind_addrs(&st).await
         } else {
             (Vec::new(), Vec::new())
         };
         *self.state.write().await = st;
-        let listening = if enabled {
-            let (ok, errs) = self.start_listeners(&addrs).await;
+        if enabled {
+            let (_, errs) = self.start_listeners(&addrs).await;
             errors.extend(errs);
-            ok
         } else {
             self.stop_listeners().await;
-            Vec::new()
+        }
+        self.serving.lock().await.errors = errors;
+        Ok(self.status().await)
+    }
+
+    /// Actual bound addresses. A stopped child or expired publication must
+    /// never be advertised merely because the last update succeeded.
+    pub async fn status(&self) -> EnrollPageStatus {
+        let sv = self.serving.lock().await;
+        let st = self.state.read().await;
+        let enabled = st.enabled && st.disable_at.is_none_or(|t| t > self.clock.now());
+        let mut errors = sv.errors.clone();
+        let listening: Vec<_> = if !enabled {
+            vec![]
+        } else if sv.stops.iter().any(|(_, task)| task.is_finished()) {
+            errors.push("Enrollment page listener has stopped.".to_owned());
+            vec![]
+        } else {
+            sv.addrs.iter().map(ToString::to_string).collect()
         };
-        Ok(EnrollPageStatus {
+        let setup_ready = !listening.is_empty() && errors.is_empty() && portal::available(&st);
+        EnrollPageStatus {
             enabled,
             listening,
-            files,
-            disable_at,
+            files: st.files.iter().map(|f| f.name.clone()).collect(),
+            disable_at: st.disable_at,
             errors,
-        })
+            setup_ready,
+        }
     }
 
     /// `PUT /v1/enroll-page`.
@@ -927,9 +991,12 @@ impl EnrollPage {
         for n in &u.networks {
             check_network(n, u.port, self.mgmt).map_err(GuestdError::BadRequest)?;
         }
-        if u.files.iter().any(|f| f.name == "index.html") {
+        if u.files
+            .iter()
+            .any(|f| matches!(f.name.as_str(), "index.html" | "proxy.pac"))
+        {
             return Err(GuestdError::BadRequest(
-                "index.html is generated by guestd".into(),
+                "index.html and proxy.pac are generated by guestd".into(),
             ));
         }
         let mut decoded = Vec::with_capacity(u.files.len());
@@ -943,6 +1010,7 @@ impl EnrollPage {
             networks: u.networks.clone(),
             port: u.port,
             files: metas,
+            setup: u.setup.clone(),
             disable_at: u.disable_at,
         })
         .await
@@ -1221,6 +1289,7 @@ mod tests {
     fn update(enabled: bool, disable_at: Option<UtcTimestamp>) -> EnrollPageUpdate {
         EnrollPageUpdate {
             enabled,
+            setup: None,
             networks: vec![EnrollPageNetwork {
                 name: "LAN".into(),
                 interface: "vtnet1".into(),
@@ -1236,6 +1305,82 @@ mod tests {
             ],
             disable_at,
         }
+    }
+
+    fn guided() -> EnrollPageUpdate {
+        let mut req = update(true, Some(UtcTimestamp(40_000)));
+        req.setup = Some(EnrollPageSetup {
+            active_generation: 1,
+            probe_host: "check.example.test".into(),
+            explicit_port: Some(3128),
+        });
+        req.files.extend([
+            EnrollPageFile::from_bytes("vOPNsense-CA-1.cer", b"DER"),
+            EnrollPageFile::from_bytes("vOPNsense-enrollment-2-deadbeef.zip", b"Next"),
+            EnrollPageFile::from_bytes("vOPNsense-enrollment-1-ab12cd34.zip", b"Active"),
+        ]);
+        req
+    }
+
+    #[test]
+    fn guide_selects_the_active_issuer_and_never_supplies_its_own_trust_anchor() {
+        let req = guided();
+        let mut state = EnrollPageState {
+            enabled: true,
+            setup: req.setup,
+            files: req
+                .files
+                .into_iter()
+                .map(|f| FileMeta {
+                    name: f.name,
+                    size: 128,
+                    sha256: "a".repeat(64),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let addr: SocketAddr = "[fd00:1::1]:8181".parse().expect("address");
+        let html = portal::index(&state, addr);
+        for tab in ["Linux", "Windows", "macOS", "iOS", "Android", "Other"] {
+            assert!(html.contains(&format!(">{tab}</label>")));
+        }
+        assert!(html.contains("https://check.example.test/verify"));
+        assert!(html.contains("http://[fd00:1::1]:8181/enroll/proxy.pac"));
+        assert!(
+            html.contains("href=\"vOPNsense-enrollment-1-ab12cd34.zip\" download>Download package")
+        );
+        assert_eq!(
+            html.matches("vOPNsense-enrollment-2-deadbeef.zip").count(),
+            2
+        );
+        assert!(html.contains("vopnsense-aaaaaaaaaaaaaaaa.crt"));
+        assert!(!html.contains(&"a".repeat(64)));
+        for unexpected in [
+            "<script", "<form", "@GEN@", "@PAC@", "@DEST@", "@FILES@", "@PROBE@",
+        ] {
+            assert!(!html.contains(unexpected), "{unexpected}");
+        }
+        let setup = state.setup.as_mut().expect("settings");
+        let pac = portal::pac(addr.ip(), setup).expect("pac");
+        assert!(pac.contains("PROXY [fd00:1::1]:3128") && pac.contains("check.example.test"));
+        assert!(!pac.contains("; DIRECT"));
+        setup.explicit_port = None;
+        assert!(portal::pac(addr.ip(), setup).is_none());
+        assert!(!portal::index(&state, addr).contains("proxy.pac"));
+
+        // Bad or pre-upgrade persisted metadata must never be interpolated.
+        state.files[2].sha256 = "'; invalid".into();
+        assert!(portal::index(&state, addr).contains("vopnsense-ca-1.crt"));
+        let setup = state.setup.as_mut().expect("settings");
+        setup.explicit_port = Some(3128);
+        setup.probe_host = "system.test\" onclick=\"".into();
+        assert!(portal::pac(addr.ip(), setup).is_none());
+        assert!(!portal::available(&state));
+        assert!(!portal::index(&state, addr).contains("onclick"));
+        let mut stored = serde_json::to_value(&state).expect("JSON");
+        stored.as_object_mut().expect("state").remove("setup");
+        let legacy: EnrollPageState = serde_json::from_value(stored).expect("older state");
+        assert!(!portal::available(&legacy));
     }
 
     /// Writer forwarding complete lines to a channel (the child's stdout).
@@ -1261,6 +1406,7 @@ mod tests {
     struct InProcess {
         www: PathBuf,
         fail: bool,
+        clock: Arc<FakeClock>,
     }
 
     #[async_trait]
@@ -1283,17 +1429,10 @@ mod tests {
                 .await;
             let sink = Arc::new(LineSink(Mutex::new(ChanWriter(tx, Vec::new()))));
             let (stop, srx) = watch::channel(false);
-            let (files, www) = (spec.files.clone(), self.www.clone());
+            let (manifest, www) = (spec.clone(), self.www.clone());
+            let clock = self.clock.clone();
             let task = tokio::spawn(async move {
-                let _ = serve_confined(
-                    listeners,
-                    files,
-                    &www,
-                    sink,
-                    Arc::new(FakeClock::at(5)),
-                    srx,
-                )
-                .await;
+                let _ = serve_confined(listeners, manifest, &www, sink, clock, srx).await;
             });
             Ok(IsolatedChild {
                 ready,
@@ -1307,6 +1446,8 @@ mod tests {
     #[test]
     fn child_events_are_revalidated() {
         let spec = ChildSpec {
+            setup: None,
+            disable_at: None,
             listeners: vec![ListenSpec {
                 addr: "192.0.2.1:8089".parse().expect("a"),
                 network: "LAN".into(),
@@ -1378,6 +1519,7 @@ mod tests {
         .with_isolation(Some(Arc::new(InProcess {
             www: www.clone(),
             fail: false,
+            clock: Arc::new(FakeClock::at(5)),
         })));
         assert!(format!("{page:?}").contains("InProcess"));
         page.update(&update(false, None)).await.expect("content");
@@ -1425,11 +1567,101 @@ mod tests {
             Arc::new(FakeClock::at(0)),
             MGMT.parse().expect("a"),
         )
-        .with_isolation(Some(Arc::new(InProcess { www, fail: true })));
+        .with_isolation(Some(Arc::new(InProcess {
+            www,
+            fail: true,
+            clock: Arc::new(FakeClock::at(5)),
+        })));
         let (bound, errors) = failing
             .start_listeners(&[("127.0.0.1:0".parse().expect("a"), "LAN".into())])
             .await;
         assert!(bound.is_empty() && errors[0].contains("isolated server"));
+    }
+
+    #[tokio::test]
+    async fn guided_setup_and_pac_use_the_bound_address_even_with_an_untrusted_host_header() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let log = dir.path().join("downloads");
+        let www = dir.path().join("www");
+        let clock = Arc::new(FakeClock::at(1_000));
+        let page = EnrollPage::new(
+            &www,
+            &dir.path().join("state.json"),
+            NdjsonLog::new(&log),
+            clock.clone(),
+            MGMT.parse().expect("address"),
+        )
+        .with_isolation(Some(Arc::new(InProcess {
+            www: www.clone(),
+            fail: false,
+            clock: clock.clone(),
+        })));
+        let mut req = guided();
+        page.update(&req).await.expect("publish");
+        let (bound, errors) = page
+            .start_listeners(&[("127.0.0.1:0".parse().expect("listener"), "LAN".into())])
+            .await;
+        assert!(errors.is_empty());
+        let addr: SocketAddr = bound[0].parse().expect("address");
+        let status = page.status().await;
+        assert!(status.setup_ready && status.errors.is_empty());
+        assert_eq!(status.listening, bound);
+        let html = http(
+            addr,
+            "GET /enroll/ HTTP/1.1\r\nHost: forged.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(html.contains(&format!("http://{addr}/enroll/proxy.pac")));
+        assert!(!html.contains("forged.test"));
+        assert!(html.contains("default-src 'none'"));
+        let head = http(
+            addr,
+            "HEAD /enroll/proxy.pac HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"));
+        assert!(head.contains("application/x-ns-proxy-autoconfig"));
+        let pac = http(
+            addr,
+            "GET /enroll/proxy.pac HTTP/1.1\r\nHost: forged.test\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(pac.contains("PROXY 127.0.0.1:3128"));
+        assert!(!pac.contains("forged.test"));
+        page.stop_listeners().await;
+        let downloads = std::fs::read_to_string(log).expect("logged PAC");
+        assert_eq!(downloads.lines().count(), 1);
+        assert!(downloads.contains("proxy.pac"));
+        assert!(!page.status().await.setup_ready);
+        assert_eq!(page.state().await.setup, req.setup);
+        req.files
+            .push(EnrollPageFile::from_bytes("proxy.pac", b"invalid"));
+        assert!(matches!(
+            page.update(&req).await,
+            Err(GuestdError::BadRequest(_))
+        ));
+        req.files.pop();
+        req.setup.as_mut().expect("setup").explicit_port = None;
+        page.update(&req).await.expect("disable PAC");
+        let (bound, _) = page
+            .start_listeners(&[("127.0.0.1:0".parse().expect("listener"), "LAN".into())])
+            .await;
+        let pac = http(
+            bound[0].parse().expect("address"),
+            "GET /enroll/proxy.pac HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(pac.starts_with("HTTP/1.1 404"));
+        clock.set(40_000);
+        let expired = page.status().await;
+        assert!(!expired.enabled && !expired.setup_ready && expired.listening.is_empty());
+        let closed = http(
+            bound[0].parse().expect("address"),
+            "GET /enroll/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(closed.starts_with("HTTP/1.1 404"));
+        assert!(page.tick().await.expect("automatic switch off"));
     }
 
     #[tokio::test]

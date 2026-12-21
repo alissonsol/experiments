@@ -278,6 +278,12 @@ async fn probe_arm(
     Ok(Json(g.probe.arm(&req).await?))
 }
 
+async fn enroll_page_status(
+    State(g): State<Arc<Guestd>>,
+) -> ApiResult<crate::enroll_page::EnrollPageStatus> {
+    Ok(Json(g.enroll.status().await))
+}
+
 async fn enroll_page(
     State(g): State<Arc<Guestd>>,
     body: Bytes,
@@ -371,7 +377,7 @@ pub fn router(g: Arc<Guestd>) -> Router {
         .route(paths::LEASES, get(leases_get))
         .route(paths::LEASES_IMPORT, post(leases_import))
         .route(paths::PROBE_ARM, post(probe_arm))
-        .route(paths::ENROLL_PAGE, put(enroll_page))
+        .route(paths::ENROLL_PAGE, get(enroll_page_status).put(enroll_page))
         .route(paths::INSPECTION_CA, get(trust_get).put(trust_put))
         .route(paths::IDS_RULES, get(ids_rules))
         .route(paths::VERSIONS, get(versions))
@@ -725,6 +731,10 @@ mod tests {
         )
         .await;
         assert_eq!(s, 200, "{b}");
+        let (s, current) = call(a, "GET", "/v1/enroll-page", "").await;
+        assert_eq!(s, 200);
+        assert_eq!(current, b);
+        assert!(current.contains(r#""setup_ready":false"#));
         let (s, b) = call(a, "GET", "/v1/nope", "").await;
         assert_eq!(s, 404);
         assert!(b.contains("not_found"));

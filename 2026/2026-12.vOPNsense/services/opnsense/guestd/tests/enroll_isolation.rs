@@ -13,6 +13,8 @@ use vop_guestd::sys::enroll_isolation::ProcessIsolation;
 
 fn spec() -> ChildSpec {
     ChildSpec {
+        setup: None,
+        disable_at: None,
         listeners: vec![ListenSpec {
             addr: "127.0.0.1:0".parse().expect("addr"),
             network: "LAN".into(),

@@ -970,6 +970,36 @@ impl EnrollPageFile {
     }
 }
 
+/// Listener confirmation for GET and PUT /v1/enroll-page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestEnrollPageStatus {
+    /// Serving requested and deadline not reached.
+    pub enabled: bool,
+    /// Actual bound gateway socket addresses.
+    pub listening: Vec<String>,
+    /// Published file names.
+    pub files: Vec<String>,
+    /// Automatic switch-off deadline if configured.
+    pub disable_at: Option<UtcTimestamp>,
+    /// Binding or listener failures.
+    pub errors: Vec<String>,
+    /// Older guests serve only the file listing.
+    #[serde(default)]
+    pub setup_ready: bool,
+}
+
+/// Public settings for the LAN client setup page. The listener supplies
+/// the gateway address, independent of the HTTP Host header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrollPageSetup {
+    /// Current signing CA, independent of package order during rotation.
+    pub active_generation: u32,
+    /// Appliance-only host used to check browser trust.
+    pub probe_host: String,
+    /// Offer a PAC file only when explicit proxying is enabled.
+    pub explicit_port: Option<u16>,
+}
+
 /// `PUT /v1/enroll-page` body (design 16.2.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnrollPageUpdate {
@@ -981,6 +1011,9 @@ pub struct EnrollPageUpdate {
     pub port: u16,
     /// Files of the active (and `next`) enrollment package.
     pub files: Vec<EnrollPageFile>,
+    /// Absent on controllers predating guided enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<EnrollPageSetup>,
     /// Automatic switch-off time.
     pub disable_at: Option<UtcTimestamp>,
 }
@@ -995,6 +1028,17 @@ impl EnrollPageUpdate {
         }
         if self.port == 0 {
             return Err(GuestContractError::InvalidEnrollPage("port 0".into()));
+        }
+        if let Some(setup) = &self.setup
+            && (!self.enabled
+                || setup.active_generation == 0
+                || !vop_domain::validation::is_valid_hostname(&setup.probe_host)
+                || setup.explicit_port == Some(0)
+                || setup.explicit_port == Some(self.port))
+        {
+            return Err(GuestContractError::InvalidEnrollPage(
+                "invalid enrollment settings or proxy port".into(),
+            ));
         }
         for n in &self.networks {
             let iface = n.interface.to_ascii_lowercase();
@@ -2349,9 +2393,26 @@ mod tests {
             networks: vec![lan.clone()],
             port: 8089,
             files: vec![crt.clone()],
+            setup: None,
             disable_at: Some(UtcTimestamp(5)),
         };
         upd.validate().expect("ok");
+        let mut guided = upd.clone();
+        guided.setup = Some(EnrollPageSetup {
+            active_generation: 1,
+            probe_host: "enroll-probe.vopnsense.internal".into(),
+            explicit_port: Some(3128),
+        });
+        guided.validate().expect("guided setup");
+        for host in ["", "evil.test/path", "x \"onload", "x:8080"] {
+            let mut bad = guided.clone();
+            bad.setup.as_mut().expect("settings").probe_host = host.to_owned();
+            assert!(bad.validate().is_err());
+        }
+        for port in [0, upd.port] {
+            guided.setup.as_mut().expect("settings").explicit_port = Some(port);
+            assert!(guided.validate().is_err());
+        }
         assert_eq!(
             serde_json::from_str::<EnrollPageUpdate>(&serde_json::to_string(&upd).expect("s"))
                 .expect("d"),
@@ -2380,6 +2441,7 @@ mod tests {
         assert!(
             EnrollPageUpdate {
                 enabled: false,
+                setup: None,
                 networks: vec![],
                 port: 8089,
                 files: vec![],

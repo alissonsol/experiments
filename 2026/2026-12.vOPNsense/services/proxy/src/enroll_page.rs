@@ -281,6 +281,7 @@ pub fn plan(
     let dns = enroll_page_overrides(topo, &eff.enabled_networks)?;
     let update = EnrollPageUpdate {
         enabled: eff.is_enabled(),
+        setup: None,
         networks: guest_networks(topo, &eff)?,
         port: eff.port,
         files: if eff.is_enabled() { files } else { Vec::new() },

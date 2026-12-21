@@ -315,6 +315,8 @@ pub fn advisory(
 pub fn ca(fp: &str) -> CaStatus {
     let now = UtcTimestamp::now();
     CaStatus {
+        zip_sha256: None,
+        install_script_sha256: None,
         generations: vec![CaGenerationView {
             generation: 1,
             state: CaGenerationState::Active,
@@ -327,6 +329,9 @@ pub fn ca(fp: &str) -> CaStatus {
         }],
         rotation: None,
         enroll_page: EnrollPageStatus {
+            setup_ready: false,
+            setup_issue: None,
+            pac_urls: vec![],
             enabled: false,
             networks: vec![],
             port: 8080,

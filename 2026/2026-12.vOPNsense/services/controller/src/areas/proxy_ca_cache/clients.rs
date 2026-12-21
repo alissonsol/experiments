@@ -426,7 +426,7 @@ pub async fn probe_arm(
                     return Err(StepError::from(e));
                 }
                 cx.report(format!(
-                    "probe armed for {} address(es); run Install-vOPNsenseCA.ps1 on the client",
+                    "Probe armed for {} address(es). Run the browser check or desktop utility on that device.",
                     body.client_addrs.len()
                 ));
                 Ok(())
@@ -469,7 +469,7 @@ pub async fn verify_code(
         )),
         None => {
             return Err(conflict(
-                "the probe has not completed yet; run the client utility on the device first",
+                "Waiting for the probe result. Retry the code in a few seconds. If there is no code, run the browser check or desktop utility on the device.",
             ));
         }
     };

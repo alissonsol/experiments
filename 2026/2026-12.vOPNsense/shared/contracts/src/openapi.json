@@ -4523,12 +4523,26 @@
             },
             "description": "Generations."
           },
+          "install_script_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 of the active PowerShell installer."
+          },
           "rotation": {
             "type": [
               "string",
               "null"
             ],
             "description": "Rotation in progress."
+          },
+          "zip_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "SHA-256 of the active enrollment ZIP, for independent comparison."
           }
         }
       },
@@ -5270,7 +5284,7 @@
           },
           "enabled": {
             "type": "boolean",
-            "description": "Serving."
+            "description": "Selected and within the configured time window."
           },
           "networks": {
             "type": "array",
@@ -5279,11 +5293,29 @@
             },
             "description": "Networks."
           },
+          "pac_urls": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "PAC addresses for explicit proxy clients on confirmed networks."
+          },
           "port": {
             "type": "integer",
             "format": "int32",
             "description": "Port.",
             "minimum": 0
+          },
+          "setup_issue": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reason a requested page is unavailable, if known."
+          },
+          "setup_ready": {
+            "type": "boolean",
+            "description": "The guest recently confirmed all expected setup page listeners."
           },
           "urls": {
             "type": "array",
@@ -7759,7 +7791,7 @@
               "boolean",
               "null"
             ],
-            "description": "On restart only, install this release's cache-aware guest agent\nbefore shutdown. Requires the UPDATE confirmation."
+            "description": "On restart only, stage this release's guest agent, startup script\nand ICAP responder. Requires the UPDATE confirmation."
           }
         }
       },

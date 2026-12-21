@@ -402,7 +402,7 @@ pub async fn restart(
     if update && !confirm::matches(req.confirmation.as_deref(), confirm::UPDATE) {
         return Err(ApiFailure::new(
             ApiErrorCode::ValidationFailed,
-            "type UPDATE to install the cache-aware guest agent and restart the VM",
+            "type UPDATE to install the guest agent and ICAP responder and restart the VM",
         ));
     }
     ensure_busy_free(&ctx)?;
@@ -439,7 +439,7 @@ pub async fn restart(
     let mut s = spec("vm.restart", &op);
     if update {
         let ctx = ctx.clone();
-        s = s.step(step("stage cache-aware guest agent", move |cx| {
+        s = s.step(step("stage guest agent and ICAP responder", move |cx| {
             let (ctx, cfg) = (ctx.clone(), cfg.clone());
             async move {
                 let root = ctx
@@ -454,7 +454,7 @@ pub async fn restart(
                     .health()
                     .await
                     .map_err(|e| StepError::new(e.to_string()))?;
-                cx.report("checking guest compatibility and staging the verified cache agent");
+                cx.report("checking guest compatibility and staging the verified guest services");
                 ctx.areas
                     .lifecycle
                     .ports(&ctx)
@@ -462,7 +462,7 @@ pub async fn restart(
                     .stage_cache_agent(root.path(), &cfg, &health)
                     .await
                     .map_err(StepError::new)?;
-                cx.note_step("cache agent staged for the next VM start");
+                cx.note_step("guest agent and ICAP responder staged for the next VM start");
                 Ok(())
             }
         }));

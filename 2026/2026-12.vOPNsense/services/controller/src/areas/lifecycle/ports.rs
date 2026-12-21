@@ -192,8 +192,8 @@ pub trait Provisioner: Send + Sync + std::fmt::Debug {
         opn: &OpnApiLink,
         report: Reporter,
     ) -> Result<(), String>;
-    /// Stage the release's cache-capable agent and disk mount script before
-    /// an explicitly requested maintenance restart of an existing guest.
+    /// Stage the guest agent, its startup script and the ICAP responder
+    /// before an explicitly requested maintenance restart.
     async fn stage_cache_agent(
         &self,
         _root: &Path,

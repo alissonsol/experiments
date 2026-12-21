@@ -1114,9 +1114,47 @@ async fn a_compromised_pair_restored_from_a_backup_is_refused() {
 async fn download_page_is_a_configuration_change_and_is_pushed() {
     let fx = fx().await;
     mount_defaults(&fx.guest).await;
+    let last = Arc::new(Mutex::new(Value::Null));
+    let save = last.clone();
+    Mock::given(method("PUT"))
+        .and(path("/v1/enroll-page"))
+        .respond_with(move |req: &wiremock::Request| {
+            let update: vop_contracts::guest::EnrollPageUpdate = req.body_json().expect("page");
+            let status = json!({
+                "enabled": update.enabled,
+                "setup_ready": update.setup.is_some(),
+                "listening": update.networks.iter().map(|n|std::net::SocketAddr::new(n.gateway,update.port).to_string()).collect::<Vec<_>>(),
+                "errors": [], "disable_at":update.disable_at,
+                "files": update.files.iter().map(|f|&f.name).collect::<Vec<_>>(),
+            });
+            *save.lock() = status.clone();
+            ResponseTemplate::new(200).set_body_json(status)
+        })
+        .mount(&fx.guest)
+        .await;
+    let read = last.clone();
+    Mock::given(method("GET"))
+        .and(path("/v1/enroll-page"))
+        .respond_with(move |_: &wiremock::Request| {
+            let status = read.lock().clone();
+            if status.is_null() {
+                return ResponseTemplate::new(405);
+            }
+            ResponseTemplate::new(200).set_body_json(status)
+        })
+        .mount(&fx.guest)
+        .await;
     let r = fx.call("GET", "/ca/download-page", None).await;
     assert_eq!(r.status, 200);
     assert_eq!(r.body["enabled"], false);
+    assert_eq!(r.body["setup_ready"], false);
+    let identity = fx.call("GET", "/ca", None).await;
+    for hash in ["zip_sha256", "install_script_sha256"] {
+        assert_eq!(
+            identity.body[hash].as_str().expect("trusted digest").len(),
+            64
+        );
+    }
     for body in [
         json!({"enabled": true, "networks": [], "auto_disable_hours": null}),
         json!({"enabled": true, "networks": ["WAN"], "auto_disable_hours": null}),
@@ -1137,6 +1175,9 @@ async fn download_page_is_a_configuration_change_and_is_pushed() {
     cfg.enroll_page.enabled_networks = vec!["LAN".into()];
     cfg.enroll_page.auto_disable_after_hours = Some(24);
     apply_config(fx.ctx(), cfg).await;
+    let r = fx.call("GET", "/ca/download-page", None).await;
+    assert_eq!(r.body["setup_ready"], false);
+    assert_eq!(r.body["pac_urls"], json!([]));
     proxy_ca_cache::tick(&fx.ctx().clone(), 1).await;
     let pushes = fx.requests("PUT", "/v1/enroll-page").await;
     assert_eq!(pushes.len(), 1);
@@ -1146,12 +1187,71 @@ async fn download_page_is_a_configuration_change_and_is_pushed() {
     fx.ctx().areas.proxy_ca_cache.record_page_download();
     let r = fx.call("GET", "/ca/download-page", None).await;
     assert_eq!(r.body["enabled"], true, "{}", r.body);
+    assert_eq!(r.body["setup_ready"], true, "{}", r.body);
+    assert!(
+        r.body["pac_urls"]
+            .as_array()
+            .expect("PAC URLs")
+            .contains(&json!("http://192.168.1.1:8089/enroll/proxy.pac"))
+    );
     assert_eq!(r.body["downloads"], 1);
     assert!(!r.body["disable_at"].is_null());
+    // A legacy guest can serve downloads but has no status endpoint.
+    let mut status = last.lock().take();
+    proxy_ca_cache::tick(&fx.ctx().clone(), 1).await;
+    assert_eq!(fx.requests("PUT", "/v1/enroll-page").await.len(), 1);
+    let r = fx.call("GET", "/ca/download-page", None).await;
+    assert_eq!(r.body["setup_ready"], false);
+    assert_eq!(r.body["pac_urls"], json!([]));
+    // A dead listener must invalidate the cached acknowledgement.
+    status["listening"] = json!([]);
+    *last.lock() = status;
+    proxy_ca_cache::tick(&fx.ctx().clone(), 1).await;
+    assert_eq!(fx.requests("PUT", "/v1/enroll-page").await.len(), 2);
     // After the deadline the page is switched off.
     fx.app.clock.advance_ms(25 * 3600 * 1000);
     proxy_ca_cache::tick(&fx.ctx().clone(), 1).await;
+    assert_eq!(fx.requests("PUT", "/v1/enroll-page").await.len(), 3);
+    let r = fx.call("GET", "/ca/download-page", None).await;
+    assert_eq!(r.body["setup_ready"], false);
+    assert_eq!(r.body["pac_urls"], json!([]));
+}
+
+#[tokio::test]
+async fn download_page_retries_binding_failures_and_hides_unavailable_pac() {
+    let fx = fx().await;
+    let mut cfg = config();
+    cfg.enroll_page.enabled_networks = vec!["LAN".into()];
+    cfg.enroll_page.auto_disable_after_hours = None;
+    cfg.proxy.explicit_enabled = false;
+    apply_config(fx.ctx(), cfg).await;
+    Mock::given(method("PUT"))
+        .and(path("/v1/enroll-page"))
+        .respond_with(move |req: &wiremock::Request| {
+            let u: vop_contracts::guest::EnrollPageUpdate = req.body_json().expect("page");
+            let setup = u.setup.expect("guided");
+            assert_eq!(setup.active_generation, 1);
+            assert_eq!(setup.explicit_port, None);
+            assert_eq!(setup.probe_host, "enroll-probe.vopnsense.internal");
+            assert_eq!(u.disable_at, None);
+            ResponseTemplate::new(200).set_body_json(json!({
+                "enabled":true,"listening":[],"errors":["could not bind"],"files":[],
+            }))
+        })
+        .mount(&fx.guest)
+        .await;
+    for _ in 0..2 {
+        assert!(
+            proxy_ca_cache::ca::sync_enroll_page(fx.ctx())
+                .await
+                .is_err()
+        );
+    }
     assert_eq!(fx.requests("PUT", "/v1/enroll-page").await.len(), 2);
+    let r = fx.call("GET", "/ca/download-page", None).await;
+    assert_eq!(r.body["setup_ready"], false);
+    assert!(r.body["setup_issue"].is_string());
+    assert_eq!(r.body["pac_urls"], json!([]));
 }
 
 // --------------------------------------------------------------- cache

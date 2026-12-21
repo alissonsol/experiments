@@ -34,6 +34,7 @@ import { CONFIRMATION_PHRASES, MIN_PASSPHRASE_LEN } from '../../generated/consta
 import { lanForm, mgmtForm, wanForm } from './net-forms';
 import { managedBy, nicRolePanel } from './nic-roles';
 import { configPage, type ConfigPageOptions } from './page';
+import { enrollmentIdentity, setupAddresses } from '../../components/enrollment';
 
 export { managedBy };
 
@@ -74,7 +75,7 @@ export const FIELDS = {
     f('enrollment.trust_fail_window_secs', 'Trust failure window (s)', 'number'),
     f('enroll_page.enabled_networks', 'Download page networks', 'list'),
     f('enroll_page.port', 'Download page port', 'number'),
-    f('enroll_page.auto_disable_after_hours', 'Disable download page after (h)', 'optional-number'),
+    f('enroll_page.auto_disable_after_hours', 'Disable download page after (h)', 'optional-number', { help: 'Leave blank to keep the setup page and PAC available until you disable the page.' }),
   ],
   ca: [
     f('ca.algorithm', 'Key algorithm', 'select', { options: ['rsa2048', 'rsa3072', 'rsa4096', 'ecdsa_p256', 'ecdsa_p384'] }),
@@ -244,17 +245,17 @@ async function chooseNetworks(ctx: ViewContext): Promise<string[] | null> {
 }
 
 function clientsExtras(ctx: ViewContext): HTMLElement {
-  const page = resource(ctx.scope, ctx.store, () => ctx.api.downloadPage(), { topics: ['clients'] });
+  const page = resource(ctx.scope, ctx.store, () => ctx.api.downloadPage(), { topics: ['clients', 'config', 'operations'], refreshMs: 15_000 });
   return panel(
     'Enrollment download page',
     loaded(ctx, page, (p) => [
       kv([
         ['Enabled', p.enabled ? 'yes' : 'no'],
         ['Networks', p.networks.join(', ') || '(none)'],
-        ['URLs', p.urls.join(' ') || '(none)'],
         ['Disables at', val(fmtTs(p.disable_at), 'no automatic disable')],
         ['Downloads', val(fmtCount(p.downloads))],
       ]),
+      p.enabled && page.status.get() === 'fresh' ? setupAddresses(ctx, p) : null,
     ]),
     // The page is configuration: it is served on the networks of the draft
     // once that draft is applied.
@@ -285,7 +286,7 @@ function clientsExtras(ctx: ViewContext): HTMLElement {
 }
 
 function caExtras(ctx: ViewContext): HTMLElement {
-  const ca = resource(ctx.scope, ctx.store, () => ctx.api.ca(), { topics: ['clients'] });
+  const ca = resource(ctx.scope, ctx.store, () => ctx.api.ca(), { topics: ['clients', 'config', 'operations'], refreshMs: 15_000 });
   return h(
     'div',
     null,
@@ -298,6 +299,7 @@ function caExtras(ctx: ViewContext): HTMLElement {
           'CA generations',
         ),
         s.rotation ? h('p', null, `Rotation in progress (operation ${s.rotation}).`) : null,
+        ca.status.get() === 'fresh' ? enrollmentIdentity(ctx, s) : null,
       ]),
       toolbar(
         actionButton({
@@ -840,12 +842,12 @@ function vmExtras(ctx: ViewContext): HTMLElement {
       toolbar(
         act('start', 'Start'), act('stop', 'Stop'), act('restart', 'Restart'), act('force-stop', 'Force stop'),
         actionButton({
-          label: 'Update cache agent and restart',
+          label: 'Update guest tools and restart',
           notify: ctx.notify,
           run: async () => {
             const ok = await confirmDialog({
-              title: 'Update guest cache support and restart the VM',
-              message: 'Install the guest agent and cache disk startup script from this release. LAN routing and protection will pause during the restart.',
+              title: 'Update guest tools and restart the VM',
+              message: 'Install the guest agent, cache disk startup script and ICAP responder from this release. LAN routing and protection will pause during the restart.',
               danger: true,
               phrase: PHRASES.update,
             });

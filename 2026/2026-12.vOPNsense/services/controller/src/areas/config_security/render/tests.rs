@@ -143,6 +143,52 @@ fn approved_exclusions_without_a_ca_render_the_rules_but_no_proxy_model() {
     assert!(r.file_targets().contains(&GuestFileTarget::SquidVopInclude));
 }
 
+#[test]
+fn probe_host_matches_in_squid_unbound_and_the_guest_origin_and_icap_config() {
+    let mut cfg = valid_config();
+    cfg.av.approved_limits = Some(AvLimits::proposal(Bytes(64 << 20)));
+    cfg.exclusions.version = "2026.12".into();
+    cfg.exclusions.approved_at = Some(now());
+    cfg.exclusions.approved_by = Some("operator".into());
+    let file = |r: &Rendered, target| {
+        let f = r.files.iter().find(|f| f.target == target).expect("file");
+        String::from_utf8(f.content.clone()).expect("text")
+    };
+    let default = render(RevisionId(1), &cfg, &facts(), None, None).expect("render");
+    let base = file(&default, GuestFileTarget::IcapdConfig);
+    assert!(!base.contains("[probe]"));
+
+    cfg.enrollment.probe_host = "verify-lan.example.test".into();
+    let r = render(RevisionId(2), &cfg, &facts(), None, None).expect("render");
+    let squid = file(&r, GuestFileTarget::SquidVopInclude);
+    assert!(squid.contains("acl vop_probe dstdomain verify-lan.example.test\n"));
+    let dns = file(&r, GuestFileTarget::UnboundOverrides);
+    assert!(dns.contains("local-data: \"verify-lan.example.test. 60 IN A "));
+    let config = file(&r, GuestFileTarget::IcapdConfig);
+    // guestd reads the double-quoted key line by line. ICAP uses TOML.
+    assert_eq!(
+        config,
+        format!("{base}\n[probe]\nhost = \"verify-lan.example.test\"\n")
+    );
+    let parsed: toml::Value = toml::from_str(&config).expect("valid TOML");
+    assert_eq!(
+        parsed["probe"]["host"].as_str(),
+        Some(cfg.enrollment.probe_host.as_str())
+    );
+}
+
+#[test]
+fn invalid_probe_host_fails_even_when_the_squid_include_is_skipped() {
+    let mut cfg = valid_config();
+    cfg.av.approved_limits = Some(AvLimits::proposal(Bytes(64 << 20)));
+    for host in ["single", "name.test.", "192.0.2.1", "name.test\"\n[limits]"] {
+        cfg.enrollment.probe_host = host.into();
+        let e = render(RevisionId(1), &cfg, &facts(), None, None).expect_err(host);
+        assert_eq!(e.producer, "icapd");
+        assert!(e.reason.contains("enrollment.probe_host"));
+    }
+}
+
 /// Live 26.7 (stage 6): with no room for a cache store the cache include
 /// was not written, but the Squid include still named it, so `squid -k
 /// parse` failed and the whole guest-files step was rolled back.

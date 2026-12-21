@@ -64,7 +64,8 @@ use vop_contracts::api::{
 };
 use vop_contracts::errors::{ApiError, ApiErrorCode};
 use vop_contracts::guest::{
-    EnrollPageUpdate, GuestFileTarget, GuestFileWrite, GuestFileWriteRequest, paths as gpaths,
+    EnrollPageSetup, EnrollPageUpdate, GuestEnrollPageStatus, GuestFileTarget, GuestFileWrite,
+    GuestFileWriteRequest, paths as gpaths,
 };
 use vop_domain::alarm::AlarmSeverity;
 use vop_domain::approval::ApprovalKind;
@@ -159,6 +160,8 @@ struct CaRuntime {
     instructions: Vec<String>,
     page_enabled: Option<(Vec<String>, UtcTimestamp)>,
     page_pushed: Option<EnrollPageUpdate>,
+    page_checked: Option<UtcTimestamp>,
+    page_issue: Option<String>,
     downloads: u32,
     /// Desired guest trust store not distributed yet (retried).
     pending_trust: Option<(Vec<u32>, Option<u32>)>,
@@ -683,7 +686,14 @@ pub async fn status(State(ctx): State<AppState>) -> ApiResult<axum::Json<CaStatu
         .rotation()
         .filter(|r| matches!(r.phase, RotationPhase::Verifying | RotationPhase::Overlap))
         .map(|r| r.id);
+    // The authenticated local GUI is the independent trust channel for
+    // clients downloading the ZIP or a script over plain LAN HTTP.
+    let summary = find_state(&recs, CaGenerationState::Active)
+        .and_then(|r| package(&ctx, r.generation).ok())
+        .map(|pkg| pkg.summary());
     Ok(axum::Json(CaStatus {
+        zip_sha256: summary.as_ref().map(|s| s.zip_sha256.clone()),
+        install_script_sha256: summary.map(|s| s.install_script_sha256),
         generations,
         rotation,
         enroll_page: page_status(&ctx)?,
@@ -848,17 +858,54 @@ fn page_enabled_at(ctx: &AppState, cfg: &EnrollPageCfg, now: UtcTimestamp) -> Ut
 }
 
 fn page_status(ctx: &AppState) -> ApiResult<EnrollPageStatus> {
-    let cfg = applied_or_default(ctx)?;
+    let (_, cfg, at) = ctx.config_txn.applied()?.unwrap_or_default();
     let now = ctx.clock.now();
     let page = &cfg.enroll_page;
-    let enabled_at = page_enabled_at(ctx, page, now);
+    let enabled_at = page_enabled_at(ctx, page, at.unwrap_or(now));
     let eff = vop_proxy::enroll_page::effective_config(page, enabled_at, now);
-    let urls = topology(&cfg)
-        .ok()
-        .and_then(|t| vop_proxy::enroll_page::page_urls(&t, &eff).ok())
+    let topo = topology(&cfg).ok();
+    let urls = topo
+        .as_ref()
+        .and_then(|t| vop_proxy::enroll_page::page_urls(t, &eff).ok())
         .unwrap_or_default();
+    let networks = topo
+        .as_ref()
+        .and_then(|t| vop_proxy::enroll_page::guest_networks(t, &eff).ok());
+    let connected = ctx.ports.guest.is_connected();
+    let rt = ctx.areas.proxy_ca_cache.ca.rt.lock();
+    let setup_ready = eff.is_enabled()
+        && connected
+        && rt
+            .page_checked
+            .is_some_and(|ts| (0..=45_000).contains(&now.millis_since(ts)))
+        && rt.page_pushed.as_ref().is_some_and(|p| {
+            p.enabled
+                && p.port == page.port
+                && p.disable_at == vop_proxy::enroll_page::disable_deadline(page, enabled_at)
+                && p.setup.as_ref().is_some_and(|s| {
+                    s.probe_host == cfg.enrollment.probe_host
+                        && s.explicit_port
+                            == cfg
+                                .proxy
+                                .explicit_enabled
+                                .then_some(cfg.proxy.explicit_port)
+                })
+                && networks.as_ref() == Some(&p.networks)
+        });
+    let pac_urls = if setup_ready && cfg.proxy.explicit_enabled {
+        urls.iter().map(|url| format!("{url}proxy.pac")).collect()
+    } else {
+        Vec::new()
+    };
     Ok(EnrollPageStatus {
         enabled: eff.is_enabled(),
+        setup_ready,
+        setup_issue: if eff.is_enabled() && !setup_ready {
+            rt.page_issue.clone()
+        } else {
+            None
+        },
+        pac_urls,
         networks: page.enabled_networks.clone(),
         port: page.port,
         urls,
@@ -867,7 +914,7 @@ fn page_status(ctx: &AppState) -> ApiResult<EnrollPageStatus> {
         } else {
             None
         },
-        downloads: ctx.areas.proxy_ca_cache.ca.rt.lock().downloads,
+        downloads: rt.downloads,
     })
 }
 
@@ -955,19 +1002,54 @@ pub async fn put_download_page(
     Ok(accepted(ctx.ops.submit(spec)?))
 }
 
+fn matches_page(status: &GuestEnrollPageStatus, desired: &EnrollPageUpdate) -> bool {
+    status.errors.is_empty()
+        && status.enabled == desired.enabled
+        && status.disable_at == desired.disable_at
+        && status.listening.len() == desired.networks.len()
+        && desired.networks.iter().all(|n| {
+            status
+                .listening
+                .contains(&std::net::SocketAddr::new(n.gateway, desired.port).to_string())
+        })
+        && desired.files.iter().all(|f| status.files.contains(&f.name))
+}
+
 /// Brings the guest's enrollment page in line with the applied
-/// configuration, the active (and `next`) package and the switch-off
-/// deadline. Pushes only on change.
+/// configuration and verifies the actual listeners before publishing URLs.
 pub async fn sync_enroll_page(ctx: &AppState) -> Result<(), ApiError> {
-    let Some((_, cfg, _)) = ctx.config_txn.applied()? else {
+    let result = sync_page(ctx).await;
+    if result.is_err() {
+        let mut rt = ctx.areas.proxy_ca_cache.ca.rt.lock();
+        rt.page_checked = None;
+        rt.page_issue = Some(
+            "Could not verify the setup page on the VM. Check the guest agent and LAN addresses."
+                .into(),
+        );
+    }
+    result
+}
+
+async fn sync_page(ctx: &AppState) -> Result<(), ApiError> {
+    let Some((_, cfg, at)) = ctx.config_txn.applied()? else {
         return Ok(());
     };
     let now = ctx.clock.now();
-    let page = cfg.enroll_page.clone();
-    let enabled_at = page_enabled_at(ctx, &page, now);
-    let eff = vop_proxy::enroll_page::effective_config(&page, enabled_at, now);
+    let page = &cfg.enroll_page;
+    let enabled_at = page_enabled_at(ctx, page, at.unwrap_or(now));
+    let eff = vop_proxy::enroll_page::effective_config(page, enabled_at, now);
+    let mut setup = None;
     let files = if eff.is_enabled() {
-        let mut gens = vec![generation_fp(ctx, None).map_err(|f| f.0)?.0];
+        let active_generation = generation_fp(ctx, None).map_err(|f| f.0)?.0;
+        setup = Some(EnrollPageSetup {
+            active_generation,
+            probe_host: cfg.enrollment.probe_host.clone(),
+            explicit_port: cfg
+                .proxy
+                .explicit_enabled
+                .then_some(cfg.proxy.explicit_port),
+        });
+        let mut gens = vec![active_generation];
         gens.extend(rotation_target(ctx));
         let mut files = Vec::new();
         for g in gens {
@@ -980,21 +1062,60 @@ pub async fn sync_enroll_page(ctx: &AppState) -> Result<(), ApiError> {
         Vec::new()
     };
     let topo = topology(&cfg)?;
-    let plan = vop_proxy::enroll_page::plan(&topo, &page, files, enabled_at, now)
+    let mut plan = vop_proxy::enroll_page::plan(&topo, page, files, enabled_at, now)
         .map_err(|e| ApiError::new(ApiErrorCode::ValidationFailed, e.to_string()))?;
-    if ctx.areas.proxy_ca_cache.ca.rt.lock().page_pushed.as_ref() == Some(&plan.update) {
-        return Ok(());
-    }
+    plan.update.setup = setup;
+    let runtime = &ctx.areas.proxy_ca_cache.ca.rt;
     let Ok(guest) = ctx.ports.guest.client() else {
+        let mut rt = runtime.lock();
+        rt.page_pushed = None;
+        rt.page_checked = None;
         return Ok(());
     };
-    guest
-        .enroll_page(&plan.update)
-        .await
-        .map_err(|e| super::guest_failure(&e))?;
-    ctx.areas.proxy_ca_cache.ca.rt.lock().page_pushed = Some(plan.update);
+    let unchanged = runtime.lock().page_pushed.as_ref() == Some(&plan.update);
+    if unchanged && !plan.update.enabled {
+        return Ok(());
+    }
+    // Recheck without rewriting a working site. Recover from a stopped
+    // listener or a guest restart, including a partial bind on boot.
+    let observed = if unchanged {
+        match guest.enroll_page_status().await {
+            Ok(s) if s.setup_ready && matches_page(&s, &plan.update) => Some(s),
+            Ok(_) => None,
+            // Older agents implemented PUT only. Keep their public downloads
+            // running without tearing down the listener on every tick.
+            Err(vop_opnsense::guest_client::GuestClientError::Http {
+                status: 404 | 405, ..
+            }) => {
+                let mut rt = runtime.lock();
+                rt.page_checked = None;
+                rt.page_issue = Some(UPDATE_GUEST_TOOLS.into());
+                return Ok(());
+            }
+            Err(e) => return Err(super::guest_failure(&e)),
+        }
+    } else {
+        None
+    };
+    let status = match observed {
+        Some(status) => status,
+        None => guest
+            .enroll_page(&plan.update)
+            .await
+            .map_err(|e| super::guest_failure(&e))?,
+    };
+    if !ctx.ports.guest.is_current(&guest) || !matches_page(&status, &plan.update) {
+        return Err(unavailable("The VM did not confirm all requested setup page listeners.").0);
+    }
+    let mut rt = runtime.lock();
+    rt.page_checked = status.setup_ready.then_some(now);
+    rt.page_issue = (status.enabled && !status.setup_ready).then(|| UPDATE_GUEST_TOOLS.into());
+    rt.page_pushed = Some(plan.update);
     Ok(())
 }
+
+const UPDATE_GUEST_TOOLS: &str =
+    "Update the guest tools and restart the VM to enable guided setup.";
 
 /// Periodic CA work: the start-up check once the backend is installed,
 /// retirement of the previous generation once the rotation overlap has

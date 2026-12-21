@@ -1472,7 +1472,7 @@ describe('configuration pages', () => {
     await click(m.el, 'Restart');
     await answerDialog({}, false);
     expect(m.transport.callsTo('POST', '/vm/restart')).toHaveLength(0);
-    await click(m.el, 'Update cache agent and restart');
+    await click(m.el, 'Update guest tools and restart');
     await answerDialog({ confirmation: PHRASES.update });
     expect(m.transport.callsTo('POST', '/vm/restart')[0]?.body).toEqual({ confirmation: 'UPDATE', update_cache_agent: true });
     await click(m.el, 'Force stop');

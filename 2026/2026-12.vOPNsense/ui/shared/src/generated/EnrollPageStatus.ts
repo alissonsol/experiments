@@ -6,9 +6,21 @@ import type { UtcTimestamp } from "./UtcTimestamp";
  */
 export type EnrollPageStatus = { 
 /**
- * Serving.
+ * Selected and within the configured time window.
  */
 enabled: boolean, 
+/**
+ * The guest recently confirmed all expected setup page listeners.
+ */
+setup_ready: boolean, 
+/**
+ * Reason a requested page is unavailable, if known.
+ */
+setup_issue: string | null, 
+/**
+ * PAC addresses for explicit proxy clients on confirmed networks.
+ */
+pac_urls: Array<string>, 
 /**
  * Networks.
  */

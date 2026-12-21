@@ -9,7 +9,11 @@
 //! response carries the [`ProbeResponse`] JSON and the `X-Vop-Probe` MAC
 //! computed with [`probe_mac`], and an [`ProbeCompleted`] record is emitted.
 //! Unarmed, expired or malformed probes get an error page and no MAC.
+//! The separate HTTPS `/verify` page only starts a browser client. Opening
+//! the page never completes a probe or adds the device to interception.
 //! Requests for other hosts are not probes.
+
+mod browser;
 
 use std::net::IpAddr;
 
@@ -68,6 +72,13 @@ pub struct ProbeInputs<'a> {
 pub enum ProbeAnswer {
     /// Not a probe request.
     NotProbe,
+    /// Browser instructions with no verification code or stream record.
+    Browser {
+        /// HTTP head, including the per-response content security policy.
+        head: HttpResponseHead,
+        /// Self-contained HTML.
+        body: Vec<u8>,
+    },
     /// Successful probe.
     Answer {
         /// Response head (with `X-Vop-Probe`).
@@ -112,6 +123,23 @@ pub fn is_probe_host(req: &HttpRequestHead, probe_host: &str) -> bool {
         .is_some_and(|h| h.eq_ignore_ascii_case(probe_host))
 }
 
+fn current_arm(
+    arms: Option<&ArmState>,
+    client: IpAddr,
+    now: UtcTimestamp,
+) -> Result<&ArmEntry, ProbeReject> {
+    let arm = arms
+        .into_iter()
+        .flat_map(|state| &state.arms)
+        .filter(|e| e.client_addrs.contains(&client))
+        .max_by_key(|e| e.expires_at)
+        .ok_or(ProbeReject::NotArmed)?;
+    if arm.expires_at <= now {
+        return Err(ProbeReject::Expired);
+    }
+    Ok(arm)
+}
+
 /// Answers a probe request.
 pub fn answer(
     probe_host: &str,
@@ -122,6 +150,9 @@ pub fn answer(
 ) -> ProbeAnswer {
     if !is_probe_host(req, probe_host) {
         return ProbeAnswer::NotProbe;
+    }
+    if req.method == "GET" && req.path_and_query() == "/verify" {
+        return browser::page(probe_host, req, client, now, inputs);
     }
     if req.method != "GET" || req.path() != PROBE_PATH {
         return reject(ProbeReject::BadRequest);
@@ -135,24 +166,9 @@ pub fn answer(
     let Some(client) = client else {
         return reject(ProbeReject::NotArmed);
     };
-    let candidates: Vec<&ArmEntry> = inputs
-        .arms
-        .map(|a| {
-            a.arms
-                .iter()
-                .filter(|e| e.client_addrs.contains(&client))
-                .collect()
-        })
-        .unwrap_or_default();
-    if candidates.is_empty() {
-        return reject(ProbeReject::NotArmed);
-    }
-    let Some(arm) = candidates
-        .into_iter()
-        .filter(|e| e.expires_at > now)
-        .max_by_key(|e| e.expires_at)
-    else {
-        return reject(ProbeReject::Expired);
+    let arm = match current_arm(inputs.arms, client, now) {
+        Ok(arm) => arm,
+        Err(reason) => return reject(reason),
     };
     let fp = inputs.ca_fp.and_then(|f| normalize_fp(f).ok());
     let (Some(fp), Some(key)) = (fp, inputs.key) else {
@@ -234,6 +250,88 @@ mod tests {
                 ca_fp: Some(&f),
             },
         )
+    }
+
+    #[test]
+    fn browser_has_no_result_until_the_separate_json_request() {
+        let a = arms(10_000);
+        let target = format!("https://{DEFAULT_PROBE_HOST}/verify");
+        let render = || {
+            let ProbeAnswer::Browser { head, body } = run(&target, "192.168.1.20", 5_000, &a)
+            else {
+                panic!("browser page")
+            };
+            assert_eq!(head.status, 200);
+            assert_eq!(head.content_length(), Ok(Some(body.len() as u64)));
+            let headers = head.headers;
+            assert!(!headers.contains(PROBE_HEADER));
+            assert!(!headers.contains("Access-Control-Allow-Origin"));
+            assert_eq!(headers.get("Cache-Control"), Some("no-store"));
+            assert_eq!(headers.get("Referrer-Policy"), Some("no-referrer"));
+            assert_eq!(headers.get("X-Frame-Options"), Some("DENY"));
+            let csp = headers.get("Content-Security-Policy").unwrap();
+            for directive in [
+                "default-src 'none'",
+                "connect-src 'self'",
+                "frame-ancestors 'none'",
+            ] {
+                assert!(csp.contains(directive));
+            }
+            let html = String::from_utf8(body).unwrap();
+            let nonce = csp
+                .split_once("script-src 'nonce-")
+                .unwrap()
+                .1
+                .trim_end_matches('\'');
+            assert_eq!(hex::decode(nonce).unwrap().len(), 16);
+            assert!(html.contains(&format!(r#"<script nonce="{nonce}">"#)));
+            assert!(html.contains(&format!(r#"<style nonce="{nonce}">"#)));
+            assert!(html.contains(&fp()));
+            assert!(!html.contains(ARM));
+            assert!(!html.contains(&hex::encode(KEY)));
+            assert!(!html.contains("{{"));
+            nonce.to_owned()
+        };
+        assert_ne!(render(), render(), "separate per-response CSP nonces");
+    }
+
+    #[test]
+    fn browser_is_scoped_to_https_probe_host_and_current_arm() {
+        let a = arms(10_000);
+        for target in [
+            "/verify".into(),
+            format!("http://{DEFAULT_PROBE_HOST}/verify"),
+            format!("https://{DEFAULT_PROBE_HOST}:8443/verify"),
+            format!("https://user@{DEFAULT_PROBE_HOST}/verify"),
+            format!("https://{DEFAULT_PROBE_HOST}/verify?nonce={CLI}"),
+        ] {
+            assert!(matches!(
+                run(&target, "192.168.1.20", 0, &a),
+                ProbeAnswer::Reject {
+                    reason: ProbeReject::BadRequest,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            run("https://elsewhere.example/verify", "192.168.1.20", 0, &a),
+            ProbeAnswer::NotProbe
+        );
+        let target = format!("https://{DEFAULT_PROBE_HOST}:443/verify");
+        for (client, now, hint) in [
+            ("192.168.1.99", 0, "Arm probe"),
+            ("192.168.1.20", 10_000, "expired"),
+        ] {
+            let ProbeAnswer::Browser { head, body } = run(&target, client, now, &a) else {
+                panic!("expected browser error")
+            };
+            assert_eq!(head.status, 403);
+            assert!(!head.headers.contains(PROBE_HEADER));
+            let html = String::from_utf8(body).unwrap();
+            assert!(html.contains(hint));
+            assert!(html.contains(r#"data-fingerprint="""#));
+            assert!(!html.contains(&fp()));
+        }
     }
 
     #[test]

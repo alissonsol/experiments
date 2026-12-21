@@ -152,7 +152,8 @@ pub const IDS_FILE_TARGETS: [GuestFileTarget; 5] = [
 /// `icapd.toml` (`GuestFileTarget::IcapdConfig`): the keys the controller
 /// owns (payload IDS/IPS mode, the approved clamd limits, the effective
 /// AV limit and the cache object ceiling, the Squid ports and the payload
-/// Suricata `HOME_NET`); every other key keeps vop-icapd's default.
+/// Suricata `HOME_NET`). [`render`] adds the enrollment probe hostname
+/// only when it differs from the default shared by guestd and vop-icapd.
 /// Without it the `vop_icapd` rc script never starts (`required_files`)
 /// and Squid's mandatory RESPMOD chain fails (live OPNsense 26.7 finding).
 ///
@@ -813,16 +814,31 @@ pub fn render(
     // vop-icapd (Squid's RESPMOD chain, bypass=off): its configuration
     // carries the approved clamd limits it verifies, so it follows them.
     if let Some(limits) = &cfg.av.approved_limits {
-        files.push(GuestFileWrite::new(
-            GuestFileTarget::IcapdConfig,
-            icapd_toml(
-                icapd_mode,
-                limits,
-                cfg.cache.max_object.get(),
-                &cfg.proxy,
-                &icapd_home,
-            ),
-        ));
+        let mut config = icapd_toml(
+            icapd_mode,
+            limits,
+            cfg.cache.max_object.get(),
+            &cfg.proxy,
+            &icapd_home,
+        );
+        let host = &cfg.enrollment.probe_host;
+        if host != vop_domain::config::DEFAULT_PROBE_HOST {
+            // guestd also reads this key for the probe TLS certificate.
+            // It needs a dotted DNS name, and Unbound appends the root
+            // dot itself. The DNS alphabet needs no TOML escaping.
+            if !vop_domain::validation::is_valid_hostname(host)
+                || !host.contains('.')
+                || host.ends_with('.')
+                || host.parse::<IpAddr>().is_ok()
+            {
+                return Err(fail(
+                    "icapd",
+                    "enrollment.probe_host must be a DNS name with at least two labels and no trailing dot",
+                ));
+            }
+            config.push_str(&format!("\n[probe]\nhost = \"{host}\"\n"));
+        }
+        files.push(GuestFileWrite::new(GuestFileTarget::IcapdConfig, config));
     }
     for e in &facts.ids.exceptions {
         if e.control != ControlKind::IdsRule {

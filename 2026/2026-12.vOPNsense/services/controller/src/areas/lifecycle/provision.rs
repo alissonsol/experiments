@@ -1283,9 +1283,9 @@ async fn restore_secrets(io: &dyn ProvisionIo, root: &Path, prior: Vec<(String, 
     }
 }
 
-/// Upgrade only the cache-aware guest agent of a running, provisioned
-/// appliance. Leave config.xml, client trust, the console credential and
-/// all inspection data alone. The disk mount runs at the next VM start.
+/// Stage the guest agent, its startup script and the ICAP responder on a
+/// running appliance. Leave config.xml, client trust, console credentials
+/// and inspection data alone. The changes take effect at the next VM start.
 pub async fn stage_cache_agent(
     io: &dyn ProvisionIo,
     root: &Path,
@@ -1317,7 +1317,7 @@ pub async fn stage_cache_agent(
     .map_err(|e| e.to_string())?;
     let result = session.stage_cache_agent(&bundle).await;
     bundle.abort();
-    result.map_err(|e| format!("staging guest cache support: {e}"))
+    result.map_err(|e| format!("staging the guest agent and ICAP responder: {e}"))
 }
 
 /// Steps 4–5 for a guest that already completed its first boot.

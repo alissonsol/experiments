@@ -793,8 +793,22 @@ async fn probe_responder_cases() {
     let probe = |n: u32, client: &str, host: &str| {
         Exchange::get(n, &format!("https://{host}/probe?nonce={CLI}")).with_client(client)
     };
-    // Happy path.
     let mut c = h.client().await;
+    // Opening the HTTPS page is safe even if a browser preloads the link.
+    // Only the browser's subsequent JSON request completes the probe.
+    let page = Exchange::get(39, &format!("https://{host}/verify")).with_client("192.168.1.20");
+    c.send(&page.reqmod("X-Vop-Local-Port: 3130\r\n")).await;
+    let page = c.read_resp().await;
+    assert!(page.http.starts_with("HTTP/1.1 200 OK"));
+    assert!(page.http.contains("Content-Type: text/html; charset=utf-8"));
+    assert!(!page.http.contains(PROBE_HEADER));
+    assert!(String::from_utf8_lossy(&page.body).contains("Check this browser"));
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(e, IcapdEvent::ProbeCompleted(_)))
+    );
+    // Happy path.
     c.send(&probe(40, "192.168.1.20", host).reqmod("")).await;
     let r = c.read_resp().await;
     assert!(r.http.starts_with("HTTP/1.1 200 OK"), "{}", r.http);

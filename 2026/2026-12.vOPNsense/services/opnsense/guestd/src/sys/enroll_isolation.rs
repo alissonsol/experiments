@@ -281,7 +281,7 @@ pub fn child_main(www: &Path, user: &str) -> std::process::ExitCode {
     let sink = Arc::new(LineSink(Mutex::new(std::io::stdout())));
     match rt.block_on(serve_confined(
         listeners,
-        spec.files,
+        spec,
         Path::new("/"),
         sink,
         Arc::new(SystemClock),
@@ -302,6 +302,8 @@ mod tests {
 
     fn spec() -> ChildSpec {
         ChildSpec {
+            setup: None,
+            disable_at: None,
             listeners: vec![ListenSpec {
                 addr: "127.0.0.1:0".parse().expect("a"),
                 network: "LAN".into(),
