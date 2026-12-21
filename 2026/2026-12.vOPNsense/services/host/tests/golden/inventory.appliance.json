@@ -354,6 +354,7 @@
       "max_link_speed_mbps": null,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
       "counters": null,
@@ -395,6 +396,7 @@
       "max_link_speed_mbps": 2500,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": 18,
       "sriov_total_vfs": null,
       "subsystem_vendor_id": "0x1462",
@@ -486,6 +488,7 @@
         }
       ],
       "default_route": true,
+      "default_ipv4_route": true,
       "iommu_group": 19,
       "sriov_total_vfs": null,
       "nm_state": "connected",
@@ -531,6 +534,7 @@
       "max_link_speed_mbps": null,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
       "lower": [
@@ -573,6 +577,7 @@
       "max_link_speed_mbps": 10000,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": 20,
       "sriov_total_vfs": 8,
       "offloads": {
@@ -655,6 +660,7 @@
       "max_link_speed_mbps": null,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": 20,
       "sriov_total_vfs": null,
       "nm_state": "unavailable",
@@ -699,6 +705,7 @@
       "max_link_speed_mbps": null,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
       "counters": {
@@ -757,6 +764,7 @@
         }
       ],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
       "nm_state": "connected (externally)",
@@ -788,6 +796,7 @@
       "max_link_speed_mbps": null,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
       "counters": null,
@@ -824,6 +833,7 @@
         }
       ],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
       "lower": [
@@ -858,6 +868,7 @@
       "max_link_speed_mbps": null,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": null,
       "sriov_total_vfs": null,
       "master": "virbr0",
@@ -893,6 +904,7 @@
       "max_link_speed_mbps": null,
       "addresses": [],
       "default_route": false,
+      "default_ipv4_route": false,
       "iommu_group": 21,
       "sriov_total_vfs": null,
       "nm_state": "disconnected",
