@@ -26,7 +26,7 @@ $repositories = @(
     @{ Url = 'https://github.com/alissonsol/yurunadev-project'; Folder = 'yuruna-project' }
     @{ Url = 'https://github.com/alius-git/amisad.dev';         Folder = 'amisad.dev' }
     @{ Url = 'https://github.com/alissonsol/yuruna.link';       Folder = 'yuruna.link' }
-    @{ Url = 'https://github.com/alius-git/kennel';             Folder = 'kennel.dev' }
+#    @{ Url = 'https://github.com/alius-git/kennel';             Folder = 'kennel.dev' }
 )
 
 Set-StrictMode -Version Latest
