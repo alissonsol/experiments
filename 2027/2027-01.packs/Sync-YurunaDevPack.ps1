@@ -10,14 +10,23 @@
 .PARAMETER Folder
     Parent folder for the checkouts. The script creates it if needed.
 
+.PARAMETER Clean
+    Deletes all configured repository directories before cloning. This discards
+    local changes, untracked files, and unpushed commits in those directories.
+
 .EXAMPLE
     .\Sync-YurunaDevPack.ps1 -Folder "C:\Dev\Yuruna"
+
+.EXAMPLE
+    ./Sync-YurunaDevPack.ps1 -Folder "$HOME/Dev/Yuruna" -Clean
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)]
     [ValidateNotNullOrEmpty()]
-    [string]$Folder
+    [string]$Folder,
+
+    [switch]$Clean
 )
 
 # Add one entry per repository with its clone URL and destination folder.
@@ -33,8 +42,17 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $root = New-Item -ItemType Directory -Path $Folder -Force
-$failed = @()
 
+if ($Clean) {
+    foreach ($repo in $repositories) {
+        $destination = Join-Path -Path $root.FullName -ChildPath $repo.Folder
+        if (Test-Path -LiteralPath $destination -PathType Container) {
+            Remove-Item -LiteralPath $destination -Recurse -Force
+        }
+    }
+}
+
+$failed = @()
 foreach ($repo in $repositories) {
     $destination = Join-Path -Path $root.FullName -ChildPath $repo.Folder
     try {
