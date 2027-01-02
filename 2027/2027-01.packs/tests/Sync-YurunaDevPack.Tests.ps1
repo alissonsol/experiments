@@ -1,4 +1,4 @@
-# Run directly with powershell or pwsh. All Git calls and PAT prompts are simulated.
+# Run offline with powershell or pwsh and Git. Repository access and credentials are simulated.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $sourcePath = Join-Path (Split-Path $PSScriptRoot) 'Sync-YurunaDevPack.ps1'
@@ -10,10 +10,25 @@ $native = $ast.Find({
 }, $false)
 if (-not $native) { throw 'Cannot isolate the Git process runner.' }
 
+# Both commands exit without reading stdin. Exceed pipe capacity to force a
+# failed write even if Git has not yet exited when the parent starts writing.
+$runner = $native.Body.GetScriptBlock()
+$payload = 'x' * 2MB
+$invalid = '--invalid-yuruna-option'
+$baseline = & $runner -Arguments $invalid
+$result = & $runner -Arguments $invalid -StandardInput $payload
+if ($result.ExitCode -eq 0 -or $result.ExitCode -ne $baseline.ExitCode -or -not $result.StdErr.Contains($invalid)) {
+    throw 'A closed stdin pipe hid the Git exit code or diagnostic.'
+}
+$result = & $runner -Arguments '--version' -StandardInput $payload
+if ($result.ExitCode -eq 0) { throw 'Git exited successfully without receiving the required input.' }
+Write-Output 'PASS ClosedInputPipe'
+
 $urls = [regex]::Matches($source, "(?m)^\s*@\{\s*Url\s*=\s*'([^']+)'") | ForEach-Object { $_.Groups[1].Value }
 $testPat = 'dummy-replacement-for-offline-tests'
 $encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$testPat"))
 $expectedHelper = if ($env:OS -eq 'Windows_NT') { 'wincred' } elseif ($IsMacOS) { 'osxkeychain' } else { 'libsecret' }
+$expectedCommand = "credential-$expectedHelper"
 
 function Read-Host {
     param([string]$Prompt, [switch]$AsSecureString)
@@ -55,15 +70,19 @@ function Invoke-PreflightGit {
                 $result.StdErr = 'fatal: unable to access repository: Could not resolve host: github.com'
             }
         }
-    } elseif ($Arguments -eq "credential-$expectedHelper get") {
+    } elseif ($Arguments -eq "$expectedCommand get") {
         $record.Events += 'storage'
-        if ($scenario -eq 'Unavailable') { $result.StdErr = 'credential helper unavailable' }
-    } elseif ($Arguments -eq "credential-$expectedHelper store") {
+        if ($scenario -eq 'Unavailable') { $result.StdErr = 'could not connect to Secret Service: No such file or directory' }
+        if ($scenario -eq 'MissingHelper') { $result.StdErr = "git: 'credential-libsecret' is not a git command." }
+    } elseif ($Arguments -eq "$expectedCommand store") {
         $record.Events += 'store'
         if ($StandardInput -notmatch "(?m)^password=$testPat\r?$") { $record.Unsafe = $true }
         if ($scenario -eq 'StoreError') { $result.StdErr = 'credential store unavailable' }
     } elseif ($Arguments -match 'config --global') {
         $record.Events += 'config'
+        if ($Arguments -eq "config --global --add credential.https://github.com.helper $expectedHelper") {
+            $record.Configured = $true
+        }
         if ($scenario -eq 'ConfigError') { $result.StdErr = 'could not lock config file' }
     } elseif ($Arguments -match 'config --get-regexp') {
         $record.Events += 'helpers'
@@ -91,7 +110,7 @@ function git {
 
 function Test-Sync {
     param([string]$Scenario)
-    $record = @{ Events = @(); Probes = @(); Retries = @(); Verified = @(); Rechecked = @(); Arguments = @(); Unsafe = $false }
+    $record = @{ Events = @(); Probes = @(); Retries = @(); Verified = @(); Rechecked = @(); Arguments = @(); Unsafe = $false; Configured = $false }
     $target = Join-Path $scratch $Scenario
     $marker = Join-Path $target 'yuruna/.git'
     $workspace = Join-Path $target 'YurunaDevPack.code-workspace'
@@ -110,22 +129,29 @@ function Test-Sync {
     if ($record.Unsafe -or $visible.Contains($testPat) -or $visible.Contains($encoded)) { throw "$Scenario exposed or lost the PAT" }
     if (($record.Probes -join ' ') -ne ($urls -join ' ') -or $events -match 'unexpected') { throw "$Scenario incomplete checks ($events)" }
     $expected = 'probe ' * $urls.Count
-    if ($Scenario -notin 'Working', 'Network') { $expected += 'prompt ' }
-    if ($Scenario -notin 'Working', 'Network', 'Cancelled') {
+    if ($Scenario -notin 'Working', 'Network') { $expected += 'storage ' }
+    if ($Scenario -notin 'Working', 'Network', 'Unavailable', 'MissingHelper') { $expected += 'prompt ' }
+    if ($Scenario -notin 'Working', 'Network', 'Unavailable', 'MissingHelper', 'Cancelled') {
         if (($record.Retries -join ' ') -ne ($urls -join ' ')) { throw "$Scenario incomplete retry ($events)" }
         $expected += 'retry ' * $urls.Count
     }
     switch ($Scenario) {
         Working      { $expected += 'pull ' + 'clone ' * ($urls.Count - 1) }
-        Unavailable  { $expected += 'storage ' }
-        ConfigError  { $expected += 'storage config ' }
-        UnsafeHelper { $expected += 'storage (config )+helpers ' }
-        StoreError   { $expected += 'storage (config )+helpers store ' }
-        ReadError    { $expected += 'storage (config )+helpers store (verify )+' }
+        MissingHelper {
+            if ($failure -notmatch 'sudo make -C') { throw 'Missing Ubuntu helper build instructions' }
+        }
+        Unavailable {
+            if ($expectedHelper -eq 'libsecret' -and $failure -notmatch 'keyring') { throw 'Missing Secret Service guidance' }
+        }
+        ConfigError  { $expected += 'config ' }
+        UnsafeHelper { $expected += '(config )+helpers ' }
+        StoreError   { $expected += '(config )+helpers store ' }
+        ReadError    { $expected += '(config )+helpers store (verify )+' }
         { $_ -in 'Replace', 'HeaderConflict' } {
+            if (-not $record.Configured) { throw 'Git was not configured to reuse the tested helper' }
             if (($record.Verified -join ' ') -ne ($urls -join ' ')) { throw 'Incomplete credential readback' }
             if (($record.Rechecked -join ' ') -ne ($urls -join ' ')) { throw 'Incomplete saved credential checks' }
-            $expected += 'storage (config )+helpers store ' + 'verify ' * $urls.Count + 'recheck ' * $urls.Count
+            $expected += '(config )+helpers store ' + 'verify ' * $urls.Count + 'recheck ' * $urls.Count
             if ($Scenario -eq 'Replace') { $expected += 'clone ' * $urls.Count }
         }
     }
@@ -144,11 +170,26 @@ $null = New-Item -ItemType Directory -Path $scratch
 try {
     # Removing the native runner lets the disposable copy resolve the mock above.
     $copy = Join-Path $scratch 'Sync-YurunaDevPack.ps1'
-    [IO.File]::WriteAllText($copy, $source.Replace($native.Extent.Text, ''))
+    $testBuildDir = Join-Path $scratch 'libsecret'
+    $isolated = $source.Replace($native.Extent.Text, '').Replace("'/usr/share/doc/git/contrib/credential/libsecret'", '$testBuildDir')
+    [IO.File]::WriteAllText($copy, $isolated)
     foreach ($name in 'Working', 'Replace', 'Invalid', 'Cancelled', 'Network', 'Unavailable', 'StoreError', 'ConfigError',
                         'UnsafeHelper', 'ReadError', 'HeaderConflict') {
         Test-Sync $name
     }
+
+    # Exercise both Ubuntu layouts on every host without touching real helpers.
+    $ubuntu = $isolated.Replace('$env:OS', "'Linux'").Replace('$IsMacOS', '$false')
+    [IO.File]::WriteAllText($copy, $ubuntu)
+    $expectedHelper = 'libsecret'
+    $expectedCommand = 'credential-libsecret'
+    Test-Sync MissingHelper
+    Test-Sync Unavailable
+    $null = New-Item -ItemType Directory -Path $testBuildDir
+    $expectedHelper = "$testBuildDir/git-credential-libsecret"
+    $null = New-Item -ItemType File -Path $expectedHelper
+    $expectedCommand = "--exec-path=$testBuildDir credential-libsecret"
+    Test-Sync Replace
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }

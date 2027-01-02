@@ -10,6 +10,10 @@
 
     Saving a PAT requires Git 2.31 or later and the wincred (Windows),
     osxkeychain (macOS), or libsecret (Ubuntu) Git credential helper.
+    On Ubuntu, Git may ship the helper as source. Build it once with
+    sudo apt install build-essential pkg-config libsecret-1-dev
+    sudo make -C /usr/share/doc/git/contrib/credential/libsecret
+    Run this script as your usual desktop user with the keyring unlocked.
 
     After a successful sync, replaces the workspace file in the parent folder
     using the configured destinations. For example, Sync-YurunaDevPack.ps1
@@ -80,14 +84,25 @@ function Invoke-PreflightGit {
         $null = $git.Start()
         $stdout = $git.StandardOutput.ReadToEndAsync()
         $stderr = $git.StandardError.ReadToEndAsync()
-        if ($StandardInput) {
-            $bytes = [Text.Encoding]::UTF8.GetBytes($StandardInput)
-            $git.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        # A helper can exit before reading stdin. Still collect its diagnostic
+        # and exit status, and never count a failed credential write as success.
+        $inputFailed = $false
+        $stdin = $git.StandardInput.BaseStream
+        try {
+            if ($StandardInput) {
+                $bytes = [Text.Encoding]::UTF8.GetBytes($StandardInput)
+                $stdin.Write($bytes, 0, $bytes.Length)
+            }
+        } catch [System.IO.IOException] {
+            $inputFailed = $true
+        } finally {
+            $stdin.Close()
         }
-        $git.StandardInput.Close()
         $git.WaitForExit()
+        $exitCode = $git.ExitCode
+        if ($inputFailed -and $exitCode -eq 0) { $exitCode = 1 }
         [pscustomobject]@{
-            ExitCode = $git.ExitCode
+            ExitCode = $exitCode
             StdOut   = $stdout.GetAwaiter().GetResult()
             StdErr   = $stderr.GetAwaiter().GetResult()
         }
@@ -119,9 +134,7 @@ function Get-DeniedRepositories {
     }
 }
 
-function Save-GitHubCredential {
-    param([string]$Token)
-
+function Get-GitHubCredentialStore {
     if ($env:OS -eq 'Windows_NT') {
         $helper = 'wincred'
         $hint = 'Install Git for Windows with git-credential-wincred and enable Windows Credential Manager.'
@@ -130,20 +143,40 @@ function Save-GitHubCredential {
         $hint = 'Install the Xcode Command Line Tools and unlock your login keychain.'
     } else {
         $helper = 'libsecret'
-        $hint = 'Install git-credential-libsecret on PATH and start and unlock a Secret Service keyring such as GNOME Keyring.'
+        $hint = 'Run as your desktop user with a working D-Bus session and an unlocked Secret Service keyring such as GNOME Keyring.'
     }
 
-    # Check that the native helper is available before changing Git settings.
+    $command = "credential-$helper"
+    if ($helper -eq 'libsecret') {
+        # Ubuntu's Git package supplies the helper source outside Git's search path.
+        # Use the same binary for the probe, the write, and future Git sessions.
+        $buildDir = '/usr/share/doc/git/contrib/credential/libsecret'
+        if (Test-Path -LiteralPath "$buildDir/git-credential-libsecret" -PathType Leaf) {
+            $command = "--exec-path=$buildDir credential-libsecret"
+            $helper = "$buildDir/git-credential-libsecret"
+        }
+    }
+
+    # Check storage before requesting a secret or changing Git settings.
     # A working helper returns success even when there is no matching entry.
     $account = "protocol=https`nhost=github.com`nusername=x-access-token`n"
-    $result = Invoke-PreflightGit -Arguments "credential-$helper get" -StandardInput "$account`n"
+    $result = Invoke-PreflightGit -Arguments "$command get" -StandardInput "$account`n"
     if ($result.ExitCode -ne 0) {
+        if ($helper -eq 'libsecret' -and $result.StdErr -match 'credential-libsecret.*is not a git command') {
+            throw "Git cannot find git-credential-libsecret. On Ubuntu, run 'sudo apt install build-essential pkg-config libsecret-1-dev' then 'sudo make -C $buildDir'."
+        }
         throw "Could not access secure Git credential storage. $hint"
     }
+    [pscustomobject]@{ Helper = $helper; Command = $command; Account = $account; Hint = $hint }
+}
+
+function Save-GitHubCredential {
+    param([string]$Token, $Store)
 
     # An empty helper resets the inherited list for this host only. Select a
     # stable username so a stale entry for another account cannot take priority.
     $key = 'credential.https://github.com'
+    $helper = $Store.Helper
     foreach ($setting in @(
         ('--replace-all {0}.helper ""' -f $key)
         "--add $key.helper $helper"
@@ -167,16 +200,16 @@ function Save-GitHubCredential {
 
     # Address the native helper directly. Git credential approve can silently
     # ignore failed writes or forward the PAT to other configured helpers.
-    $credential = "${account}password=$Token`n`n"
-    $result = Invoke-PreflightGit -Arguments "credential-$helper store" -StandardInput $credential
+    $credential = "$($Store.Account)password=$Token`n`n"
+    $result = Invoke-PreflightGit -Arguments "$($Store.Command) store" -StandardInput $credential
     if ($result.ExitCode -ne 0) {
-        throw "Could not save the GitHub PAT securely. $hint"
+        throw "Could not save the GitHub PAT securely. $($Store.Hint)"
     }
 
     foreach ($repo in $repositories) {
         $result = Invoke-PreflightGit -Arguments 'credential fill' -StandardInput "url=$($repo.Url)`n`n"
         if ($result.ExitCode -ne 0 -or ($result.StdOut -split '\r?\n') -cnotcontains "password=$Token") {
-            throw "Git could not retrieve the saved PAT for $($repo.Url). $hint Check for overriding Git credential settings."
+            throw "Git could not retrieve the saved PAT for $($repo.Url). $($Store.Hint) Check for overriding Git credential settings."
         }
     }
 }
@@ -186,6 +219,7 @@ function Confirm-RepositoryAccess {
     if (-not $denied.Count) { return }
 
     Write-Warning "GitHub access denied for $($denied -join ', ')."
+    $store = Get-GitHubCredentialStore
     $secret = Read-Host 'GitHub PAT for all repositories (saved for github.com, Enter to cancel)' -AsSecureString
     if (-not $secret -or $secret.Length -eq 0) { throw 'GitHub authentication cancelled.' }
     try {
@@ -196,7 +230,7 @@ function Confirm-RepositoryAccess {
         if ($denied.Count) {
             throw "The PAT could not access $($denied -join ', '). No replacement was saved."
         }
-        Save-GitHubCredential -Token $token
+        Save-GitHubCredential -Token $token -Store $store
 
         # A conflicting HTTP header can still prevent Git from using the PAT.
         $denied = @(Get-DeniedRepositories)
